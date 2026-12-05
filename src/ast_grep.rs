@@ -1102,6 +1102,105 @@ rule:
         assert!(tested > 0, "should have tested at least one fixture");
     }
 
+    /// The parity test above only proves a fixture fires its rule *somewhere*,
+    /// so the `# ok:` lines in a fixture are documentation, not assertions.
+    /// For the rules listed here the annotations are the contract: every match
+    /// must be annotated and every annotation matched, one for one.
+    ///
+    /// `# ruleid: <id>` expects one match starting on that line whose text
+    /// begins with `except` (a whole clause). `# ruleid: <id> A B` expects
+    /// exactly one match per listed name on that line, and no other: a rule
+    /// that reports single names can wrongly flag one tuple member on a line
+    /// that also has a correct hit, and comparing bare line numbers would hide
+    /// it. A negative that starts matching goes red (#712), and so does a
+    /// positive that stops.
+    #[test]
+    fn python_except_rules_match_exactly_their_annotated_lines() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let python: SupportLang = "python".parse().unwrap();
+
+        for stem in [
+            "bare-except-pass",
+            "bare-except-with-logic",
+            "unreachable-except-clause",
+        ] {
+            let rule_path = project_dir.join(format!("rules/python/{stem}.yml"));
+            let yaml = std::fs::read_to_string(&rule_path).unwrap();
+            let rules: Vec<RuleConfig<SupportLang>> =
+                from_yaml_string(&yaml, &GlobalRules::default()).unwrap();
+
+            let path = project_dir.join(format!("rules/python/tests/{stem}.py"));
+            let source = std::fs::read_to_string(&path).unwrap();
+            let marker = format!("# ruleid: {stem}");
+            let mut expected: Vec<(usize, String)> = Vec::new();
+            for (i, line) in source.lines().enumerate() {
+                let Some((_, rest)) = line.split_once(&marker) else {
+                    continue;
+                };
+                let names: Vec<&str> = rest.split_whitespace().collect();
+                if names.is_empty() {
+                    expected.push((i + 1, "except".to_string()));
+                } else {
+                    expected.extend(names.iter().map(|n| (i + 1, n.to_string())));
+                }
+            }
+            assert!(!expected.is_empty(), "{stem}: fixture has no positives");
+
+            // Label a match by its first token, so a clause reads `except` and
+            // a reported name reads as itself.
+            let root = python.ast_grep(&source);
+            let mut actual: Vec<(usize, String)> = root
+                .root()
+                .find_all(&rules[0].matcher)
+                .map(|m| {
+                    let text = m.text();
+                    let first = text.split_whitespace().next().unwrap_or("");
+                    (
+                        m.start_pos().line() + 1,
+                        first.trim_end_matches(':').to_string(),
+                    )
+                })
+                .collect();
+            actual.sort();
+            expected.sort();
+            assert_eq!(
+                actual, expected,
+                "{stem}: matches (left) differ from `# ruleid:` annotations (right)"
+            );
+        }
+    }
+
+    /// A bare handler may be split with an explicit line continuation
+    /// (`except \` then `:`). The fixture convention cannot annotate it (a
+    /// comment after `\` is a syntax error), so it is checked inline. A typed
+    /// header split the same way must still not match.
+    #[test]
+    fn bare_except_rules_match_a_line_continued_bare_header() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let python: SupportLang = "python".parse().unwrap();
+        for (stem, body) in [
+            ("bare-except-pass", "pass"),
+            ("bare-except-with-logic", "log()"),
+        ] {
+            let yaml =
+                std::fs::read_to_string(project_dir.join(format!("rules/python/{stem}.yml")))
+                    .unwrap();
+            let rules: Vec<RuleConfig<SupportLang>> =
+                from_yaml_string(&yaml, &GlobalRules::default()).unwrap();
+            let count = |src: &str| {
+                python
+                    .ast_grep(src)
+                    .root()
+                    .find_all(&rules[0].matcher)
+                    .count()
+            };
+            let bare = format!("try:\n    f()\nexcept \\\n:\n    {body}\n");
+            let typed = format!("try:\n    f()\nexcept \\\nValueError:\n    {body}\n");
+            assert_eq!(count(&bare), 1, "{stem}: line-continued bare header");
+            assert_eq!(count(&typed), 0, "{stem}: line-continued typed header");
+        }
+    }
+
     // ── cors-wildcard-origin (TypeScript/JavaScript) ──
     //
     // Setting Access-Control-Allow-Origin to '*' is almost always wrong on an
@@ -1358,7 +1457,7 @@ rule:
                 "rules/python/tests/bare-except-with-logic.py",
                 "py",
                 "bare-except-with-logic",
-                2,
+                3,
             ),
             (
                 "rules/python/tests/use-sys-exit.py",
