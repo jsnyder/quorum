@@ -18,8 +18,8 @@ cargo run -- version           # check version
 cargo run -- review src/main.rs              # review a file
 cargo run -- review src/*.rs --json          # JSON output (grouped by file)
 cargo run -- review src/*.rs --ensemble      # cross-model ensemble review
-cargo run -- review src/*.rs --model gpt-5.6 # override reviewer model (else QUORUM_MODEL)
-cargo run -- review src/*.rs --ensemble --model gpt-5.6,claude-opus-5  # override ensemble pool
+cargo run -- review src/*.rs --model gpt-6.1-sol # override reviewer model (else QUORUM_MODEL)
+cargo run -- review src/*.rs --ensemble --model gpt-6.1-terra,claude-opus-5  # override ensemble pool
 cargo run -- review src/*.rs --axes default             # multi-axis skill review: correctness, security, testing-antipatterns (the default set; #631 measured the other three and left them opt-in)
 cargo run -- review src/*.rs --axes audit               # all six axes (adds architecture, simplicity, performance); names mix with axes: --axes default,performance
 cargo run -- review file.rs --mode plan      # review mode: code (default), plan, docs
@@ -49,7 +49,7 @@ cargo run -- daemon --watch-dir .            # persistent daemon
 ```bash
 QUORUM_BASE_URL=https://litellm.example.com   # OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                          # enables LLM review
-QUORUM_MODEL=gpt-5.6                           # default model (v0.31.0+; was gpt-5.4)
+QUORUM_MODEL=gpt-6.1-terra                     # default model (after v0.33.0; was gpt-5.6, before that gpt-5.4)
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,gemini-2.5-pro  # for --ensemble
 # Precedence for the reviewer model: --model > QUORUM_ENSEMBLE_MODELS (ensemble only) > QUORUM_MODEL
 QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the proxy's response cache so every call reaches

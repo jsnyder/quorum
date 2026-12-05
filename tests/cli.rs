@@ -612,7 +612,7 @@ fn feedback_is_attributed_from_the_recorded_review() {
     let store =
         std::fs::read_to_string(home.path().join(".quorum").join("feedback.jsonl")).unwrap();
     let row: serde_json::Value = serde_json::from_str(store.lines().last().unwrap()).unwrap();
-    assert_eq!(row["model"], "gpt-5.6", "{row}");
+    assert_eq!(row["model"], "gpt-6.1-terra", "{row}");
     assert_eq!(row["skill_name"], "correctness", "{row}");
     assert!(
         row["skill_version"].is_string() && row["manifest_sha256"].is_string(),
