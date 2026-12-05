@@ -214,9 +214,10 @@ Quorum runs [ast-grep](https://ast-grep.github.io/) rules from two locations:
 Create a rule to flag `console.warn()` in TypeScript:
 
 ```bash
-mkdir -p ~/.quorum/rules/typescript
+Q="${QUORUM_HOME:-$HOME/.quorum}"
+mkdir -p "$Q/rules/typescript"
 
-cat > ~/.quorum/rules/typescript/no-console-warn.yml << 'EOF'
+cat > "$Q/rules/typescript/no-console-warn.yml" << 'EOF'
 id: no-console-warn
 language: TypeScript
 severity: hint
