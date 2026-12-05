@@ -177,7 +177,7 @@ The agent can read additional files, search the codebase, and follow call chains
 |----------|---------|---------|
 | `QUORUM_BASE_URL` | OpenAI-compatible endpoint | -- (local-only mode) |
 | `QUORUM_API_KEY` | API key for LLM review | -- (local-only mode) |
-| `QUORUM_MODEL` | Review model | gpt-5.4 |
+| `QUORUM_MODEL` | Review model | gpt-6.1-terra |
 | `QUORUM_REASONING_EFFORT` | Reasoning depth: none, low, medium, high | low |
 | `QUORUM_ENSEMBLE_MODELS` | Comma-separated models for --ensemble | -- |
 | `CONTEXT7_API_KEY` | Framework doc injection via Context7 | -- |
@@ -186,7 +186,7 @@ The agent can read additional files, search the codebase, and follow call chains
 
 | Scenario | Model | Calibrator | Speed |
 |----------|-------|-----------|-------|
-| Default | gpt-5.4 | auto | ~2s |
+| Default | gpt-6.1-terra | auto | ~2s |
 | Fast CI gate | gpt-5.3-codex | none | ~1s |
 | Deep audit | gpt-5.2 | o3 | ~100s |
 | Max coverage | --ensemble | o3 | ~100s |

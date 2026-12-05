@@ -30,7 +30,7 @@ impl Config {
     pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
     /// Default reviewer model.
     ///
-    /// gpt-6.1-terra as of v0.34.0. On `eval/real` (39 real defects from merged
+    /// gpt-6.1-terra from the release after v0.33.0. On `eval/real` (39 real defects from merged
     /// PRs, hits judged by hand, 2026-11-14) it found 13 vs gpt-5.6's 7, at a
     /// fifth of the price ($1/$5 per M tokens vs $5/$30). It also emits more
     /// findings (244 vs 181 over the set), so expect more to triage.

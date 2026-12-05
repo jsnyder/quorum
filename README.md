@@ -158,7 +158,7 @@ Add to your Claude Code MCP config:
       "args": ["serve"],
       "env": {
         "QUORUM_BASE_URL": "https://your-endpoint.com/v1",
-        "QUORUM_MODEL": "gpt-5.4"
+        "QUORUM_MODEL": "gpt-6.1-terra"
       }
     }
   }
@@ -183,7 +183,7 @@ Re-run after `git pull` to keep it in sync with the repo's source of truth.
 Every LLM review automatically triages its own findings using a second model pass:
 
 ```bash
-# Default: gpt-5.4 review (reasoning=low) + codex calibration
+# Default: gpt-6.1-terra review (reasoning=low) + codex calibration
 quorum review file.py
 
 # With o3 calibration (more nuanced triage, slower)
@@ -324,7 +324,7 @@ Matching: case-insensitive substring on title, exact on category, glob on file p
 
 | Scenario | Review Model | Calibrator | Reasoning | Speed |
 |----------|-------------|-----------|-----------|-------|
-| **Default (recommended)** | gpt-5.4 | gpt-5.3-codex | low | ~2s |
+| **Default (recommended)** | gpt-6.1-terra | gpt-5.3-codex | low | ~2s |
 | Fast CI gate | gpt-5.3-codex | none | - | ~1s |
 | Deep audit | gpt-5.2 | o3 | high | ~100s |
 | Max coverage | claude-sonnet-4-6 | o3 | - | ~100s |
@@ -335,7 +335,7 @@ Matching: case-insensitive substring on title, exact on category, glob on file p
 ```bash
 QUORUM_BASE_URL=https://api.openai.com/v1  # any OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                       # enables LLM review
-QUORUM_MODEL=gpt-5.4                        # default review model
+QUORUM_MODEL=gpt-6.1-terra                  # default review model
 QUORUM_REASONING_EFFORT=low                 # default reasoning depth
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,claude       # for --ensemble mode
 CONTEXT7_API_KEY=...                         # enables framework doc injection
