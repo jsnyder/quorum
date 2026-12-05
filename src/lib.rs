@@ -116,6 +116,9 @@ pub mod prose_prompts;
 // SQLite-backed persistent storage (reviews + telemetry).
 pub mod storage;
 
+// The one resolver for the quorum state directory (#716).
+pub mod state_dir;
+
 // Skill manifest schema and two-tier loader (#404).
 pub mod skill_manifest;
 

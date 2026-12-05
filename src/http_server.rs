@@ -163,6 +163,12 @@ async fn review(
         models,
         feedback,
         complexity_threshold: req.complexity_threshold,
+        // User rules live beside the feedback log in the state dir (#716).
+        user_rules_dir: state
+            .feedback_store
+            .path()
+            .parent()
+            .map(quorum::state_dir::user_rules_dir),
         ..Default::default()
     };
 
@@ -202,8 +208,10 @@ pub const DEFAULT_PORT: u16 = 7842;
 /// Create the daemon state.
 pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonState>> {
     let config = Config::load(&EnvConfigSource)?;
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let feedback_path = PathBuf::from(&home).join(".quorum/feedback.jsonl");
+    // #716: this read `$HOME/.quorum` directly, so the daemon ignored
+    // QUORUM_HOME while every CLI command honoured it.
+    let state_dir = quorum::state_dir::quorum_dir().unwrap_or_else(|| PathBuf::from(".quorum"));
+    let feedback_path = state_dir.join("feedback.jsonl");
     let feedback_store = FeedbackStore::new(feedback_path);
 
     // The daemon holds ONE long-lived client, so cache-bypass is a process-level

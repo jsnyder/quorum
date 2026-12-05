@@ -78,17 +78,49 @@ fn run_context_cmd_init_is_idempotent_and_preserves_existing_config() {
 
 use std::ffi::OsStr;
 
+/// Call the pure resolver with explicit `QUORUM_HOME`, `HOME`, `USERPROFILE`.
+fn root(
+    quorum_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> anyhow::Result<std::path::PathBuf> {
+    super::cli::ProdDeps::quorum_root_from(&quorum::state_dir::StateEnv {
+        quorum_home: quorum_home.map(OsStr::to_os_string),
+        home: home.map(OsStr::to_os_string),
+        userprofile: userprofile.map(OsStr::to_os_string),
+    })
+}
+
+#[test]
+fn quorum_root_honours_quorum_home_over_home() {
+    // #716: `quorum context` read HOME itself and ignored QUORUM_HOME, while
+    // `review` looked for sources.toml under QUORUM_HOME.
+    let r = root(
+        Some(OsStr::new("/state")),
+        Some(OsStr::new("/home/someone")),
+        None,
+    )
+    .expect("absolute QUORUM_HOME must be accepted");
+    assert_eq!(r, std::path::PathBuf::from("/state"));
+}
+
+#[test]
+fn quorum_root_rejects_relative_quorum_home() {
+    let err = root(Some(OsStr::new("rel")), Some(OsStr::new("/home/x")), None)
+        .expect_err("relative QUORUM_HOME must be rejected, not fall back to HOME");
+    assert!(err.to_string().contains("QUORUM_HOME"), "got: {err}");
+}
+
 #[test]
 #[cfg(unix)]
 fn quorum_root_accepts_a_non_utf8_home() {
     // On Unix a path is arbitrary bytes. Reading HOME as a String rather than
     // an OsString reports this home as unset -- the regression quorum's review
     // of #497 caught in the first version of this refactor.
-    use super::cli::ProdDeps;
     use std::os::unix::ffi::OsStrExt;
     let raw = OsStr::from_bytes(b"/home/\xff\xfe");
-    let root = ProdDeps::quorum_root_from(Some(raw), None)
-        .expect("a non-UTF-8 HOME is still a valid absolute path");
+    let root =
+        root(None, Some(raw), None).expect("a non-UTF-8 HOME is still a valid absolute path");
     assert!(root.ends_with(".quorum"));
 }
 
@@ -96,9 +128,8 @@ fn quorum_root_accepts_a_non_utf8_home() {
 fn quorum_root_rejects_empty_home() {
     // An empty HOME would yield a relative ".quorum" path resolving against
     // the cwd. Treat empty as missing.
-    use super::cli::ProdDeps;
     assert!(
-        ProdDeps::quorum_root_from(Some(OsStr::new("")), None).is_err(),
+        root(None, Some(OsStr::new("")), None).is_err(),
         "empty HOME with no USERPROFILE must error rather than accept relative '.quorum'"
     );
 }
@@ -108,8 +139,7 @@ fn quorum_root_rejects_relative_home() {
     // A non-empty but relative HOME (a container init or test harness setting
     // it to "foo") would also yield a relative `.quorum`. from_env promises an
     // anchored state dir; reject relative values so the promise holds.
-    use super::cli::ProdDeps;
-    let err = ProdDeps::quorum_root_from(Some(OsStr::new("relative/path")), None)
+    let err = root(None, Some(OsStr::new("relative/path")), None)
         .expect_err("relative HOME must be rejected");
     assert!(
         err.to_string().contains("absolute"),
@@ -121,8 +151,7 @@ fn quorum_root_rejects_relative_home() {
 fn quorum_root_accepts_an_absolute_home() {
     // The positive case, which the env-mutating version never covered: a
     // guard that rejected everything would have passed both tests above.
-    use super::cli::ProdDeps;
-    let root = ProdDeps::quorum_root_from(Some(OsStr::new("/home/someone")), None)
+    let root = root(None, Some(OsStr::new("/home/someone")), None)
         .expect("absolute HOME must be accepted");
     assert!(root.ends_with(".quorum"));
     assert!(root.is_absolute());
@@ -132,11 +161,10 @@ fn quorum_root_accepts_an_absolute_home() {
 fn quorum_root_falls_back_between_home_and_userprofile() {
     // Whichever is canonical for the platform, an empty one must fall through
     // to the other rather than being accepted as present-but-empty.
-    use super::cli::ProdDeps;
-    assert!(ProdDeps::quorum_root_from(Some(OsStr::new("")), Some(OsStr::new("/profile"))).is_ok());
-    assert!(ProdDeps::quorum_root_from(Some(OsStr::new("/home")), Some(OsStr::new(""))).is_ok());
-    assert!(ProdDeps::quorum_root_from(None, None).is_err());
-    assert!(ProdDeps::quorum_root_from(Some(OsStr::new("")), Some(OsStr::new(""))).is_err());
+    assert!(root(None, Some(OsStr::new("")), Some(OsStr::new("/profile"))).is_ok());
+    assert!(root(None, Some(OsStr::new("/home")), Some(OsStr::new(""))).is_ok());
+    assert!(root(None, None, None).is_err());
+    assert!(root(None, Some(OsStr::new("")), Some(OsStr::new(""))).is_err());
 }
 
 #[test]

@@ -104,7 +104,7 @@ quorum integrates [ast-grep](https://ast-grep.github.io/) as an extensible patte
 
 ### Adding custom rules
 
-Drop `.yml` or `.yaml` files into `~/.quorum/rules/<language>/`:
+Drop `.yml` or `.yaml` files into `~/.quorum/rules/<language>/` (or `$QUORUM_HOME/rules/<language>/` when `QUORUM_HOME` is set):
 
 ```bash
 mkdir -p ~/.quorum/rules/typescript

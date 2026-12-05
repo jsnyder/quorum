@@ -1,7 +1,8 @@
 //! Local embedding model for semantic similarity.
 //! Gated behind the `embeddings` Cargo feature.
 //! Uses BAAI/bge-small-en-v1.5 via fastembed (ONNX Runtime).
-//! Model auto-downloaded on first use, cached in ~/.quorum/models/
+//! Model auto-downloaded on first use, cached in `<state dir>/models/`
+//! (`$QUORUM_HOME/models`, else `~/.quorum/models`).
 
 #[cfg(feature = "embeddings")]
 use std::path::PathBuf;
@@ -16,9 +17,16 @@ pub struct LocalEmbedder {
 
 #[cfg(feature = "embeddings")]
 fn quorum_cache_dir() -> PathBuf {
-    match std::env::var("HOME") {
-        Ok(home) => PathBuf::from(home).join(".quorum").join("models"),
-        Err(_) => PathBuf::from(".fastembed_cache"),
+    cache_dir_for(crate::state_dir::quorum_dir())
+}
+
+/// Pure form of [`quorum_cache_dir`]: `<state dir>/models`, honouring
+/// `QUORUM_HOME` like every other state path (#716).
+#[cfg(feature = "embeddings")]
+fn cache_dir_for(state_dir: Option<PathBuf>) -> PathBuf {
+    match state_dir {
+        Some(dir) => dir.join("models"),
+        None => PathBuf::from(".fastembed_cache"),
     }
 }
 
@@ -457,19 +465,17 @@ mod tests {
 
     #[cfg(feature = "embeddings")]
     #[test]
-    fn cache_dir_is_absolute_and_stable() {
-        if std::env::var("HOME").is_err() {
-            eprintln!("skipping: HOME not set, cache_dir will use relative fallback");
-            return;
-        }
-        let dir = super::quorum_cache_dir();
-        assert!(
-            dir.is_absolute(),
-            "cache_dir must be absolute, got: {}",
-            dir.display()
+    fn cache_dir_is_under_the_state_dir() {
+        // #716: the model cache follows the state dir, so QUORUM_HOME moves it.
+        let state = std::path::PathBuf::from("/state");
+        assert_eq!(
+            super::cache_dir_for(Some(state)),
+            std::path::PathBuf::from("/state/models")
         );
-        let dir2 = super::quorum_cache_dir();
-        assert_eq!(dir, dir2, "cache_dir must be deterministic across calls");
+        assert_eq!(
+            super::cache_dir_for(None),
+            std::path::PathBuf::from(".fastembed_cache")
+        );
     }
 
     /// #565: the gate stops the constructor before it can reach the network.
