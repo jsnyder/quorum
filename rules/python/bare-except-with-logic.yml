@@ -4,22 +4,10 @@ severity: warning
 message: "A bare `except:` with logic inside catches all exceptions, including SystemExit and KeyboardInterrupt. This can hide bugs and make it hard to stop the program. Specify the exception type(s) you intend to catch (e.g., `except Exception:`)."
 rule:
   kind: except_clause
-  all:
-    - not:
-        has:
-          kind: identifier
-    - not:
-        has:
-          kind: attribute
-    - not:
-        has:
-          kind: call
-    - not:
-        has:
-          kind: list
-    - not:
-        has:
-          kind: tuple
+  # Bare means no exception type at all: the keyword is followed directly by
+  # the colon. This replaces a list of excluded child kinds that missed
+  # `as_pattern`, so `except LookupError as ex:` matched (#712).
+  regex: '^except[\s\\]*:'
   has:
     kind: block
     has:
