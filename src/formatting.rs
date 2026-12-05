@@ -54,6 +54,9 @@ fn model_pricing(model: &str) -> (f64, f64) {
     // must sit above its own prefix. `pricing_prefers_specific_variants`
     // locks that in.
     match model {
+        // Verified 2026-12-04 against the proxy's /model/info.
+        m if m.starts_with("gpt-6.1-terra") => (1.0, 5.0),
+        m if m.starts_with("gpt-6.1-sol") => (2.0, 10.0),
         m if m.starts_with("gpt-5.6") => (5.0, 30.0),
         m if m.starts_with("gpt-5.5") => (3.0, 15.0),
         m if m.starts_with("gpt-5.4-mini") => (0.75, 4.5),
@@ -112,6 +115,9 @@ mod tests {
     #[test]
     fn pricing_prefers_specific_variants() {
         let cases = [
+            ("gpt-6.1-terra", (1.0, 5.0)),
+            ("gpt-6.1-sol", (2.0, 10.0)),
+            ("openai/gpt-6.1-terra", (1.0, 5.0)),
             ("gpt-5.6", (5.0, 30.0)),
             ("gpt-5.5", (3.0, 15.0)),
             ("gpt-5.4", (2.5, 15.0)),
