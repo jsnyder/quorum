@@ -257,3 +257,16 @@ Default five roles (needs-triage, needs-info, ready-for-agent, ready-for-human, 
 ### Domain docs
 
 Single-context: root `GLOSSARY.md` + `docs/adr/` (created lazily). See `docs/agents/domain.md`.
+
+### Default process for tickets
+
+Work moves through Matt Pocock's engineering skills (`mattpocock-skills:*`). Use them, not ad-hoc flows:
+
+1. **Triage** (`triage`): every new issue gets one category and one state label. A `ready-for-agent` issue carries an agent brief, which is the contract; a `ready-for-human` issue says which decision is blocking. Close or fold only with the maintainer's OK.
+2. **Shape** big or fuzzy work before building: `grill-with-docs` / `domain-modeling` for terms and decisions, `to-spec` and `to-tickets` to split it into tracer-bullet issues, and `wayfinder` for work larger than one session.
+3. **Build** (`implement`): one branch per ticket (or per agreed cluster), `tdd` red-green at the seams the brief names. Run single test files often and the full suite once at the end.
+4. **Review** (`code-review`): the two-axis review (standards, spec) against `main` before the PR. Fix or answer every finding.
+5. **PR** (`pr`): body is Summary / Evidence (before/after, including the mutation red output the quality gates require) / Merge Danger.
+6. **Hard bugs**: `diagnosing-bugs` first, to get a loop that goes red on the bug before fixing it.
+
+The quality gates above still apply on top of this, as does the Feedback rule: a quorum review of the branch, with verdicts recorded after triage.
