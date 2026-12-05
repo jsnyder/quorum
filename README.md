@@ -104,11 +104,12 @@ quorum integrates [ast-grep](https://ast-grep.github.io/) as an extensible patte
 
 ### Adding custom rules
 
-Drop `.yml` or `.yaml` files into `~/.quorum/rules/<language>/`:
+Drop `.yml` or `.yaml` files into `~/.quorum/rules/<language>/` (or `$QUORUM_HOME/rules/<language>/` when `QUORUM_HOME` is set):
 
 ```bash
-mkdir -p ~/.quorum/rules/typescript
-cat > ~/.quorum/rules/typescript/no-console-warn.yml << 'EOF'
+Q="${QUORUM_HOME:-$HOME/.quorum}"
+mkdir -p "$Q/rules/typescript"
+cat > "$Q/rules/typescript/no-console-warn.yml" << 'EOF'
 id: no-console-warn
 language: TypeScript
 severity: hint

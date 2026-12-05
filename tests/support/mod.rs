@@ -188,6 +188,16 @@ pub fn quorum_with_quorum_home(home: &Path) -> Command {
     cmd
 }
 
+/// [`quorum`] with `HOME` and `QUORUM_HOME` pointed at two *different*
+/// directories, for tests that prove state follows `QUORUM_HOME` and nothing
+/// leaks back to `$HOME/.quorum` (#716). [`quorum_with_quorum_home`] points
+/// both at one directory, so it cannot tell the two apart.
+pub fn quorum_with_separate_quorum_home(home: &Path, quorum_home: &Path) -> Command {
+    let mut cmd = quorum(home);
+    cmd.env("QUORUM_HOME", quorum_home); // after sanitize, which removes it
+    cmd
+}
+
 /// `sanitize` for the `std::process::Command` variants.
 fn sanitize_std(cmd: &mut std::process::Command) {
     for var in stripped_vars() {
