@@ -1104,43 +1104,68 @@ rule:
 
     /// The parity test above only proves a fixture fires its rule *somewhere*,
     /// so the `# ok:` lines in a fixture are documentation, not assertions.
-    /// For the rules listed here the annotations are the contract: the set of
-    /// lines the rule matches must equal the set of lines carrying
-    /// `# ruleid: <id>`. A negative that starts matching goes red (#712), and
-    /// so does a positive that stops.
+    /// For the rules listed here the annotations are the contract: every match
+    /// must be annotated and every annotation matched, one for one.
+    ///
+    /// `# ruleid: <id>` expects one match starting on that line whose text
+    /// begins with `except` (a whole clause). `# ruleid: <id> A B` expects
+    /// exactly one match per listed name on that line, and no other: a rule
+    /// that reports single names can wrongly flag one tuple member on a line
+    /// that also has a correct hit, and comparing bare line numbers would hide
+    /// it. A negative that starts matching goes red (#712), and so does a
+    /// positive that stops.
     #[test]
     fn python_except_rules_match_exactly_their_annotated_lines() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let python: SupportLang = "python".parse().unwrap();
 
         for stem in [
             "bare-except-pass",
             "bare-except-with-logic",
             "unreachable-except-clause",
         ] {
+            let rule_path = project_dir.join(format!("rules/python/{stem}.yml"));
+            let yaml = std::fs::read_to_string(&rule_path).unwrap();
+            let rules: Vec<RuleConfig<SupportLang>> =
+                from_yaml_string(&yaml, &GlobalRules::default()).unwrap();
+
             let path = project_dir.join(format!("rules/python/tests/{stem}.py"));
             let source = std::fs::read_to_string(&path).unwrap();
             let marker = format!("# ruleid: {stem}");
-            let expected: Vec<u32> = source
-                .lines()
-                .enumerate()
-                .filter(|(_, l)| l.trim_end().ends_with(&marker))
-                .map(|(i, _)| i as u32 + 1)
-                .collect();
+            let mut expected: Vec<(usize, String)> = Vec::new();
+            for (i, line) in source.lines().enumerate() {
+                let Some((_, rest)) = line.split_once(&marker) else {
+                    continue;
+                };
+                let names: Vec<&str> = rest.split_whitespace().collect();
+                if names.is_empty() {
+                    expected.push((i + 1, "except".to_string()));
+                } else {
+                    expected.extend(names.iter().map(|n| (i + 1, n.to_string())));
+                }
+            }
             assert!(!expected.is_empty(), "{stem}: fixture has no positives");
 
-            let rule_id = format!("ast-grep:python/{stem}");
-            let mut actual: Vec<u32> = scan_file(&source, "py", &rules, &metadata, "src/lib.py")
-                .iter()
-                .filter(|f| f.rule_id.as_deref() == Some(rule_id.as_str()))
-                .map(|f| f.line_start)
+            // Label a match by its first token, so a clause reads `except` and
+            // a reported name reads as itself.
+            let root = python.ast_grep(&source);
+            let mut actual: Vec<(usize, String)> = root
+                .root()
+                .find_all(&rules[0].matcher)
+                .map(|m| {
+                    let text = m.text();
+                    let first = text.split_whitespace().next().unwrap_or("");
+                    (
+                        m.start_pos().line() + 1,
+                        first.trim_end_matches(':').to_string(),
+                    )
+                })
                 .collect();
-            actual.sort_unstable();
-            actual.dedup();
+            actual.sort();
+            expected.sort();
             assert_eq!(
                 actual, expected,
-                "{stem}: matched lines (left) differ from `# ruleid:` lines (right)"
+                "{stem}: matches (left) differ from `# ruleid:` annotations (right)"
             );
         }
     }

@@ -7,26 +7,26 @@ metadata:
   precision: high
 utils:
   # An exception name in the type position of an except clause: the type
-  # itself, a member of a type tuple, or the type before `as`. Never the
-  # `as` target, the attribute part of a dotted name, or a call argument.
+  # itself, a member of a type tuple, or the type before `as`, with or without
+  # parentheses. Never the `as` target, the attribute part of a dotted name,
+  # or a call argument.
+  type-position:
+    any:
+      - kind: except_clause
+      - kind: as_pattern
+        inside:
+          kind: except_clause
   type-name:
     kind: identifier
     inside:
       any:
-        - kind: except_clause
-        - kind: as_pattern
-          inside:
-            kind: except_clause
+        - matches: type-position
         - kind: tuple
           inside:
-            any:
-              - kind: except_clause
-              - kind: as_pattern
-                inside:
-                  kind: except_clause
+            matches: type-position
         - kind: parenthesized_expression
           inside:
-            kind: except_clause
+            matches: type-position
 rule:
   matches: type-name
   any:
@@ -138,3 +138,55 @@ rule:
               kind: block
             matches: type-name
             regex: '^UnicodeError$'
+    - regex: '^(ModuleNotFoundError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^ImportError$'
+    - regex: '^(UnboundLocalError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^NameError$'
+    - regex: '^(RecursionError|NotImplementedError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^RuntimeError$'
+    - regex: '^(IndentationError|TabError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^SyntaxError$'
