@@ -16,18 +16,16 @@ pub struct LocalEmbedder {
 }
 
 #[cfg(feature = "embeddings")]
-fn quorum_cache_dir() -> PathBuf {
-    cache_dir_for(crate::state_dir::quorum_dir())
+fn quorum_cache_dir() -> anyhow::Result<PathBuf> {
+    Ok(cache_dir_for(&crate::state_dir::quorum_dir()?))
 }
 
-/// Pure form of [`quorum_cache_dir`]: `<state dir>/models`, honouring
-/// `QUORUM_HOME` like every other state path (#716).
+/// `<state dir>/models`, honouring `QUORUM_HOME` like every other state path
+/// (#716). The state dir's own no-home fallback applies, so the model cache
+/// no longer has a separate `.fastembed_cache` of its own.
 #[cfg(feature = "embeddings")]
-fn cache_dir_for(state_dir: Option<PathBuf>) -> PathBuf {
-    match state_dir {
-        Some(dir) => dir.join("models"),
-        None => PathBuf::from(".fastembed_cache"),
-    }
+fn cache_dir_for(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("models")
 }
 
 /// Turns the embedder off without touching the Cargo feature (#565).
@@ -115,7 +113,7 @@ impl LocalEmbedder {
         let mut options = TextInitOptions::default();
         options.model_name = EmbeddingModel::BGESmallENV15;
         options.show_download_progress = false;
-        options.cache_dir = quorum_cache_dir();
+        options.cache_dir = quorum_cache_dir()?;
 
         // Bounded wait. The thread is left detached on timeout rather than
         // joined: it is blocked in a syscall we cannot interrupt, and waiting
@@ -467,14 +465,9 @@ mod tests {
     #[test]
     fn cache_dir_is_under_the_state_dir() {
         // #716: the model cache follows the state dir, so QUORUM_HOME moves it.
-        let state = std::path::PathBuf::from("/state");
         assert_eq!(
-            super::cache_dir_for(Some(state)),
+            super::cache_dir_for(std::path::Path::new("/state")),
             std::path::PathBuf::from("/state/models")
-        );
-        assert_eq!(
-            super::cache_dir_for(None),
-            std::path::PathBuf::from(".fastembed_cache")
         );
     }
 
