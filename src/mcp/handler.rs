@@ -103,6 +103,13 @@ impl QuorumHandler {
             // pipeline. Pre-fix, this field was dropped on the floor.
             focus: params.focus.clone(),
             complexity_threshold: params.complexity_threshold,
+            // User rules live beside the feedback log in the state dir (#716),
+            // so a handler built on a temp store never reads ~/.quorum/rules.
+            user_rules_dir: self
+                .feedback_store
+                .path()
+                .parent()
+                .map(quorum::state_dir::user_rules_dir),
             ..Default::default()
         })
     }
@@ -487,24 +494,13 @@ fn verdict_label(entry: &FeedbackEntry) -> &'static str {
 }
 
 fn dirs_path() -> std::io::Result<PathBuf> {
-    // Precedence MUST match `src/main.rs::quorum_dir()` byte-for-byte —
-    // otherwise an MCP server and `quorum stats`/`feedback`/`review` can
-    // diverge to different `feedback.jsonl` files on the same host (e.g.
-    // when XDG_DATA_HOME is set without QUORUM_HOME). Order:
-    //   1. QUORUM_HOME (treat empty as ".quorum" cwd-relative)
-    //   2. $HOME/.quorum
-    //   3. ".quorum" cwd-relative as last-resort fallback
-    let dir = if let Ok(qh) = std::env::var("QUORUM_HOME") {
-        if qh.is_empty() {
-            PathBuf::from(".quorum")
-        } else {
-            PathBuf::from(qh)
-        }
-    } else if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(".quorum")
-    } else {
-        PathBuf::from(".quorum")
-    };
+    // Precedence must match the CLI, or an MCP server and `quorum stats`/
+    // `feedback`/`review` diverge to different `feedback.jsonl` files on one
+    // host. It used to be a hand-copied resolver that claimed to match and
+    // did not: an empty QUORUM_HOME meant cwd-relative `.quorum` here and
+    // `$HOME/.quorum` in the CLI. Both now call `quorum::state_dir` (#716).
+    // ".quorum" cwd-relative stays the last resort when nothing resolves.
+    let dir = quorum::state_dir::quorum_dir().unwrap_or_else(|| PathBuf::from(".quorum"));
     // Surface create_dir_all failures so handler initialization fails fast
     // instead of returning a path that subsequent writes will reject.
     std::fs::create_dir_all(&dir)?;

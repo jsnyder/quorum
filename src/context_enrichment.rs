@@ -677,8 +677,10 @@ impl Context7HttpFetcher {
             .ok()
             .filter(|k| !k.trim().is_empty())
             .or_else(|| {
-                let home = std::env::var("HOME").ok()?;
-                std::fs::read_to_string(format!("{}/.context7_key", home))
+                // The user's own credential file, not quorum state, so it
+                // stays under the user home even with QUORUM_HOME set.
+                let home = quorum::state_dir::user_home()?;
+                std::fs::read_to_string(home.join(".context7_key"))
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|k| !k.is_empty())

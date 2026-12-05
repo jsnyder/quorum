@@ -52,6 +52,10 @@ QUORUM_API_KEY=sk-...                          # enables LLM review
 QUORUM_MODEL=gpt-5.6                           # default model (v0.31.0+; was gpt-5.4)
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,gemini-2.5-pro  # for --ensemble
 # Precedence for the reviewer model: --model > QUORUM_ENSEMBLE_MODELS (ensemble only) > QUORUM_MODEL
+QUORUM_HOME=/path/to/state                     # state dir (default ~/.quorum): feedback, quorum.db, user rules,
+                                               # judge cache, calibrator thresholds, sources, inbox, model cache.
+                                               # Resolved only in src/state_dir.rs (#716); tests/state_dir_guard.rs
+                                               # fails on a "HOME" literal anywhere else under src/.
 QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the proxy's response cache so every call reaches
                                                # the provider. Required when A/B-ing models or validating
                                                # a new build against a fixture -- otherwise a cached replay
@@ -100,7 +104,7 @@ The **Advises** column is a coverage hint, not execution: quorum detects whether
 
 ### ast-grep custom rules (84 bundled)
 
-Bundled rules live in `rules/<language>/`. Users can add custom rules to `~/.quorum/rules/<language>/` (e.g. `~/.quorum/rules/typescript/my-rule.yml`). Both directories are scanned automatically when ast-grep is in PATH.
+Bundled rules live in `rules/<language>/`. Users can add custom rules to `<state dir>/rules/<language>/` (`$QUORUM_HOME/rules/...` when set, else `~/.quorum/rules/...`; e.g. `~/.quorum/rules/typescript/my-rule.yml`). Both directories are scanned automatically when ast-grep is in PATH. The pipeline never derives the user rules root or the judge cache path itself: they are `PipelineConfig.user_rules_dir` / `judge_cache_path`, set by the CLI from the state dir and left `None` (no user rules, no persistent cache) in unit tests (#558).
 
 Bundled rules by language:
 - **Python** (25): assert-in-prod-code, bare-except-pass, bare-except-with-logic, bind-all-interfaces, blocking-call-in-async, broad-exception-catch, db-connection-no-context-manager, eval-exec-non-literal, fastapi-unbounded-pagination, flask-debug-true, flask-unsafe-form-access, insecure-file-permissions, md5-usage, mutation-during-iteration, naive-url-blacklist, non-threadsafe-singleton, open-no-encoding, re-compile-in-loop, requests-verify-false, resource-no-context-manager, sqlalchemy-raw-query, subprocess-no-check, subprocess-shell-true, urlopen-no-context-manager, use-sys-exit
@@ -144,7 +148,7 @@ Most defects found in the September sweep were not untested code. They were test
 
 - **Done means consumed.** A new CLI flag or env var needs one integration test through `tests/support` that sets it. A new `TelemetryEntry` field must appear in `stats::TELEMETRY_CONSUMED_FIELDS` or the allowlist with a reason (a test enforces this). A new documented command goes in the list above and runs in a cassette-backed integration test. A function with no production caller is deleted, not kept for later.
 - **Every new test gets mutated once.** Break the guarded code in the simplest way and confirm the test goes red; the red output goes in the PR body. Tests that stayed green under mutation this month: one that created the file it then asserted about, one that compared two helpers that could agree while the caller used neither, one whose assertion sat inside a `tracing` field that is never evaluated without a subscriber.
-- **Cross-cutting properties get a chokepoint and a source-scanning guard test, never a per-path fix.** Existing guards: `tests/no_secret_egress.rs` (redaction at `OpenAiClient::post_json`), `tests/no_env_mutation.rs` (no `set_var` anywhere in tests), `tests/no_raw_model_output_in_logs.rs` (model output reaches logs only via `redact::for_log`), `tests/spawn_helper_guard.rs` (the binary is spawned only through `tests/support`), `tests/settle_chokepoint_guard.rs` (a file's findings are hidden and suppressed only in `settle_file_findings`), and `every_telemetry_field_is_consumed_or_allowlisted`. A new property of this shape (sanitise at ingest, redirect policy on every HTTP client) gets the same treatment.
+- **Cross-cutting properties get a chokepoint and a source-scanning guard test, never a per-path fix.** Existing guards: `tests/no_secret_egress.rs` (redaction at `OpenAiClient::post_json`), `tests/no_env_mutation.rs` (no `set_var` anywhere in tests), `tests/no_raw_model_output_in_logs.rs` (model output reaches logs only via `redact::for_log`), `tests/spawn_helper_guard.rs` (the binary is spawned only through `tests/support`), `tests/settle_chokepoint_guard.rs` (a file's findings are hidden and suppressed only in `settle_file_findings`), `tests/state_dir_guard.rs` (only `src/state_dir.rs` reads `HOME`/`USERPROFILE`, so `QUORUM_HOME` relocates every state path), and `every_telemetry_field_is_consumed_or_allowlisted`. A new property of this shape (sanitise at ingest, redirect policy on every HTTP client) gets the same treatment.
 - **Extraction, refactor, and deletion PRs carry a test for their claim.** "Behaviour-preserving" and "pure deletion" were both wrong this month: a NaN gate inverted in #522, a non-UTF-8 `HOME` in #497, orphaned section headers in #525. Pin the edges before claiming them, and run the quorum review on deletion branches too; `in_diff=false` is not evidence of pre-existence there (#562).
 - **Never write "fixed: #N" or "closes #N" for an issue the change does not fix.** GitHub's linked-issue parser matches the keyword regardless of the sentence around it and closes the issue on merge. "Filed rather than fixed: #592" in #590's commit closed #592 and #584 while both defects were intact; the queue looked shorter than it was and nothing could notice. Write "filed as #N" or "not fixed here: #N".
 - **The tool's own review is unreliable where its input is transformed.** Credential-shaped fixtures reach the reviewer as `[REDACTED]`, so findings on `src/redact.rs` and similar files are verified by running the code, not by reading the review (#579).
@@ -163,6 +167,7 @@ Every integration test spawns the binary through `tests/support/mod.rs`:
 |---|---|
 | `support::quorum(home)` | the default; `HOME`-isolated, AST-only |
 | `support::quorum_with_quorum_home(dir)` | `QUORUM_HOME`-isolated |
+| `support::quorum_with_separate_quorum_home(home, qhome)` | `HOME` and `QUORUM_HOME` apart, to prove nothing lands under `$HOME/.quorum` |
 | `support::quorum_std(home)` | needs `Stdio` config or `spawn` |
 | `support::with_cassette(home, name, f)` | exercises the LLM path off a recorded response (free) |
 | `support::quorum_live(home)` | real paid call; requires `QUORUM_TEST_LIVE=1` |

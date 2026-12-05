@@ -138,11 +138,18 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
     }
 }
 
-/// Load ast-grep rules from bundled `rules/<lang>/` and user `~/.quorum/rules/<lang>/` directories.
+/// Load ast-grep rules from bundled `rules/<lang>/`, the project's
+/// `rules/<lang>/`, and the user rules root `<user_rules_dir>/<lang>/`.
+///
+/// `user_rules_dir` is passed in rather than derived from `HOME` (#558,
+/// #716): the CLI resolves it from the state dir (`QUORUM_HOME`, else
+/// `~/.quorum`) via `state_dir::user_rules_dir`, and tests pass a temp dir or
+/// `None`. `None` loads no user rules.
+///
 /// Skips malformed rules with a warning. Returns sorted rule list for deterministic ordering.
 pub fn load_rules(
     project_dir: &Path,
-    home_dir: &Path,
+    user_rules_dir: Option<&Path>,
 ) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
     let mut rules = Vec::new();
     let mut metadata_map: HashMap<String, RuleMetadata> = HashMap::new();
@@ -157,9 +164,12 @@ pub fn load_rules(
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let bundled_dir = manifest_dir.join("rules");
     let project_dir_rules = project_dir.join("rules");
-    let user_dir = home_dir.join(".quorum").join("rules");
+    let roots: Vec<&Path> = [bundled_dir.as_path(), project_dir_rules.as_path()]
+        .into_iter()
+        .chain(user_rules_dir)
+        .collect();
 
-    for rules_dir in [&bundled_dir, &project_dir_rules, &user_dir] {
+    for rules_dir in roots {
         // #120: top-level rules-root check. symlink_metadata does NOT follow
         // symlinks, unlike is_dir(). Without this, a symlink at the rules
         // root itself (e.g. ~/.quorum/rules -> /etc/) bypasses every other
@@ -396,6 +406,17 @@ pub fn scan_file(
 
 #[cfg(test)]
 mod tests {
+    /// The tests below predate #558 and lay user rules out as
+    /// `<home>/.quorum/rules`; this keeps that layout without the loader
+    /// itself knowing about `HOME`.
+    fn load_with_home(
+        project_dir: &Path,
+        home: &Path,
+    ) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
+        let user = home.join(".quorum").join("rules");
+        load_rules(project_dir, Some(&user))
+    }
+
     use super::*;
 
     /// Prod-only rules must not fire in test files. `assert-in-prod-code`
@@ -569,7 +590,7 @@ rule:
     fn load_rules_from_bundled_dir() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, _metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, _metadata) = load_with_home(&project_dir, fake_home.path());
         assert!(!rules.is_empty(), "should load bundled rules from rules/");
     }
 
@@ -587,7 +608,7 @@ rule:
   pattern: console.log($$$ARGS)
 "#;
         std::fs::write(user_rules_dir.join("user-test.yml"), rule_yaml).unwrap();
-        let (rules, _metadata) = load_rules(empty_project.path(), home.path());
+        let (rules, _metadata) = load_with_home(empty_project.path(), home.path());
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"user-test-rule"), "should include user rule");
         assert!(rules.len() > 1, "should also include bundled rules");
@@ -607,7 +628,7 @@ rule:
   pattern: console.log($$$ARGS)
 "#;
         std::fs::write(user_rules_dir.join("extra.yml"), rule_yaml).unwrap();
-        let (rules, _metadata) = load_rules(&project_dir, home.path());
+        let (rules, _metadata) = load_with_home(&project_dir, home.path());
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"as-any-cast"), "should include bundled rule");
         assert!(ids.contains(&"user-extra-rule"), "should include user rule");
@@ -628,7 +649,7 @@ rule:
 "#;
         std::fs::write(rules_dir.join("good.yml"), good_yaml).unwrap();
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, _metadata) = load_rules(project.path(), fake_home.path());
+        let (rules, _metadata) = load_with_home(project.path(), fake_home.path());
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"good-rule"), "should keep good rule");
         assert!(!ids.contains(&"bad"), "should skip bad rule");
@@ -638,11 +659,11 @@ rule:
     fn load_rules_missing_rules_dir_returns_empty_project_and_user() {
         let empty = tempfile::tempdir().unwrap();
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, _metadata) = load_rules(empty.path(), fake_home.path());
+        let (rules, _metadata) = load_with_home(empty.path(), fake_home.path());
         let bundled_count = rules.len();
         assert!(bundled_count > 0, "bundled rules should always load");
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let (baseline, _) = load_rules(&project_dir, fake_home.path());
+        let (baseline, _) = load_with_home(&project_dir, fake_home.path());
         assert_eq!(rules.len(), baseline.len(), "no extra rules beyond bundled");
     }
 
@@ -650,8 +671,8 @@ rule:
     fn load_rules_deterministic_order() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules1, _meta1) = load_rules(&project_dir, fake_home.path());
-        let (rules2, _meta2) = load_rules(&project_dir, fake_home.path());
+        let (rules1, _meta1) = load_with_home(&project_dir, fake_home.path());
+        let (rules2, _meta2) = load_with_home(&project_dir, fake_home.path());
         let ids1: Vec<&str> = rules1.iter().map(|r| r.id.as_str()).collect();
         let ids2: Vec<&str> = rules2.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids1, ids2, "rule ordering should be deterministic");
@@ -663,7 +684,7 @@ rule:
     fn scan_file_finds_match() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let findings = scan_file("const x = 1 as any;", "ts", &rules, &metadata, "src/lib.rs");
         assert!(!findings.is_empty(), "should find as-any-cast");
         let f = &findings[0];
@@ -738,7 +759,7 @@ rule:
     fn scan_file_empty_source_returns_empty() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let findings = scan_file("", "ts", &rules, &metadata, "src/lib.rs");
         assert!(findings.is_empty());
     }
@@ -747,7 +768,7 @@ rule:
     fn scan_file_finding_has_evidence() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let findings = scan_file("const x = 1 as any;", "ts", &rules, &metadata, "src/lib.rs");
         assert!(!findings.is_empty());
         assert!(
@@ -760,7 +781,7 @@ rule:
     fn scan_file_source_is_ast_grep_linter() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let findings = scan_file("const x = 1 as any;", "ts", &rules, &metadata, "src/lib.rs");
         for f in &findings {
             assert_eq!(f.source, Source::Linter("ast-grep".into()));
@@ -1038,7 +1059,7 @@ rule:
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let rules_dir = project_dir.join("rules");
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
 
         let mut tested = 0;
         for lang_entry in std::fs::read_dir(&rules_dir).unwrap() {
@@ -1224,7 +1245,7 @@ rule:
     fn mining_2026_04_rules_scan_correctly() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
 
         let cases: &[(&str, &str, &str, usize)] = &[
             (
@@ -1444,7 +1465,7 @@ rule:
         // rule loads.
         let project_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let empty_home = tempfile::tempdir().expect("empty home for test");
-        let (rules, _metadata) = load_rules(project_dir, empty_home.path());
+        let (rules, _metadata) = load_with_home(project_dir, empty_home.path());
         assert!(
             !rules.is_empty(),
             "bundled rules must still load after #120 hardening"
@@ -1487,7 +1508,7 @@ rule:
         ).unwrap();
         symlink(&evil_target, user_rules.join("python")).expect("symlink");
 
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
         assert!(
             ids.contains(&"safe-rule".to_string()),
@@ -1528,7 +1549,7 @@ rule:
         ).unwrap();
         symlink(&outside, user_python.join("smuggled.yml")).expect("symlink");
 
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
         assert!(
             ids.contains(&"real-rule".to_string()),
@@ -1575,7 +1596,7 @@ rule:
 
         // load_rules must complete (no hang on open) AND not load any
         // rule from the socket file.
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
         assert!(
             ids.contains(&"real-rule".to_string()),
@@ -1616,7 +1637,7 @@ rule:
         let oversized = format!("{prefix}  {padding}\n");
         std::fs::write(user_python.join("oversized.yml"), oversized).unwrap();
 
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
         assert!(
             ids.contains(&"small-rule".to_string()),
@@ -1662,7 +1683,7 @@ rule:
 "#;
         std::fs::write(user_ts.join("shared.yml"), user_yaml).unwrap();
 
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let count = rules.iter().filter(|r| r.id == "shared-id").count();
         assert_eq!(
             count,
@@ -1693,7 +1714,7 @@ rule:
         std::fs::create_dir_all(&user_ts).unwrap();
         std::fs::write(user_ts.join("b.yml"), yaml).unwrap();
 
-        let (rules, metadata) = load_rules(project.path(), home.path());
+        let (rules, metadata) = load_with_home(project.path(), home.path());
         let findings = scan_file("eval('x');", "ts", &rules, &metadata, "src/lib.rs");
         let dup_findings = findings
             .iter()
@@ -1711,7 +1732,7 @@ rule:
     fn scan_file_populates_rule_id_with_language_and_rule_name() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let source = "const x = foo as any;";
         let findings = scan_file(source, "ts", &rules, &metadata, "src/lib.rs");
         assert!(!findings.is_empty());
@@ -1725,7 +1746,7 @@ rule:
     fn scan_file_python_rule_id_uses_python_prefix() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let source = "try:\n    x()\nexcept:\n    pass\n";
         let findings = scan_file(source, "py", &rules, &metadata, "src/lib.rs");
         // Should find bare-except-pass rule
@@ -1773,7 +1794,7 @@ rule:
         std::fs::create_dir_all(&user_quorum).unwrap();
         symlink(&evil_root, user_quorum.join("rules")).expect("symlink");
 
-        let (rules, _metadata) = load_rules(project.path(), home.path());
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
         let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
         assert!(
             ids.contains(&"safe-rule".to_string()),
@@ -1841,7 +1862,7 @@ metadata:
     fn scan_file_sets_precision_tier_from_metadata() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         let source = "const x = foo as any;";
         let findings = scan_file(source, "ts", &rules, &metadata, "src/lib.rs");
         assert!(!findings.is_empty());
@@ -1853,7 +1874,7 @@ metadata:
     fn load_rules_populates_metadata_map() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
         // Every loaded rule should have a metadata entry
         for rule in &rules {
             let key = format!("ast-grep:{}/{}", lang_name(&rule.language), rule.id);
@@ -1874,7 +1895,7 @@ metadata:
     fn low_precision_rust_rules_require_a_judge() {
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
-        let (_rules, metadata) = load_rules(&project_dir, fake_home.path());
+        let (_rules, metadata) = load_with_home(&project_dir, fake_home.path());
         for id in [
             "silent-error-conversion",
             "expect-empty-message",

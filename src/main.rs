@@ -91,11 +91,13 @@ use pipeline::{LlmReviewer, PipelineConfig};
 /// Resolve the quorum state directory, honoring the `QUORUM_HOME` env
 /// override so integration tests can be hermetic. Falls back to
 /// `$HOME/.quorum`. Returns None if neither can be resolved.
+///
+/// The resolution itself is `quorum::state_dir` (#716); this wrapper only
+/// adds the bin-test guard below, which the lib cannot carry because
+/// `cfg(test)` is off for the lib when the bin's tests are built.
 fn quorum_dir() -> Option<std::path::PathBuf> {
-    if let Ok(override_path) = std::env::var("QUORUM_HOME")
-        && !override_path.is_empty()
-    {
-        return Some(std::path::PathBuf::from(override_path));
+    if let Some(override_path) = quorum::state_dir::quorum_home_override() {
+        return Some(override_path);
     }
     // #503: under test, refuse the $HOME fallback rather than silently
     // resolving to the developer's real `~/.quorum`.
@@ -119,9 +121,7 @@ fn quorum_dir() -> Option<std::path::PathBuf> {
         );
     }
     #[cfg(not(test))]
-    std::env::var("HOME")
-        .ok()
-        .map(|h| std::path::PathBuf::from(h).join(".quorum"))
+    quorum::state_dir::quorum_dir()
 }
 
 /// Opportunistically re-link feedback entries that have `finding_id: None`
@@ -401,10 +401,9 @@ async fn main() -> anyhow::Result<()> {
                 let known_rule_ids: std::collections::HashSet<String> = {
                     let cwd =
                         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    let home = std::env::var("HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    let (_, meta) = quorum::ast_grep::load_rules(&cwd, &home);
+                    // #716: the same user rules root `review` loads.
+                    let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
+                    let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
                     meta.keys()
                         .filter_map(|k| k.rsplit('/').next())
                         .map(String::from)
@@ -3154,6 +3153,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             })
             .unwrap_or_else(|| crate::cli::DEFAULT_JUDGE_MODEL.to_string()),
         judge_client: llm_client.clone(),
+        // #716/#558: state paths come from the one resolved state dir, so
+        // QUORUM_HOME relocates user rules and the judge cache along with
+        // feedback and the review store.
+        user_rules_dir: Some(quorum::state_dir::user_rules_dir(&qhome)),
+        judge_cache_path: Some(quorum::state_dir::judge_cache_path(&qhome)),
         ..Default::default()
     };
 

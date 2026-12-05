@@ -207,7 +207,7 @@ quorum review src/auth.py --no-auto-calibrate
 
 Quorum runs [ast-grep](https://ast-grep.github.io/) rules from two locations:
 - `rules/<language>/` in the project directory (ships with 10 bundled rules)
-- `~/.quorum/rules/<language>/` for user-global rules
+- `~/.quorum/rules/<language>/` for user-global rules (`$QUORUM_HOME/rules/<language>/` when `QUORUM_HOME` is set)
 
 ### Example: Adding a Custom Rule
 

@@ -145,9 +145,9 @@ impl ProdDeps {
         })
     }
 
-    /// Resolve `~/.quorum` from `$HOME` (Unix) or `%USERPROFILE%` (Windows).
-    /// Returns an error if neither is set, if either is empty, or if the
-    /// value is not an absolute path. An empty or relative value would
+    /// Resolve the state dir: `$QUORUM_HOME`, else `~/.quorum` from `$HOME`
+    /// (Unix) or `%USERPROFILE%` (Windows). Returns an error if none is set,
+    /// or if the value is not an absolute path. An empty or relative value would
     /// yield a `.quorum` path that resolves against the current working
     /// directory, which is never the user's intent and would silently
     /// scatter state across wherever the binary happened to launch.
@@ -163,50 +163,38 @@ impl ProdDeps {
     }
 
     fn resolve_quorum_root() -> Result<PathBuf> {
-        // `var_os`, not `var`: on Unix a path is arbitrary bytes, and a
-        // non-UTF-8 HOME is legal. Reading it as a String would report such a
-        // home as unset.
-        let from = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-        Self::quorum_root_from(from("HOME").as_deref(), from("USERPROFILE").as_deref())
+        Self::quorum_root_from(&quorum::state_dir::StateEnv::from_process())
     }
 
-    /// Pure form: resolve the state dir from the two candidate values.
+    /// Pure form: resolve the state dir from explicit environment values.
     ///
     /// #497: this logic was only reachable through the environment, so the
-    /// tests for its two rejection branches mutated `HOME` and `USERPROFILE`
-    /// and restored them afterwards. `std::env::set_var` is `unsafe` in
-    /// edition 2024 because a concurrent `getenv` during `setenv` can fault --
-    /// the environ block may be reallocated under the reader -- and HOME is
-    /// about the worst variable to race on, since any other test resolving a
-    /// path could read it mid-write.
+    /// tests for its rejection branches mutated `HOME` and `USERPROFILE` and
+    /// restored them afterwards. `std::env::set_var` is `unsafe` in edition
+    /// 2024 because a concurrent `getenv` during `setenv` can fault, so the
+    /// values are passed in instead.
     ///
-    /// Takes `OsStr` rather than `str` deliberately: `std::env::var_os`
-    /// preserves non-UTF-8 paths, which are legal on Unix. An earlier version
-    /// of this took `&str` and would have reported a non-UTF-8 HOME as unset.
+    /// #716: resolution is `quorum::state_dir::StateEnv`, shared with every
+    /// other state path, so `QUORUM_HOME` now relocates `sources.toml` and the
+    /// context indexes too. Before, `quorum context` read `$HOME` itself and
+    /// ignored `QUORUM_HOME`, while `review` looked for `sources.toml` under
+    /// `QUORUM_HOME`: the two disagreed about where sources lived.
     ///
-    /// Empty values are treated as missing, matching the previous
-    /// `filter(|v| !v.is_empty())`.
-    pub(crate) fn quorum_root_from(
-        home: Option<&std::ffi::OsStr>,
-        userprofile: Option<&std::ffi::OsStr>,
-    ) -> Result<PathBuf> {
-        fn pick(v: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
-            v.filter(|s| !s.is_empty())
+    /// On top of the shared resolver this keeps its stricter rule: the result
+    /// must be absolute. An empty or relative value would yield a `.quorum`
+    /// that resolves against the cwd and scatters state wherever the binary
+    /// happened to launch. Empty values count as missing (`StateEnv`), and
+    /// the Windows `USERPROFILE`-first preference lives in `StateEnv` too.
+    pub(crate) fn quorum_root_from(env: &quorum::state_dir::StateEnv) -> Result<PathBuf> {
+        if let Some(dir) = env.quorum_home_override() {
+            if !dir.is_absolute() {
+                anyhow::bail!("QUORUM_HOME must be an absolute path, got {:?}", dir);
+            }
+            return Ok(dir);
         }
-        // On Windows, `USERPROFILE` is the canonical user dir. `HOME` is
-        // often set by MSYS/Cygwin/Git Bash to an MSYS-mangled path that
-        // doesn't match the profile CreateFile + Explorer see. Prefer
-        // USERPROFILE there and fall back to HOME for non-standard envs.
-        // Elsewhere (macOS/Linux), HOME is canonical.
-        #[cfg(windows)]
-        let home = pick(userprofile)
-            .or_else(|| pick(home))
-            .ok_or_else(|| anyhow!("neither USERPROFILE nor HOME is set"))?;
-        #[cfg(not(windows))]
-        let home = pick(home)
-            .or_else(|| pick(userprofile))
+        let home_path = env
+            .user_home()
             .ok_or_else(|| anyhow!("neither HOME nor USERPROFILE is set"))?;
-        let home_path = PathBuf::from(home);
         if !home_path.is_absolute() {
             anyhow::bail!(
                 "HOME/USERPROFILE must be an absolute path, got {:?}",

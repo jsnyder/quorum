@@ -357,7 +357,7 @@ pub async fn judge_findings<J: JudgeLlm>(
     file_path: &str,
     metadata: &HashMap<String, RuleMetadata>,
     cache: &HashMap<String, CacheEntry>,
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     llm: Option<&J>,
 ) -> JudgeResult {
     let start = std::time::Instant::now();
@@ -467,7 +467,9 @@ struct FileJudgeContext<'a> {
     source_code: &'a str,
     file_path: &'a str,
     source_digest: &'a SourceDigest,
-    cache_path: &'a Path,
+    /// `None` keeps verdicts in memory only (#558: tests and callers without
+    /// a state dir must not write a cache anywhere they did not choose).
+    cache_path: Option<&'a Path>,
 }
 
 /// Judge one bounded batch of findings, writing verdicts and cache entries.
@@ -594,19 +596,21 @@ async fn judge_one_batch<J: JudgeLlm>(
             findings[i].line_end,
             evidence,
         );
-        if let Err(e) = write_cache_entry(
-            ctx.cache_path,
-            &CacheEntry {
-                cache_key: key,
-                rule_id: canonical_rule_id.to_string(),
-                verdict: verdict.clone(),
-                confidence,
-                reason: v.reason.clone(),
-                timestamp: Utc::now(),
-            },
-        ) {
+        if let Some(cache_path) = ctx.cache_path
+            && let Err(e) = write_cache_entry(
+                cache_path,
+                &CacheEntry {
+                    cache_key: key,
+                    rule_id: canonical_rule_id.to_string(),
+                    verdict: verdict.clone(),
+                    confidence,
+                    reason: v.reason.clone(),
+                    timestamp: Utc::now(),
+                },
+            )
+        {
             tracing::warn!(
-                path = %ctx.cache_path.display(),
+                path = %cache_path.display(),
                 error = %e,
                 "failed to persist judge cache entry"
             );
@@ -1150,7 +1154,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             None::<&MockJudge>,
         )
         .await;
@@ -1191,7 +1195,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&mock),
         )
         .await;
@@ -1238,7 +1242,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&mock),
         )
         .await;
@@ -1301,7 +1305,7 @@ mod tests {
             "a.rs",
             &metadata,
             &cache,
-            &cache_path,
+            Some(&cache_path),
             None::<&MockJudge>,
         )
         .await;
@@ -1368,7 +1372,7 @@ mod tests {
             "a.rs",
             &metadata,
             &cache,
-            &cache_path,
+            Some(&cache_path),
             Some(&mock),
         )
         .await;
@@ -1443,7 +1447,7 @@ mod tests {
             "a.rs",
             &metadata,
             &cache,
-            &cache_path,
+            Some(&cache_path),
             Some(&mock),
         )
         .await;
@@ -1485,7 +1489,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&judge),
         )
         .await;
@@ -1555,7 +1559,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&judge),
         )
         .await;
@@ -1603,7 +1607,7 @@ mod tests {
             "a.rs",
             &metadata,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&judge),
         )
         .await;
@@ -1662,7 +1666,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             None::<&MockJudge>, // no judge configured -- the default
         )
         .await;
@@ -1735,7 +1739,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1785,7 +1789,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1820,7 +1824,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1850,7 +1854,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1887,7 +1891,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1960,7 +1964,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &dir.path().join("cache.jsonl"),
+            Some(&dir.path().join("cache.jsonl")),
             Some(&judge),
         )
         .await;
@@ -1996,7 +2000,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             None::<&MockJudge>,
         )
         .await;
@@ -2008,7 +2012,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&MockJudge { response: None }),
         )
         .await;
@@ -2040,7 +2044,7 @@ mod tests {
             "a.rs",
             &required_meta(rule),
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             Some(&judge),
         )
         .await;
@@ -2080,7 +2084,7 @@ mod tests {
             "a.rs",
             &meta,
             &HashMap::new(),
-            &cache_path,
+            Some(&cache_path),
             None::<&MockJudge>,
         )
         .await;
