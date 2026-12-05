@@ -1102,6 +1102,49 @@ rule:
         assert!(tested > 0, "should have tested at least one fixture");
     }
 
+    /// The parity test above only proves a fixture fires its rule *somewhere*,
+    /// so the `# ok:` lines in a fixture are documentation, not assertions.
+    /// For the rules listed here the annotations are the contract: the set of
+    /// lines the rule matches must equal the set of lines carrying
+    /// `# ruleid: <id>`. A negative that starts matching goes red (#712), and
+    /// so does a positive that stops.
+    #[test]
+    fn python_except_rules_match_exactly_their_annotated_lines() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fake_home = tempfile::tempdir().unwrap();
+        let (rules, metadata) = load_rules(&project_dir, fake_home.path());
+
+        for stem in [
+            "bare-except-pass",
+            "bare-except-with-logic",
+            "unreachable-except-clause",
+        ] {
+            let path = project_dir.join(format!("rules/python/tests/{stem}.py"));
+            let source = std::fs::read_to_string(&path).unwrap();
+            let marker = format!("# ruleid: {stem}");
+            let expected: Vec<u32> = source
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.trim_end().ends_with(&marker))
+                .map(|(i, _)| i as u32 + 1)
+                .collect();
+            assert!(!expected.is_empty(), "{stem}: fixture has no positives");
+
+            let rule_id = format!("ast-grep:python/{stem}");
+            let mut actual: Vec<u32> = scan_file(&source, "py", &rules, &metadata, "src/lib.py")
+                .iter()
+                .filter(|f| f.rule_id.as_deref() == Some(rule_id.as_str()))
+                .map(|f| f.line_start)
+                .collect();
+            actual.sort_unstable();
+            actual.dedup();
+            assert_eq!(
+                actual, expected,
+                "{stem}: matched lines (left) differ from `# ruleid:` lines (right)"
+            );
+        }
+    }
+
     // ── cors-wildcard-origin (TypeScript/JavaScript) ──
     //
     // Setting Access-Control-Allow-Origin to '*' is almost always wrong on an
@@ -1358,7 +1401,7 @@ rule:
                 "rules/python/tests/bare-except-with-logic.py",
                 "py",
                 "bare-except-with-logic",
-                2,
+                3,
             ),
             (
                 "rules/python/tests/use-sys-exit.py",

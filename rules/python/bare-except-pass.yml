@@ -5,10 +5,11 @@ message: "Bare `except: pass` silently swallows all errors including KeyboardInt
 note: "Feedback: ~8 confirmed true positives"
 rule:
   kind: except_clause
-  not:
-    has:
-      any:
-        - kind: as_pattern
+  # Bare means no exception type at all: the keyword is followed directly by
+  # the colon. Typed clauses (a name, dotted name, tuple, call, `as` binding)
+  # all have an expression in between and are not this rule's concern (#712);
+  # `except Exception: pass` belongs to broad-exception-catch.
+  regex: '^except\s*:'
   has:
     kind: block
     all:

@@ -1,0 +1,140 @@
+id: unreachable-except-clause
+language: Python
+severity: warning
+message: "This exception type can never be caught here: an earlier `except` clause in the same `try` already catches a builtin superclass of it, so this handler is dead code. Move the more specific clause first, or delete it."
+note: "#713. Fixed table of builtin superclass/subclass pairs; names are matched literally, so user-defined and dotted names (`errors.LookupError`) are never flagged. Reports the shadowed name itself, so one member of a tuple can be flagged on its own."
+metadata:
+  precision: high
+utils:
+  # An exception name in the type position of an except clause: the type
+  # itself, a member of a type tuple, or the type before `as`. Never the
+  # `as` target, the attribute part of a dotted name, or a call argument.
+  type-name:
+    kind: identifier
+    inside:
+      any:
+        - kind: except_clause
+        - kind: as_pattern
+          inside:
+            kind: except_clause
+        - kind: tuple
+          inside:
+            any:
+              - kind: except_clause
+              - kind: as_pattern
+                inside:
+                  kind: except_clause
+        - kind: parenthesized_expression
+          inside:
+            kind: except_clause
+rule:
+  matches: type-name
+  any:
+    # BaseException catches every builtin exception.
+    - regex: '^(Exception|BaseExceptionGroup|GeneratorExit|KeyboardInterrupt|SystemExit|ArithmeticError|FloatingPointError|OverflowError|ZeroDivisionError|AssertionError|AttributeError|BufferError|EOFError|ExceptionGroup|ImportError|ModuleNotFoundError|LookupError|IndexError|KeyError|MemoryError|NameError|UnboundLocalError|OSError|IOError|EnvironmentError|BlockingIOError|ChildProcessError|ConnectionError|BrokenPipeError|ConnectionAbortedError|ConnectionRefusedError|ConnectionResetError|FileExistsError|FileNotFoundError|InterruptedError|IsADirectoryError|NotADirectoryError|PermissionError|ProcessLookupError|TimeoutError|ReferenceError|RuntimeError|NotImplementedError|RecursionError|StopAsyncIteration|StopIteration|SyntaxError|IndentationError|TabError|SystemError|TypeError|ValueError|UnicodeError|UnicodeDecodeError|UnicodeEncodeError|UnicodeTranslateError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^BaseException$'
+    # Exception catches every builtin except the BaseException-only ones
+    # (KeyboardInterrupt, SystemExit, GeneratorExit, BaseExceptionGroup).
+    - regex: '^(ArithmeticError|FloatingPointError|OverflowError|ZeroDivisionError|AssertionError|AttributeError|BufferError|EOFError|ExceptionGroup|ImportError|ModuleNotFoundError|LookupError|IndexError|KeyError|MemoryError|NameError|UnboundLocalError|OSError|IOError|EnvironmentError|BlockingIOError|ChildProcessError|ConnectionError|BrokenPipeError|ConnectionAbortedError|ConnectionRefusedError|ConnectionResetError|FileExistsError|FileNotFoundError|InterruptedError|IsADirectoryError|NotADirectoryError|PermissionError|ProcessLookupError|TimeoutError|ReferenceError|RuntimeError|NotImplementedError|RecursionError|StopAsyncIteration|StopIteration|SyntaxError|IndentationError|TabError|SystemError|TypeError|ValueError|UnicodeError|UnicodeDecodeError|UnicodeEncodeError|UnicodeTranslateError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^Exception$'
+    - regex: '^(KeyError|IndexError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^LookupError$'
+    # IOError and EnvironmentError are aliases of OSError.
+    - regex: '^(BlockingIOError|ChildProcessError|ConnectionError|BrokenPipeError|ConnectionAbortedError|ConnectionRefusedError|ConnectionResetError|FileExistsError|FileNotFoundError|InterruptedError|IsADirectoryError|NotADirectoryError|PermissionError|ProcessLookupError|TimeoutError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^(OSError|IOError|EnvironmentError)$'
+    - regex: '^(BrokenPipeError|ConnectionAbortedError|ConnectionRefusedError|ConnectionResetError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^ConnectionError$'
+    - regex: '^(ZeroDivisionError|OverflowError|FloatingPointError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^ArithmeticError$'
+    - regex: '^(UnicodeError|UnicodeDecodeError|UnicodeEncodeError|UnicodeTranslateError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^ValueError$'
+    - regex: '^(UnicodeDecodeError|UnicodeEncodeError|UnicodeTranslateError)$'
+      inside:
+        kind: except_clause
+        stopBy:
+          kind: except_clause
+        follows:
+          stopBy: end
+          kind: except_clause
+          has:
+            stopBy:
+              kind: block
+            matches: type-name
+            regex: '^UnicodeError$'
