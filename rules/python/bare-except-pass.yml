@@ -9,7 +9,7 @@ rule:
   # the colon. Typed clauses (a name, dotted name, tuple, call, `as` binding)
   # all have an expression in between and are not this rule's concern (#712);
   # `except Exception: pass` belongs to broad-exception-catch.
-  regex: '^except\s*:'
+  regex: '^except[\s\\]*:'
   has:
     kind: block
     all:

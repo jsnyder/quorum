@@ -1170,6 +1170,37 @@ rule:
         }
     }
 
+    /// A bare handler may be split with an explicit line continuation
+    /// (`except \` then `:`). The fixture convention cannot annotate it (a
+    /// comment after `\` is a syntax error), so it is checked inline. A typed
+    /// header split the same way must still not match.
+    #[test]
+    fn bare_except_rules_match_a_line_continued_bare_header() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let python: SupportLang = "python".parse().unwrap();
+        for (stem, body) in [
+            ("bare-except-pass", "pass"),
+            ("bare-except-with-logic", "log()"),
+        ] {
+            let yaml =
+                std::fs::read_to_string(project_dir.join(format!("rules/python/{stem}.yml")))
+                    .unwrap();
+            let rules: Vec<RuleConfig<SupportLang>> =
+                from_yaml_string(&yaml, &GlobalRules::default()).unwrap();
+            let count = |src: &str| {
+                python
+                    .ast_grep(src)
+                    .root()
+                    .find_all(&rules[0].matcher)
+                    .count()
+            };
+            let bare = format!("try:\n    f()\nexcept \\\n:\n    {body}\n");
+            let typed = format!("try:\n    f()\nexcept \\\nValueError:\n    {body}\n");
+            assert_eq!(count(&bare), 1, "{stem}: line-continued bare header");
+            assert_eq!(count(&typed), 0, "{stem}: line-continued typed header");
+        }
+    }
+
     // ── cors-wildcard-origin (TypeScript/JavaScript) ──
     //
     // Setting Access-Control-Allow-Origin to '*' is almost always wrong on an

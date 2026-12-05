@@ -7,7 +7,7 @@ rule:
   # Bare means no exception type at all: the keyword is followed directly by
   # the colon. This replaces a list of excluded child kinds that missed
   # `as_pattern`, so `except LookupError as ex:` matched (#712).
-  regex: '^except\s*:'
+  regex: '^except[\s\\]*:'
   has:
     kind: block
     has:
