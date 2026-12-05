@@ -43,7 +43,8 @@ fn model_pricing(model: &str) -> (f64, f64) {
     // segment, which is where the model identity lives.
     let model = model.rsplit('/').next().unwrap_or(model);
     // (input $/M, output $/M)
-    // Verified 2026-08-21 against the LiteLLM proxy's /model/info.
+    // Verified 2026-08-21 against the LiteLLM proxy's /model/info (gpt-6.1
+    // arms: 2026-12-04).
     //
     // ponytail: hand-maintained table, drifts. It had already drifted:
     // gemini-2.5-pro output was 4x low, gpt-5.4-mini/nano billed at full
@@ -54,6 +55,8 @@ fn model_pricing(model: &str) -> (f64, f64) {
     // must sit above its own prefix. `pricing_prefers_specific_variants`
     // locks that in.
     match model {
+        m if m.starts_with("gpt-6.1-terra") => (1.0, 5.0),
+        m if m.starts_with("gpt-6.1-sol") => (2.0, 10.0),
         m if m.starts_with("gpt-5.6") => (5.0, 30.0),
         m if m.starts_with("gpt-5.5") => (3.0, 15.0),
         m if m.starts_with("gpt-5.4-mini") => (0.75, 4.5),
@@ -93,6 +96,7 @@ mod tests {
         for (prefixed, bare) in [
             ("openai/gpt-5.6-terra", "gpt-5.6"),
             ("openai/gpt-5.6", "gpt-5.6"),
+            ("openai/gpt-6.1-terra", "gpt-6.1-terra"),
             ("google/gemini-2.5-pro", "gemini-2.5-pro"),
             ("openrouter/anthropic/claude-opus-4.7", "claude-opus-4.7"),
         ] {
@@ -112,6 +116,8 @@ mod tests {
     #[test]
     fn pricing_prefers_specific_variants() {
         let cases = [
+            ("gpt-6.1-terra", (1.0, 5.0)),
+            ("gpt-6.1-sol", (2.0, 10.0)),
             ("gpt-5.6", (5.0, 30.0)),
             ("gpt-5.5", (3.0, 15.0)),
             ("gpt-5.4", (2.5, 15.0)),
@@ -129,6 +135,18 @@ mod tests {
         for (model, expected) in cases {
             assert_eq!(super::model_pricing(model), expected, "pricing for {model}");
         }
+    }
+
+    /// The default model must have a real price. A new default missing from the
+    /// table silently falls to the conservative fallback and mis-reports spend.
+    #[test]
+    fn default_model_is_priced() {
+        assert_ne!(
+            super::model_pricing(crate::config::Config::DEFAULT_MODEL),
+            super::model_pricing("unknown-model"),
+            "{} falls to the pricing fallback",
+            crate::config::Config::DEFAULT_MODEL
+        );
     }
 
     #[test]

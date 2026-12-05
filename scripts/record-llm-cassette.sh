@@ -42,7 +42,7 @@ esac
 
 : "${QUORUM_API_KEY:?set QUORUM_API_KEY to record a cassette}"
 base_url="${QUORUM_BASE_URL:-https://api.openai.com/v1}"
-model="${QUORUM_MODEL:-gpt-5.6}"
+model="${QUORUM_MODEL:-gpt-6.1-terra}"
 
 # The API key is sent as a Bearer token to whatever this points at, so hold it
 # to the same bar quorum's own validate_base_url does: https, or explicit
