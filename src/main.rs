@@ -90,12 +90,16 @@ use pipeline::{LlmReviewer, PipelineConfig};
 
 /// Resolve the quorum state directory, honoring the `QUORUM_HOME` env
 /// override so integration tests can be hermetic. Falls back to
-/// `$HOME/.quorum`. Returns None if neither can be resolved.
-fn quorum_dir() -> Option<std::path::PathBuf> {
-    if let Ok(override_path) = std::env::var("QUORUM_HOME")
-        && !override_path.is_empty()
-    {
-        return Some(std::path::PathBuf::from(override_path));
+/// `$HOME/.quorum`, then to `./.quorum` when no home is set.
+///
+/// The resolution, including that fallback and the rejection of a relative
+/// `QUORUM_HOME`, is `quorum::state_dir` (#716). `main` checks it once before
+/// dispatch, so the exit below is a backstop. This wrapper also adds the
+/// bin-test guard, which the lib cannot carry because `cfg(test)` is off for
+/// the lib when the bin's tests are built.
+fn quorum_dir() -> std::path::PathBuf {
+    if quorum::state_dir::quorum_home_override().is_some() {
+        return resolved_state_dir();
     }
     // #503: under test, refuse the $HOME fallback rather than silently
     // resolving to the developer's real `~/.quorum`.
@@ -119,18 +123,21 @@ fn quorum_dir() -> Option<std::path::PathBuf> {
         );
     }
     #[cfg(not(test))]
-    std::env::var("HOME")
-        .ok()
-        .map(|h| std::path::PathBuf::from(h).join(".quorum"))
+    resolved_state_dir()
+}
+
+fn resolved_state_dir() -> std::path::PathBuf {
+    quorum::state_dir::quorum_dir().unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        std::process::exit(3);
+    })
 }
 
 /// Opportunistically re-link feedback entries that have `finding_id: None`
 /// against review metadata. Runs silently — no output, swallows errors.
 /// Called alongside `drain_agent_inbox` so linkage improves automatically.
 fn backfill_linkage_opportunistic() {
-    let Some(home) = quorum_dir() else {
-        return;
-    };
+    let home = quorum_dir();
     let report = backfill_linkage_inner(&home);
     let linked = report.newly_linked;
     if linked > 0 {
@@ -143,9 +150,7 @@ fn backfill_linkage_opportunistic() {
 /// `Review` and `Stats` command arms. Pipeline + stats modules stay IO-pure;
 /// this is the application-boundary hook. See issue #32.
 fn drain_agent_inbox() {
-    let Some(home) = quorum_dir() else {
-        return;
-    };
+    let home = quorum_dir();
     let inbox = home.join("inbox");
     let processed = inbox.join("processed");
     let feedback_path = home.join("feedback.jsonl");
@@ -333,6 +338,12 @@ const PROVENANCE_UNAVAILABLE: &str = "unavailable";
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = cli::Args::parse();
+    // A relative QUORUM_HOME is a tool error for every command, reported
+    // before anything reads or writes state (#716).
+    if let Err(e) = quorum::state_dir::quorum_dir() {
+        eprintln!("error: {e}");
+        std::process::exit(3);
+    }
     match args.command {
         cli::Command::Review(opts) => {
             drain_agent_inbox();
@@ -346,7 +357,7 @@ async fn main() -> anyhow::Result<()> {
             // Resolve the quorum state dir honoring QUORUM_HOME (used by
             // hermetic tests and alternate installs). Falls back to
             // `$HOME/.quorum`, then to `./.quorum` as a last resort.
-            let quorum_home = quorum_dir().unwrap_or_else(|| std::path::PathBuf::from(".quorum"));
+            let quorum_home = quorum_dir();
             let storage_handle = quorum::storage::initialize(&quorum_home).unwrap_or_else(|e| {
                 eprintln!(
                     "warning: failed to initialize storage: {}. Using in-memory database.",
@@ -401,10 +412,9 @@ async fn main() -> anyhow::Result<()> {
                 let known_rule_ids: std::collections::HashSet<String> = {
                     let cwd =
                         std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    let home = std::env::var("HOME")
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    let (_, meta) = quorum::ast_grep::load_rules(&cwd, &home);
+                    // #716: the same user rules root `review` loads.
+                    let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
+                    let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
                     meta.keys()
                         .filter_map(|k| k.rsplit('/').next())
                         .map(String::from)
@@ -2638,9 +2648,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // QUORUM_HOME. This read `$HOME` directly, so tracing wrote to the
         // developer's real ~/.quorum even when QUORUM_HOME pointed elsewhere
         // -- an isolation leak that only showed up when tracing was enabled.
-        let trace_path = quorum_dir()
-            .unwrap_or_else(|| std::path::PathBuf::from(".quorum"))
-            .join("trace.jsonl");
+        let trace_path = quorum_dir().join("trace.jsonl");
         eprintln!("Tracing enabled: writing to {}", trace_path.display());
         trace_subscriber::init_trace_subscriber(Some(trace_path))
     } else {
@@ -2761,8 +2769,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // Skill axis resolution: load manifests, resolve --axes, build executor
     // infrastructure.
     // -----------------------------------------------------------------------
-    let quorum_home_for_skills =
-        quorum_dir().unwrap_or_else(|| std::path::PathBuf::from(".quorum"));
+    let quorum_home_for_skills = quorum_dir();
     let bundled_skills_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -2848,7 +2855,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // hermetic tests and alternate installs route through the same dir as
     // stats/feedback. Without this, `review` could ingest from one inbox
     // and calibrate against a different feedback log (#95 review feedback).
-    let qhome = quorum_dir().unwrap_or_else(|| std::path::PathBuf::from(".quorum"));
+    let qhome = quorum_dir();
     let storage_handle = quorum::storage::initialize(&qhome).unwrap_or_else(|e| {
         eprintln!(
             "warning: failed to initialize storage: {}. Using in-memory database.",
@@ -3154,6 +3161,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             })
             .unwrap_or_else(|| crate::cli::DEFAULT_JUDGE_MODEL.to_string()),
         judge_client: llm_client.clone(),
+        // #716/#558: state paths come from the one resolved state dir, so
+        // QUORUM_HOME relocates user rules and the judge cache along with
+        // feedback and the review store.
+        user_rules_dir: Some(quorum::state_dir::user_rules_dir(&qhome)),
+        judge_cache_path: Some(quorum::state_dir::judge_cache_path(&qhome)),
         ..Default::default()
     };
 
@@ -5247,9 +5259,7 @@ fn run_feedback_inner(
 
 /// CLI entry point for `quorum feedback`.
 fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
-    let feedback_path = quorum_dir()
-        .map(|d| d.join("feedback.jsonl"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".quorum/feedback.jsonl"));
+    let feedback_path = quorum_dir().join("feedback.jsonl");
 
     // External-agent path: branch when --from-agent is provided. Uses
     // record_external so Provenance::External is serialized, bypassing the
@@ -5265,7 +5275,7 @@ fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
         // Explicit --finding-id bypasses auto-resolve; otherwise fall back
         // to auto-resolution from the review log.
         let finding_id = opts.finding_id.clone().or_else(|| {
-            let quorum_home = quorum_dir()?;
+            let quorum_home = quorum_dir();
             let handle = crate::storage::initialize(&quorum_home).ok()?;
             let log = review_log::ReviewLog::with_storage(handle);
             log.resolve_finding_id(&opts.file, &opts.finding)
@@ -5385,7 +5395,7 @@ fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
             opts.json,
             &feedback_path,
             opts.finding_id.clone(),
-            quorum_dir().as_deref(),
+            Some(quorum_dir().as_path()),
         );
         if exit_code != 0 {
             eprintln!("{}", output);
@@ -5743,7 +5753,7 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
 
 /// CLI entry point for `quorum backfill-linkage`.
 fn run_backfill_linkage(opts: cli::BackfillLinkageOpts) -> i32 {
-    let quorum_home = quorum_dir().unwrap_or_else(|| std::path::PathBuf::from(".quorum"));
+    let quorum_home = quorum_dir();
 
     // Pre-load counts for the summary.
     let feedback_path = quorum_home.join("feedback.jsonl");
@@ -5820,10 +5830,7 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         return 3;
     }
 
-    let Some(qhome) = quorum_dir() else {
-        eprintln!("error: cannot determine quorum home directory");
-        return 3;
-    };
+    let qhome = quorum_dir();
 
     let feedback_path = qhome.join("feedback.jsonl");
     let traces_path = qhome.join("calibrator_traces.jsonl");

@@ -1,7 +1,8 @@
 //! Local embedding model for semantic similarity.
 //! Gated behind the `embeddings` Cargo feature.
 //! Uses BAAI/bge-small-en-v1.5 via fastembed (ONNX Runtime).
-//! Model auto-downloaded on first use, cached in ~/.quorum/models/
+//! Model auto-downloaded on first use, cached in `<state dir>/models/`
+//! (`$QUORUM_HOME/models`, else `~/.quorum/models`).
 
 #[cfg(feature = "embeddings")]
 use std::path::PathBuf;
@@ -15,11 +16,16 @@ pub struct LocalEmbedder {
 }
 
 #[cfg(feature = "embeddings")]
-fn quorum_cache_dir() -> PathBuf {
-    match std::env::var("HOME") {
-        Ok(home) => PathBuf::from(home).join(".quorum").join("models"),
-        Err(_) => PathBuf::from(".fastembed_cache"),
-    }
+fn quorum_cache_dir() -> anyhow::Result<PathBuf> {
+    Ok(cache_dir_for(&crate::state_dir::quorum_dir()?))
+}
+
+/// `<state dir>/models`, honouring `QUORUM_HOME` like every other state path
+/// (#716). The state dir's own no-home fallback applies, so the model cache
+/// no longer has a separate `.fastembed_cache` of its own.
+#[cfg(feature = "embeddings")]
+fn cache_dir_for(state_dir: &std::path::Path) -> PathBuf {
+    state_dir.join("models")
 }
 
 /// Turns the embedder off without touching the Cargo feature (#565).
@@ -107,7 +113,7 @@ impl LocalEmbedder {
         let mut options = TextInitOptions::default();
         options.model_name = EmbeddingModel::BGESmallENV15;
         options.show_download_progress = false;
-        options.cache_dir = quorum_cache_dir();
+        options.cache_dir = quorum_cache_dir()?;
 
         // Bounded wait. The thread is left detached on timeout rather than
         // joined: it is blocked in a syscall we cannot interrupt, and waiting
@@ -457,19 +463,12 @@ mod tests {
 
     #[cfg(feature = "embeddings")]
     #[test]
-    fn cache_dir_is_absolute_and_stable() {
-        if std::env::var("HOME").is_err() {
-            eprintln!("skipping: HOME not set, cache_dir will use relative fallback");
-            return;
-        }
-        let dir = super::quorum_cache_dir();
-        assert!(
-            dir.is_absolute(),
-            "cache_dir must be absolute, got: {}",
-            dir.display()
+    fn cache_dir_is_under_the_state_dir() {
+        // #716: the model cache follows the state dir, so QUORUM_HOME moves it.
+        assert_eq!(
+            super::cache_dir_for(std::path::Path::new("/state")),
+            std::path::PathBuf::from("/state/models")
         );
-        let dir2 = super::quorum_cache_dir();
-        assert_eq!(dir, dir2, "cache_dir must be deterministic across calls");
     }
 
     /// #565: the gate stops the constructor before it can reach the network.

@@ -269,7 +269,7 @@ pub struct PipelineConfig {
     /// MCP `ReviewTool.focus` field; the CLI does not currently expose it.
     pub focus: Option<String>,
     /// Calibrator configuration with optional data-driven thresholds.
-    /// Loaded from `~/.quorum/calibrator_thresholds.toml` at startup.
+    /// Loaded from `<state dir>/calibrator_thresholds.toml` at startup.
     /// When `None`, defaults are used (legacy behavior).
     pub calibrator_config: CalibratorConfig,
     /// Review mode governing prompt selection, severity rubric, and
@@ -288,6 +288,15 @@ pub struct PipelineConfig {
     /// Checked here rather than at each caller so no path can forget it.
     #[allow(clippy::type_complexity)]
     pub judge_skip: Option<std::sync::Arc<dyn Fn(&Path, &str) -> bool + Send + Sync>>,
+    /// User ast-grep rules root (`<dir>/<language>/*.yml`). `None` loads no
+    /// user rules. The CLI sets `<state dir>/rules`, honouring `QUORUM_HOME`
+    /// (#716); tests set a temp dir or leave it `None`, so a unit test never
+    /// sees the developer's real `~/.quorum/rules` (#558).
+    pub user_rules_dir: Option<std::path::PathBuf>,
+    /// Judge verdict cache file. `None` means no persistent cache: nothing is
+    /// read and verdicts are not written. Set by the CLI to
+    /// `<state dir>/judge_cache.jsonl` (#716, #558).
+    pub judge_cache_path: Option<std::path::PathBuf>,
 }
 
 impl Default for PipelineConfig {
@@ -316,6 +325,8 @@ impl Default for PipelineConfig {
             judge_model: "gpt-4.1-mini".into(),
             judge_client: None,
             judge_skip: None,
+            user_rules_dir: None,
+            judge_cache_path: None,
         }
     }
 }
@@ -813,11 +824,8 @@ pub async fn review_file(
             let _span = tracing::info_span!("phase.ast_grep", file = %file_str).entered();
             let t0 = std::time::Instant::now();
             let project_root = find_project_root(file_path);
-            let home_dir = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default();
-            let (rules, loaded_metadata) = ast_grep::load_rules(&project_root, &home_dir);
+            let (rules, loaded_metadata) =
+                ast_grep::load_rules(&project_root, pipeline_config.user_rules_dir.as_deref());
             rule_metadata = loaded_metadata;
             let mut ag_count = 0;
             if !rules.is_empty() {
@@ -858,12 +866,10 @@ pub async fn review_file(
     if ast.is_some() && judge_enabled && !rule_metadata.is_empty() {
         {
             let _span = tracing::info_span!("phase.judge", file = %file_str).entered();
-            let home_dir = std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .map(std::path::PathBuf::from)
+            let cache_path = pipeline_config.judge_cache_path.as_deref();
+            let cache = cache_path
+                .map(|p| crate::judge::load_cache(p).unwrap_or_default())
                 .unwrap_or_default();
-            let cache_path = home_dir.join(".quorum").join("judge_cache.jsonl");
-            let cache = crate::judge::load_cache(&cache_path).unwrap_or_default();
             drop(_span);
 
             let judge = pipeline_config.judge_client.as_ref().map(|client| {
@@ -880,7 +886,7 @@ pub async fn review_file(
                     &file_str,
                     &rule_metadata,
                     &cache,
-                    &cache_path,
+                    cache_path,
                     judge.as_ref(),
                 )
                 .await;
@@ -3150,6 +3156,72 @@ mod tests {
         assert_eq!(
             result.judge_metrics.withheld_no_judge, 1,
             "the withholding must be counted so it is visible"
+        );
+    }
+
+    /// #558: user rules come from `PipelineConfig.user_rules_dir`, not HOME.
+    ///
+    /// A rule placed in the configured root fires; the identical setup with
+    /// the default config (no root) loads no user rules at all, so a unit
+    /// test cannot pick up the developer's real `~/.quorum/rules`. The half
+    /// that would catch a pipeline quietly reading HOME again is
+    /// `tests/state_dir_guard.rs`: a temp-dir test cannot see a real home.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn user_rules_load_only_from_the_configured_root() {
+        let project = tempfile::TempDir::new().unwrap();
+        std::fs::write(project.path().join("Cargo.toml"), "").unwrap();
+        let user_rules = tempfile::TempDir::new().unwrap();
+        let rule_dir = user_rules.path().join("rust");
+        std::fs::create_dir_all(&rule_dir).unwrap();
+        std::fs::write(
+            rule_dir.join("injected-root.yml"),
+            "id: injected-root\nlanguage: Rust\nseverity: warning\n\
+             message: \"from the injected rules root\"\n\
+             rule:\n  pattern: injected_marker($$$A)\n",
+        )
+        .unwrap();
+
+        let source = "fn main() {\n    injected_marker(1);\n}\n";
+        let file = project.path().join("test.rs");
+        std::fs::write(&file, source).unwrap();
+        let tree = parser::parse(source, Language::Rust).unwrap();
+
+        let run = |config: PipelineConfig| {
+            let file = file.clone();
+            let tree = tree.clone();
+            async move {
+                let ast_ctx = AstContext {
+                    tree: &tree,
+                    language: Language::Rust,
+                };
+                review_file(&file, source, Some(ast_ctx), None, &config)
+                    .await
+                    .unwrap()
+                    .findings
+                    .iter()
+                    .filter_map(|f| f.rule_id.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        let configured = run(PipelineConfig {
+            user_rules_dir: Some(user_rules.path().to_path_buf()),
+            ..Default::default()
+        })
+        .await;
+        assert!(
+            configured
+                .iter()
+                .any(|r| r == "ast-grep:rust/injected-root"),
+            "a rule in the configured user rules root must fire: {configured:?}"
+        );
+
+        assert!(PipelineConfig::default().user_rules_dir.is_none());
+        assert!(PipelineConfig::default().judge_cache_path.is_none());
+        let default = run(PipelineConfig::default()).await;
+        assert!(
+            !default.iter().any(|r| r == "ast-grep:rust/injected-root"),
+            "with no user rules root, no user rule may load: {default:?}"
         );
     }
 
