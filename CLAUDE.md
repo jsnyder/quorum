@@ -54,6 +54,7 @@ QUORUM_ENSEMBLE_MODELS=gpt-5.4,gemini-2.5-pro  # for --ensemble
 # Precedence for the reviewer model: --model > QUORUM_ENSEMBLE_MODELS (ensemble only) > QUORUM_MODEL
 QUORUM_HOME=/path/to/state                     # state dir (default ~/.quorum): feedback, quorum.db, user rules,
                                                # judge cache, calibrator thresholds, sources, inbox, model cache.
+                                               # Must be absolute (relative is exit 3 for every command).
                                                # Resolved only in src/state_dir.rs (#716); tests/state_dir_guard.rs
                                                # fails on a "HOME" literal anywhere else under src/.
 QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the proxy's response cache so every call reaches

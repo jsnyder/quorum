@@ -180,28 +180,13 @@ impl ProdDeps {
     /// ignored `QUORUM_HOME`, while `review` looked for `sources.toml` under
     /// `QUORUM_HOME`: the two disagreed about where sources lived.
     ///
-    /// On top of the shared resolver this keeps its stricter rule: the result
-    /// must be absolute. An empty or relative value would yield a `.quorum`
-    /// that resolves against the cwd and scatters state wherever the binary
-    /// happened to launch. Empty values count as missing (`StateEnv`), and
-    /// the Windows `USERPROFILE`-first preference lives in `StateEnv` too.
+    /// Uses the strict form (`StateEnv::quorum_dir_strict`): no home, or a
+    /// relative one, is an error rather than the cwd-relative fallback other
+    /// commands use, because indexes written under a cwd-relative `.quorum`
+    /// scatter across wherever the binary happened to launch. A relative
+    /// `QUORUM_HOME` is rejected by the resolver for every command.
     pub(crate) fn quorum_root_from(env: &quorum::state_dir::StateEnv) -> Result<PathBuf> {
-        if let Some(dir) = env.quorum_home_override() {
-            if !dir.is_absolute() {
-                anyhow::bail!("QUORUM_HOME must be an absolute path, got {:?}", dir);
-            }
-            return Ok(dir);
-        }
-        let home_path = env
-            .user_home()
-            .ok_or_else(|| anyhow!("neither HOME nor USERPROFILE is set"))?;
-        if !home_path.is_absolute() {
-            anyhow::bail!(
-                "HOME/USERPROFILE must be an absolute path, got {:?}",
-                home_path
-            );
-        }
-        Ok(home_path.join(".quorum"))
+        Ok(env.quorum_dir_strict()?)
     }
 }
 

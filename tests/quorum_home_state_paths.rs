@@ -138,3 +138,34 @@ fn judge_cache_is_written_under_quorum_home_and_nothing_under_home() {
             .unwrap_or_default()
     );
 }
+
+/// A relative `QUORUM_HOME` is rejected by every command, not just
+/// `quorum context`. Accepting it in `review` meant state landed under
+/// whatever directory the command ran from, so two runs from two directories
+/// silently used two state dirs.
+#[test]
+fn relative_quorum_home_is_rejected_by_review() {
+    let r = roots();
+    let subject = write_subject(r.work.path());
+    let out = support::quorum_with_separate_quorum_home(r.home.path(), Path::new("rel-state"))
+        .current_dir(r.work.path())
+        .arg("review")
+        .arg("--json")
+        .arg(&subject)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "relative QUORUM_HOME must be a tool error\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("QUORUM_HOME must be an absolute path"),
+        "the error must name the requirement\nstderr={stderr}"
+    );
+    assert!(
+        !r.work.path().join("rel-state").exists(),
+        "nothing may be created under the relative path"
+    );
+}

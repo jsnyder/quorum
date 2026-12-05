@@ -22,18 +22,34 @@ const MARKERS: &[&str] = &["\"HOME\"", "\"USERPROFILE\""];
 /// Files allowed to contain the markers, relative to `src/`, each with the
 /// reason. Keep it short: an entry without a reason is a guard that has
 /// stopped guarding.
-const ALLOWED: &[(&str, &str)] = &[
-    (
-        "state_dir.rs",
-        "the resolver itself; every other site goes through it",
-    ),
+const ALLOWED: &[(&str, &str)] = &[(
+    "state_dir.rs",
+    "the resolver itself; every other site goes through it",
+)];
+
+/// Single lines allowed to contain a marker: (file, exact trimmed line,
+/// reason). Narrower than a file entry, so a new production HOME read added
+/// elsewhere in the same file still goes red.
+const ALLOWED_LINES: &[(&str, &str, &str)] = &[
     (
         "storage.rs",
+        "let Ok(home) = std::env::var(\"HOME\") else {",
         "test-only `refuse_real_home` (#503) must compare against the REAL \
          `$HOME/.quorum` -- routing it through the resolver would let \
          QUORUM_HOME redirect the very path it exists to refuse",
     ),
+    (
+        "storage.rs",
+        "let home = std::env::var(\"HOME\").expect(\"HOME is set in a test run\");",
+        "the test of `refuse_real_home` builds the real path it must refuse",
+    ),
 ];
+
+fn line_allowed(rel: &str, line: &str) -> bool {
+    ALLOWED_LINES
+        .iter()
+        .any(|(f, l, _)| *f == rel && line.trim() == *l)
+}
 
 fn rust_sources(dir: &Path, root: &Path, out: &mut Vec<(String, std::path::PathBuf)>) {
     let entries =
@@ -74,7 +90,7 @@ fn only_the_state_dir_resolver_reads_home() {
         let text = std::fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
         for (i, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("//") {
+            if line.trim_start().starts_with("//") || line_allowed(rel, line) {
                 continue;
             }
             if let Some(m) = MARKERS.iter().find(|m| line.contains(*m)) {
@@ -95,6 +111,39 @@ fn only_the_state_dir_resolver_reads_home() {
     );
 }
 
+/// A feedback store at a fixed absolute path is a state dir shared by every
+/// test run on the machine. The MCP server and the daemon take the user rules
+/// root from the store's parent (#716), so a store at
+/// `/tmp/quorum-test.jsonl` loads whatever sits in the world-writable
+/// `/tmp/rules/<lang>/` -- the #558 leak in another form. Tests build stores in
+/// their own temp dirs instead.
+#[test]
+fn no_feedback_store_at_a_fixed_absolute_path() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    rust_sources(&src, &src, &mut sources);
+    let mut offenders = Vec::new();
+    for (rel, path) in &sources {
+        let text = std::fs::read_to_string(path).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            if line.contains("FeedbackStore::new(PathBuf::from(\"/")
+                || line.contains("FeedbackStore::new(std::path::PathBuf::from(\"/")
+            {
+                offenders.push(format!("{rel}:{}", i + 1));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "feedback stores at fixed absolute paths share a state dir (and its \
+         rules/) across runs; use a per-test temp dir:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
 /// The allowlist names real files. A stale entry would silently exempt
 /// whatever file next takes that name.
 #[test]
@@ -102,5 +151,14 @@ fn every_allowlisted_file_exists() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     for (f, _) in ALLOWED {
         assert!(src.join(f).is_file(), "allowlisted src/{f} does not exist");
+    }
+    // A line entry that no longer matches anything is stale and should go.
+    for (f, l, _) in ALLOWED_LINES {
+        let text = std::fs::read_to_string(src.join(f))
+            .unwrap_or_else(|e| panic!("allowlisted src/{f} unreadable: {e}"));
+        assert!(
+            text.lines().any(|line| line.trim() == *l),
+            "allowlisted line in src/{f} no longer exists: {l}"
+        );
     }
 }

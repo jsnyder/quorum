@@ -498,9 +498,9 @@ fn dirs_path() -> std::io::Result<PathBuf> {
     // `feedback`/`review` diverge to different `feedback.jsonl` files on one
     // host. It used to be a hand-copied resolver that claimed to match and
     // did not: an empty QUORUM_HOME meant cwd-relative `.quorum` here and
-    // `$HOME/.quorum` in the CLI. Both now call `quorum::state_dir` (#716).
-    // ".quorum" cwd-relative stays the last resort when nothing resolves.
-    let dir = quorum::state_dir::quorum_dir().unwrap_or_else(|| PathBuf::from(".quorum"));
+    // `$HOME/.quorum` in the CLI. Both now call `quorum::state_dir` (#716),
+    // which also owns the no-home fallback and rejects a relative QUORUM_HOME.
+    let dir = quorum::state_dir::quorum_dir().map_err(std::io::Error::other)?;
     // Surface create_dir_all failures so handler initialization fails fast
     // instead of returning a path that subsequent writes will reject.
     std::fs::create_dir_all(&dir)?;
@@ -584,6 +584,20 @@ impl ServerHandler for QuorumHandler {
 mod tests {
     use super::*;
 
+    /// A feedback store path in its own temp dir, kept for the process.
+    ///
+    /// The MCP server and daemon take the user rules root from the store's
+    /// parent (#716). A fixed `/tmp/x.jsonl` store made `/tmp` the state dir,
+    /// so these tests loaded anything in the shared, world-writable
+    /// `/tmp/rules/<lang>/` -- the #558 leak in another form.
+    /// `tests/state_dir_guard.rs` rejects a fixed-path store.
+    fn private_store_path(name: &str) -> PathBuf {
+        tempfile::tempdir()
+            .expect("tempdir for a test feedback store")
+            .keep()
+            .join(name)
+    }
+
     fn test_handler() -> QuorumHandler {
         QuorumHandler {
             config: Config {
@@ -591,7 +605,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/quorum-test-feedback.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -634,7 +648,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/quorum-test-feedback.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         };
@@ -659,7 +673,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/quorum-test-feedback2.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback2.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         };
@@ -911,7 +925,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         };
@@ -940,7 +954,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         };
@@ -964,7 +978,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-handler.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-handler.jsonl")),
             llm_reviewer: None,
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -994,7 +1008,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-handler2.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-handler2.jsonl")),
             llm_reviewer: Some(Arc::new(FakeLlm)),
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -1035,7 +1049,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-barrier.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-barrier.jsonl")),
             llm_reviewer: Some(Arc::new(BarrierLlm { barrier })),
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -1070,7 +1084,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-echo.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-echo.jsonl")),
             llm_reviewer: Some(Arc::new(EchoLlm { sentinel })),
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -1101,7 +1115,7 @@ mod tests {
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-panic.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-panic.jsonl")),
             llm_reviewer: Some(Arc::new(PanicLlm)),
             parse_cache: Arc::new(ParseCache::new(10)),
         }
@@ -1337,7 +1351,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/unused-cache-test.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("unused-cache-test.jsonl")),
             llm_reviewer: None,
             parse_cache: cache.clone(),
         };

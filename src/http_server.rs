@@ -210,7 +210,7 @@ pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonSt
     let config = Config::load(&EnvConfigSource)?;
     // #716: this read `$HOME/.quorum` directly, so the daemon ignored
     // QUORUM_HOME while every CLI command honoured it.
-    let state_dir = quorum::state_dir::quorum_dir().unwrap_or_else(|| PathBuf::from(".quorum"));
+    let state_dir = quorum::state_dir::quorum_dir()?;
     let feedback_path = state_dir.join("feedback.jsonl");
     let feedback_store = FeedbackStore::new(feedback_path);
 
@@ -241,6 +241,20 @@ pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A feedback store path in its own temp dir, kept for the process.
+    ///
+    /// The MCP server and daemon take the user rules root from the store's
+    /// parent (#716). A fixed `/tmp/x.jsonl` store made `/tmp` the state dir,
+    /// so these tests loaded anything in the shared, world-writable
+    /// `/tmp/rules/<lang>/` -- the #558 leak in another form.
+    /// `tests/state_dir_guard.rs` rejects a fixed-path store.
+    fn private_store_path(name: &str) -> PathBuf {
+        tempfile::tempdir()
+            .expect("tempdir for a test feedback store")
+            .keep()
+            .join(name)
+    }
 
     /// `--model` must reach the daemon. Before this, `ReviewRequest` carried
     /// only file_path/code and the handler always used the daemon's own
@@ -275,7 +289,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
             },
-            feedback_store: FeedbackStore::new(PathBuf::from("/tmp/quorum-http-test.jsonl")),
+            feedback_store: FeedbackStore::new(private_store_path("quorum-http-test.jsonl")),
             llm_reviewer: None,
         })
     }
