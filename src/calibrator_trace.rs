@@ -31,6 +31,8 @@ pub enum SeverityChangeReason {
     /// Calibrator wanted to raise severity but the rubric gate refused.
     /// `output_severity == input_severity`, but a boost was attempted.
     BoostBlockedByGate,
+    /// A boost would exceed the severity emitted by the finding's rule.
+    BoostBlockedByRuleCeiling,
     /// FP / wontfix precedent demoted finding to Info.
     /// `output_severity < input_severity`.
     Disputed,
@@ -185,6 +187,10 @@ mod tests {
         for (variant, expected) in [
             (Boosted, "\"boosted\""),
             (BoostBlockedByGate, "\"boost_blocked_by_gate\""),
+            (
+                BoostBlockedByRuleCeiling,
+                "\"boost_blocked_by_rule_ceiling\"",
+            ),
             (Disputed, "\"disputed\""),
             (BoostWeightTooLow, "\"boost_weight_too_low\""),
             (NoMatch, "\"no_match\""),
