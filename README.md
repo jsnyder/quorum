@@ -32,8 +32,9 @@ Releases from v0.34.0 on attach `quorum-darwin-arm64`, `quorum-linux-x86_64` and
 asset=quorum-linux-x86_64
 base=https://github.com/jsnyder/quorum/releases/latest/download
 curl -fsSLO "$base/$asset" && curl -fsSLO "$base/SHA256SUMS"
-grep " $asset\$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
-chmod +x "$asset" && mv "$asset" /usr/local/bin/quorum
+# installs only if the checksum matches (macOS: shasum -a 256 -c -)
+grep " $asset\$" SHA256SUMS | sha256sum -c - &&
+  chmod +x "$asset" && mv "$asset" /usr/local/bin/quorum
 ```
 
 ## Quick Start
