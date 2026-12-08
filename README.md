@@ -25,10 +25,15 @@ cargo install --path . --locked
 ```
 
 ### Pre-built binary
+Releases from v0.34.0 on attach `quorum-darwin-arm64`, `quorum-linux-x86_64` and `quorum-linux-arm64`, with a `SHA256SUMS` file. The Linux binaries need glibc 2.35 or newer and are built without embeddings, so feedback retrieval uses BM25+Jaccard; build from source for the embedding model.
+
 ```bash
-# macOS
-curl -L https://github.com/jsnyder/quorum/releases/latest/download/quorum-darwin-arm64 -o quorum
-chmod +x quorum && mv quorum /usr/local/bin/
+# pick one: quorum-darwin-arm64, quorum-linux-x86_64, quorum-linux-arm64
+asset=quorum-linux-x86_64
+base=https://github.com/jsnyder/quorum/releases/latest/download
+curl -fsSLO "$base/$asset" && curl -fsSLO "$base/SHA256SUMS"
+grep " $asset\$" SHA256SUMS | sha256sum -c -   # macOS: shasum -a 256 -c -
+chmod +x "$asset" && mv "$asset" /usr/local/bin/quorum
 ```
 
 ## Quick Start

@@ -1,0 +1,114 @@
+name: Release
+
+# Pushing a tag vX.Y.Z builds the binaries below and attaches them, with a
+# SHA256SUMS file, to the GitHub release for that tag (#715, #564). A pull
+# request that edits this file runs the build matrix without publishing, so a
+# broken release build shows up before the tag is pushed.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: prepare release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      created: ${{ steps.release.outputs.created }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # A tag that disagrees with Cargo.toml would ship binaries whose
+      # `quorum version` contradicts the release they are attached to.
+      - name: tag matches Cargo.toml version
+        run: |
+          want="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "$want" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version ($want)"
+            exit 1
+          fi
+      # Use a release that already exists (written by hand); otherwise create
+      # a draft so `releases/latest/download` never serves a release that has
+      # no binaries yet. `publish` takes the draft live once assets are up.
+      - name: create draft release if missing
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes
+            echo "created=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: build (${{ matrix.asset }})
+    needs: prepare
+    # Runs without `prepare` on a pull request; on a tag push it must succeed.
+    if: always() && (needs.prepare.result == 'success' || github.event_name == 'pull_request')
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux builds on 22.04 so the binary runs on glibc >= 2.35.
+          # ponytail: no embeddings on Linux; fastembed brings ort/ONNX and
+          # openssl. Add a full-feature Linux asset when someone needs it.
+          - os: ubuntu-22.04
+            asset: quorum-linux-x86_64
+            features: --no-default-features
+          - os: ubuntu-22.04-arm
+            asset: quorum-linux-arm64
+            features: --no-default-features
+          - os: macos-latest
+            asset: quorum-darwin-arm64
+            features: ''
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable (snapshot)
+      - name: cargo build --release
+        run: cargo build --release --locked ${{ matrix.features }}
+      - name: smoke test
+        run: |
+          cp target/release/quorum "${{ matrix.asset }}"
+          ./${{ matrix.asset }} version
+      - name: upload to release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" "${{ matrix.asset }}" --clobber
+
+  publish:
+    name: checksums and publish
+    needs: [prepare, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: SHA256SUMS
+        run: |
+          mkdir assets && cd assets
+          gh release download "$GITHUB_REF_NAME" --pattern 'quorum-*'
+          sha256sum quorum-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --clobber
+      - name: publish draft
+        if: needs.prepare.outputs.created == 'true'
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false --latest
