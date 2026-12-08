@@ -129,6 +129,9 @@ jobs:
         run: gh release upload "$GITHUB_REF_NAME" assets/* --clobber
       - name: publish if draft
         run: |
-          if [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]; then
+          # Assign first: bash -e ignores a failed $(...) inside [ ], which
+          # would report success and leave the release a draft.
+          is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
+          if [ "$is_draft" = true ]; then
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest
           fi
