@@ -20,16 +20,10 @@ axes = []
 # ...and their planted positives are not findings either: without these, a PR
 # that touches a rule fixture got an inline comment on every `# ruleid:` line
 # (#727). Suppressed findings are still counted in the summary.
-# ponytail: tests/fixtures/** is left out: tests/cli.rs reviews those files
-# from the repo root and asserts on their findings.
-[[suppress]]
-pattern = ""
-file = "eval/corpus/**"
-reason = "planted fixture positives (#727)"
-[[suppress]]
-pattern = ""
-file = "eval/axes/corpus/**"
-reason = "planted fixture positives (#727)"
+# Only the rule fixtures: eval/axes/run_axes.py and the benchmark review the
+# eval corpora with --axes, which bypasses [[scope]] but not [[suppress]], so
+# suppressing them would zero every eval. tests/fixtures/** is left out too:
+# tests/cli.rs reviews those files from the repo root and asserts on them.
 [[suppress]]
 pattern = ""
 file = "rules/**/tests/**"

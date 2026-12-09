@@ -301,6 +301,28 @@ pub fn relative_to_root(file: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The repository's own config must not suppress anything the evals
+    /// review: run_axes.py passes --axes, which bypasses [[scope]] but not
+    /// [[suppress]], so a fixture-style suppression there zeroes every eval
+    /// (caught by CodeRabbit on #742). The rule fixtures it does suppress
+    /// stay suppressed (#727).
+    #[test]
+    fn repo_config_never_suppresses_eval_corpora() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cfg = load(root).expect("repo .quorum/review.toml loads");
+        for path in [
+            "eval/axes/corpus/security/upload.py",
+            "eval/corpus/rust/x.rs",
+            "eval/real/corpus/x.py",
+        ] {
+            assert!(cfg.suppress_for(path).is_empty(), "{path} is suppressed");
+        }
+        assert!(
+            !cfg.suppress_for("rules/python/tests/eval-exec-non-literal.py")
+                .is_empty()
+        );
+    }
+
     use super::*;
 
     const SAMPLE: &str = r#"
