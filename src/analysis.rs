@@ -739,11 +739,11 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
 ];
 
 /// #228: a value that is wholly one GitHub Actions `${{ ... }}` expression is
-/// resolved by the runner, like `!secret`. Short quoted literals inside it are
-/// operators' operands (`inputs.token != ''`) or format strings
-/// (`format('Bearer {0}', secrets.X)`); a literal of 8+ characters with no
-/// `{` placeholder (`${{ 'sk-live-abc123' }}`) is a credential in the file,
-/// and so is text between two expressions (`${{ a }}key${{ b }}`).
+/// resolved by the runner, like `!secret`, provided it reads a context
+/// (`secrets.`, `inputs.`, ...). Comparison operands, format strings and
+/// path prefixes inside it are not credentials; a credential-shaped literal
+/// (`secrets.X || 'sk-live-abc123'`), a bare literal expression, and text
+/// between two expressions (`${{ a }}key${{ b }}`) are.
 fn is_github_expression_reference(value: &str) -> bool {
     // Decode YAML quoting first: a single-quoted scalar writes `'` as `''`.
     let decoded = if let Some(s) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
@@ -769,14 +769,29 @@ fn is_github_expression_reference(value: &str) -> bool {
         return false;
     }
     // Odd-indexed pieces of a split on `'` are the single-quoted literals
-    // (GitHub expressions only have single-quoted strings). Short operands
-    // (`!= ''`) and format strings with `{0}` placeholders are allowed.
+    // (GitHub expressions only have single-quoted strings). A literal counts
+    // as a credential when it is credential-shaped (8+ chars, letters and
+    // digits, not a `{0}` format string) and is not a comparison operand
+    // (`matrix.os == 'ubuntu-22.04'`).
+    // ponytail: shape heuristic; an all-letter literal secret slips through.
+    let pieces: Vec<&str> = inner.split('\'').collect();
     let placeholder = |lit: &str| (0..10).any(|i| lit.contains(&format!("{{{i}}}")));
-    !inner
-        .split('\'')
-        .skip(1)
-        .step_by(2)
-        .any(|lit| lit.len() >= 8 && !placeholder(lit))
+    let compared = |i: usize| {
+        let before = pieces[i - 1].trim_end();
+        let after = pieces.get(i + 1).map_or("", |s| s.trim_start());
+        before.ends_with("==")
+            || before.ends_with("!=")
+            || after.starts_with("==")
+            || after.starts_with("!=")
+    };
+    !(1..pieces.len()).step_by(2).any(|i| {
+        let lit = pieces[i];
+        lit.len() >= 8
+            && lit.chars().any(|c| c.is_ascii_alphabetic())
+            && lit.chars().any(|c| c.is_ascii_digit())
+            && !placeholder(lit)
+            && !compared(i)
+    })
 }
 
 /// Check whether the value side of a block_mapping_pair uses a safe tag
@@ -3126,6 +3141,10 @@ def process(items=None):
             "\"${{ github.token }}\"",
             "${{ inputs.token != '' && inputs.token || secrets.GITHUB_TOKEN }}",
             "${{ format('Bearer {0}', secrets.X) }}",
+            // quorum CI on #738: comparison operands and path prefixes.
+            "${{ github.event_name == 'pull_request' && secrets.A || secrets.B }}",
+            "${{ matrix.os == 'ubuntu-22.04' && secrets.A || secrets.B }}",
+            "${{ startsWith(github.ref, 'refs/tags/') && secrets.A || '' }}",
         ] {
             assert!(is_github_expression_reference(ok), "{ok}");
         }
