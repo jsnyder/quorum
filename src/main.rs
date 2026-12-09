@@ -49,6 +49,7 @@ mod dimensions;
 #[allow(dead_code)]
 mod enrichment_policy;
 #[allow(dead_code)]
+mod feedback_pull;
 mod formatting;
 #[allow(dead_code)]
 mod github_report;
@@ -683,6 +684,9 @@ async fn main() -> anyhow::Result<()> {
         }
         cli::Command::Daemon(opts) => {
             run_daemon(opts).await?;
+        }
+        cli::Command::Feedback(opts) if opts.pull.is_some() => {
+            std::process::exit(run_feedback_pull(opts).await)
         }
         cli::Command::Feedback(opts) => {
             backfill_linkage_opportunistic();
@@ -5255,6 +5259,170 @@ fn run_feedback_inner(
     };
 
     (0, output)
+}
+
+/// `quorum feedback --pull owner/repo#N` (#734).
+async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
+    let spec = opts.pull.as_deref().unwrap_or_default();
+    let (repo_flag, pr) = match spec.rsplit_once('#') {
+        Some((r, n)) => (Some(r), n),
+        None => (None, spec),
+    };
+    let Ok(pr) = pr.trim().parse::<u64>() else {
+        eprintln!("Error: --pull takes owner/repo#N or N, got {spec:?}");
+        return 3;
+    };
+    let ctx = match github_report::resolve_github_context(None, repo_flag) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
+    // Tests point this at a local mock. Only https, or plain http to
+    // loopback, since the request carries the GitHub token.
+    // ponytail: read here only; `report` still uses the default base.
+    let api_base = std::env::var("QUORUM_GITHUB_API_BASE").ok().filter(|b| {
+        b.starts_with("https://")
+            || b.starts_with("http://127.0.0.1:")
+            || b.starts_with("http://localhost:")
+    });
+    let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: failed to initialize HTTP client: {e}");
+            return 3;
+        }
+    };
+    let comments = match github_report::fetch_review_comments(
+        &client,
+        &ctx.owner,
+        &ctx.repo,
+        pr,
+        &ctx.token,
+        api_base.as_deref(),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Error: failed to list review comments: {e}");
+            return 3;
+        }
+    };
+
+    let mut writers = std::collections::HashSet::new();
+    for login in feedback_pull::candidate_repliers(&comments) {
+        match github_report::has_push_access(
+            &client,
+            &ctx.owner,
+            &ctx.repo,
+            &login,
+            &ctx.token,
+            api_base.as_deref(),
+        )
+        .await
+        {
+            Ok(true) => {
+                writers.insert(login);
+            }
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("Error: failed to check push access for {login}: {e}");
+                return 3;
+            }
+        }
+    }
+
+    let home = quorum_dir();
+    let repo_key = format!("{}/{}", ctx.owner, ctx.repo);
+    let ledger_path = home.join("feedback_pulled.jsonl");
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        eprintln!("Error: {}: {e}", home.display());
+        return 3;
+    }
+    // One pull at a time: read, plan and record are not atomic otherwise.
+    let lock = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(quorum::file_util::sidecar_lock_path(&ledger_path))
+        .and_then(|f| fs2::FileExt::lock_exclusive(&f).map(|()| f))
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("Error: could not lock the pull ledger: {e}");
+            return 3;
+        }
+    };
+    let ledger_text = match std::fs::read_to_string(&ledger_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            eprintln!("Error: cannot read {}: {e}", ledger_path.display());
+            return 3;
+        }
+    };
+    let ingested: std::collections::HashSet<u64> = ledger_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["repo"] == repo_key.as_str())
+        .filter_map(|v| v["comment_id"].as_u64())
+        .collect();
+    let planned = feedback_pull::plan(&comments, &ingested, &writers);
+    let feedback_path = home.join("feedback.jsonl");
+    let mut recorded = 0;
+    for p in &planned {
+        // Ledger first: if recording then fails, the verdict is lost and can
+        // be recorded by hand; the other order could record it twice, and
+        // rows cannot be retracted (#514).
+        let line = serde_json::json!({"repo": repo_key, "pr": pr, "comment_id": p.parent_comment_id, "reply_id": p.reply_id});
+        if let Err(e) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&ledger_path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()))
+        {
+            eprintln!("Error: could not update {}: {e}", ledger_path.display());
+            return 3;
+        }
+        let (code, out) = run_feedback_inner(
+            &p.file,
+            &p.finding.title,
+            p.verdict.verdict,
+            &p.verdict.reason,
+            p.finding.model.as_deref(),
+            None,
+            Some(&p.finding.category),
+            p.verdict.fp_kind.clone(),
+            None,
+            Some(feedback::Provenance::Human),
+            true,
+            &feedback_path,
+            None,
+            Some(&home),
+        );
+        if code != 0 {
+            eprintln!(
+                "{out}\nError: comment {} is marked pulled but its verdict was not recorded; record it with `quorum feedback --file {} --finding {:?} --verdict {} --reason ...`",
+                p.parent_comment_id, p.file, p.finding.title, p.verdict.verdict
+            );
+            return code;
+        }
+        recorded += 1;
+        println!("{out}");
+    }
+    eprintln!(
+        "Pulled {recorded} verdict(s) from {repo_key}#{pr} ({} already pulled)",
+        ingested.len()
+    );
+    drop(lock);
+    0
 }
 
 /// CLI entry point for `quorum feedback`.

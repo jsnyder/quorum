@@ -756,11 +756,11 @@ pub enum FpKindArg {
 #[derive(Parser)]
 pub struct FeedbackOpts {
     /// File path the finding was about
-    #[arg(long)]
+    #[arg(long, required_unless_present = "pull", default_value = "")]
     pub file: String,
 
     /// Finding title or substring to match
-    #[arg(long)]
+    #[arg(long, required_unless_present = "pull", default_value = "")]
     pub finding: String,
 
     /// Verdict: tp, fp, partial, wontfix, context_misleading
@@ -768,12 +768,20 @@ pub struct FeedbackOpts {
     // A previous `PossibleValuesParser` rejected case/whitespace variants
     // before `parse_verdict` (which trims + lowercases) could normalize them —
     // inconsistent with our own contract.
-    #[arg(long)]
+    #[arg(long, required_unless_present = "pull", default_value = "")]
     pub verdict: String,
 
     /// Reason for the verdict
-    #[arg(long)]
+    #[arg(long, required_unless_present = "pull", default_value = "")]
     pub reason: String,
+
+    /// Record verdicts from replies to quorum's inline comments on a PR
+    /// (#734): `owner/repo#N`, or `N` for the current repository. A reply
+    /// from someone with push access whose first line is `tp`, `tp: why`,
+    /// `fp: why`, `fp <kind>: why`, `partial: why` or `wontfix: why` becomes
+    /// a Human-path row; each comment is pulled once.
+    #[arg(long, conflicts_with_all = ["file", "finding", "verdict", "reason", "from_agent"])]
+    pub pull: Option<String>,
 
     /// Model that produced the finding (optional)
     #[arg(long)]
