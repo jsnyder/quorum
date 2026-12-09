@@ -501,3 +501,35 @@ fn refusal_leaves_the_finding_to_p_real_and_is_announced() {
         "{stderr}"
     );
 }
+
+/// A fit where every call is refused says so (exit 3), not "needs more
+/// history" (CodeRabbit on #755).
+#[test]
+fn calibrate_reports_refusals_when_no_stacker_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"answers": [
+                    {"name": "real", "type": "refusal"}, {"name": "act", "type": "refusal"},
+                ]})),
+            )
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("refused 400 of 400"), "{stderr}");
+}

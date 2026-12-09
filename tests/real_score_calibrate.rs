@@ -234,9 +234,11 @@ threshold = 0.5
 [real_score.weights]
 [real_score.decision]
 model = "luna-test"
+prompt_version = 2
 n_samples = 400
 w_real = 0.5
-w_decision = 1.0
+w_dec_real = 1.0
+w_dec_act = 0.5
 intercept = 0.0
 threshold = 0.4
 "#,
@@ -261,4 +263,71 @@ threshold = 0.4
         "deployed stacker dropped: {text}"
     );
     assert!(stderr.contains("kept the decision stacker"), "{stderr}");
+}
+
+/// A deployed stacker fitted for another prompt version is dropped, not
+/// carried forward: keeping it would fail every review until a refit that
+/// may not fit (CodeRabbit on #755).
+#[test]
+fn recalibration_drops_a_stacker_for_another_prompt_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = String::new();
+    for k in 0..150 {
+        let ts = format!("2026-11-{:02}T00:00:00Z", k % 28 + 1);
+        rows += &format!(
+            "{}\n{}\n",
+            serde_json::json!({"file_path": "src/a.py", "finding_title": "noisy-rule: flagged",
+                "finding_category": "maintainability", "verdict": if k % 30 == 0 { "tp" } else { "fp" },
+                "reason": "r", "model": null, "timestamp": ts, "provenance": "human"}),
+            serde_json::json!({"file_path": "src/b.rs", "finding_title": "Unchecked index",
+                "finding_category": "correctness", "verdict": if k % 10 == 0 { "fp" } else { "tp" },
+                "reason": "r", "model": "m", "timestamp": ts, "provenance": "human"}),
+        );
+    }
+    std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    std::fs::write(
+        dir.path().join("calibrator_model.toml"),
+        r#"word_lor = {}
+family_fp_rate = {}
+language_fp_rate = {}
+[meta]
+computed_at = "2026-06-10"
+feedback_count = 1
+global_fp_rate = 0.2
+[weights]
+score = 0.5
+word_lor = 1.0
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+[real_score]
+computed_at = "2026-12-01"
+n_samples = 5000
+n_false = 1500
+intercept = 1.0
+threshold = 0.5
+[real_score.weights]
+[real_score.decision]
+model = "luna-test"
+n_samples = 400
+w_real = 0.5
+w_decision = 1.0
+intercept = 0.0
+threshold = 0.4
+"#,
+    )
+    .unwrap();
+    let out = support::quorum_with_quorum_home(dir.path())
+        .arg("calibrate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let text = std::fs::read_to_string(dir.path().join("calibrator_model.toml")).unwrap();
+    let model: toml::Value = toml::from_str(&text).unwrap();
+    assert!(
+        model["real_score"].get("decision").is_none(),
+        "stale stacker kept: {text}"
+    );
+    assert!(stderr.contains("dropped the decision stacker"), "{stderr}");
 }

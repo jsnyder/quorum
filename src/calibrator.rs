@@ -1606,8 +1606,11 @@ pub fn top_precedents<'a>(
     feedback: &'a [FeedbackEntry],
     k: usize,
 ) -> Vec<&'a FeedbackEntry> {
+    // Only verdicts with an outcome can be evidence; partial and
+    // out-of-scope rows must not take the slots (CodeRabbit on #755).
     let mut scored: Vec<(f64, &FeedbackEntry)> = feedback
         .iter()
+        .filter(|e| crate::decision_evidence::outcome(e).is_some())
         .map(|e| (finding_feedback_similarity(finding, e), e))
         .filter(|(s, _)| *s > 0.0)
         .collect();
@@ -6369,6 +6372,28 @@ mod tests {
             "src/a.rs",
         );
         assert!(!d.suppressed, "P(real) not in the combined score");
+    }
+
+    /// CodeRabbit on #755: rows with no outcome (partial) ranked first could
+    /// fill every candidate slot and leave a finding with no precedents.
+    #[test]
+    fn top_precedents_ranks_only_verdicts_with_an_outcome() {
+        let f = finding_at(
+            "Unchecked index in parser",
+            "correctness",
+            Severity::High,
+            "x",
+        );
+        let mut rows: Vec<FeedbackEntry> = (0..30)
+            .map(|_| fb("Unchecked index in parser", "correctness", Verdict::Partial))
+            .collect();
+        rows.push(fb("Unchecked index", "correctness", Verdict::Tp));
+        let top = top_precedents(&f, &rows, 20);
+        assert!(
+            top.iter().all(|e| e.verdict != Verdict::Partial),
+            "partial ranked"
+        );
+        assert_eq!(top.len(), 1);
     }
 
     #[test]

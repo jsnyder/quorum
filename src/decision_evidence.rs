@@ -164,10 +164,10 @@ pub fn evidence(i: &Input, earlier: &[&FeedbackEntry], precedents: &[&FeedbackEn
             "title": clean(&i.title, 300),
             "category": if i.category.trim().is_empty() { "unknown".to_string() } else { clean(i.category.trim(), 60) },
             "file": clean(&i.file_path, 200),
-            "source": i.model.as_deref().map_or(source, |m| format!("LLM reviewer {}", clean(m, 80))),
+            "source": clean(&i.model.as_deref().map_or(source, |m| format!("LLM reviewer {m}")), 120),
         },
         "history": {
-            "group": what,
+            "group": clean(&what, 200),
             "fixed": fixed,
             "declined_not_worth_fixing": declined,
             "rejected_as_false_positive": rejected,
@@ -373,6 +373,18 @@ mod tests {
         assert_eq!(d["history"]["fixed"], 0, "{text}");
         assert!(!d["finding"]["title"].as_str().unwrap().contains('\n'));
         assert!(!text.contains('\r'));
+    }
+
+    #[test]
+    fn derived_labels_are_redacted_before_serialization() {
+        // CodeRabbit on #755: `found_by` flows into source and history group;
+        // JSON escaping would hide a quoted secret from the final redactor.
+        let i = Input {
+            title: "t".into(),
+            agent: Some("x password=\"hunter2-very-secret\"".into()),
+            ..Default::default()
+        };
+        assert!(!evidence(&i, &[], &[]).contains("hunter2"));
     }
 
     #[test]

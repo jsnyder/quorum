@@ -6285,6 +6285,13 @@ fn fit_decision_stacker(
         })
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
+        if refused > 0 && fit_rows.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
+            anyhow::bail!(
+                "the decision model refused {refused} of {} calls, too many to fit a stacker; \
+                 try another --decision-model",
+                failed + fit_rows.len() + refused
+            );
+        }
         if failed > 0 {
             anyhow::bail!(
                 "{failed} of {} /decisions calls failed; check the endpoint and the model name. First error: {}",
@@ -6487,6 +6494,21 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             let mut real_score = m.real_score.take().or(prior.real_score.take());
             // Fitting a stacker costs paid calls: a run that fits none keeps
             // the deployed one rather than switching the feature off.
+            // A stacker fitted for another prompt version is dropped, not
+            // kept: it would fail every review until a refit (#755).
+            let prior_stacker = match prior_stacker {
+                Some(st) if st.prompt_version != quorum::decision_evidence::PROMPT_VERSION => {
+                    eprintln!(
+                        "Real score: dropped the decision stacker for {} (prompt v{}, this quorum \
+                         asks v{}); refit with --decision-model to use one",
+                        st.model,
+                        st.prompt_version,
+                        quorum::decision_evidence::PROMPT_VERSION
+                    );
+                    None
+                }
+                other => other,
+            };
             if let (Some(rs), Some(st)) = (real_score.as_mut(), prior_stacker)
                 && rs.decision.is_none()
             {
