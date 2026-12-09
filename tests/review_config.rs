@@ -193,6 +193,57 @@ fn the_judge_is_not_sent_a_file_a_scope_excludes() {
     );
 }
 
+/// #727: an empty `pattern` scoped by `file` suppresses every finding in
+/// those files (planted rule-fixture positives), and nothing outside them.
+/// Unscoped, an empty pattern is a config error: it would suppress everything.
+#[test]
+fn an_empty_pattern_with_a_file_glob_suppresses_the_whole_file() {
+    let (proj, src, _test, fixture) =
+        project("[[suppress]]\npattern = \"\"\nfile = \"fixtures/**\"\n");
+    let home = tempfile::tempdir().unwrap();
+    let run = |f: &Path| {
+        support::quorum(home.path())
+            .current_dir(proj.path())
+            .arg("review")
+            .arg("--json")
+            .arg(f)
+            .output()
+            .unwrap()
+    };
+    let fx = run(&fixture);
+    let stderr = String::from_utf8_lossy(&fx.stderr);
+    assert!(
+        stderr.contains("suppressed"),
+        "fixture finding not suppressed: {stderr}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&fx.stdout).contains("unwrap"),
+        "fixture finding still printed"
+    );
+    // Control: the same code outside the glob is still reported.
+    let out = run(&src);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("unwrap"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("suppressed"));
+
+    // Without `file`, an empty pattern would suppress the whole repository:
+    // a config error (exit 3) like any other, not a silent mute.
+    let (proj, src, _test, _fixture) = project("[[suppress]]\npattern = \"\"\n");
+    let out = support::quorum(home.path())
+        .current_dir(proj.path())
+        .arg("review")
+        .arg("--json")
+        .arg(&src)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("empty pattern"));
+}
+
 /// `file` in a `[[suppress]]` rule here is relative to the config, like a
 /// scope's `paths`: the rule applies whatever directory the review runs from.
 #[test]

@@ -158,8 +158,17 @@ const GLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 
 impl ReviewConfig {
     /// Every glob must be a glob. Checked at load so a typo is an error
-    /// naming the pattern, not a scope that silently matches nothing.
+    /// naming the pattern, not a scope that silently matches nothing. An
+    /// empty suppress `pattern` matches every title, so it needs a `file`
+    /// glob (#727); without one it would mute the whole repository.
     pub fn validate_globs(&self) -> Result<(), String> {
+        if self
+            .suppress
+            .iter()
+            .any(|r| r.pattern.trim().is_empty() && r.file.is_none())
+        {
+            return Err("[[suppress]] with an empty pattern needs a `file` glob in .quorum/review.toml (it would suppress every finding)".into());
+        }
         let scope_globs = self.scopes.iter().flat_map(|s| s.paths.iter());
         let suppress_globs = self.suppress.iter().filter_map(|r| r.file.as_ref());
         for g in scope_globs.chain(suppress_globs) {
