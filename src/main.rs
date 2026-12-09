@@ -5130,6 +5130,10 @@ fn run_feedback_inner(
     // #736: the reviewer that raised the finding, when the caller judged it.
     found_by: Option<&str>,
 ) -> (i32, String) {
+    let found_by = found_by.map(|a| a.trim().to_ascii_lowercase());
+    if found_by.as_deref() == Some("") {
+        return (3, "Error: --found-by needs a reviewer name".into());
+    }
     let mut verdict = match cli::parse_verdict(verdict_str) {
         Ok(v) => v,
         Err(e) => {
@@ -5180,7 +5184,7 @@ fn run_feedback_inner(
     let rule_id = attribution.rule_id.clone();
 
     let entry = feedback::FeedbackEntry {
-        found_by: found_by.map(|a| a.trim().to_ascii_lowercase()),
+        found_by,
         file_path: file.to_string(),
         finding_title: finding.to_string(),
         // Mirror record_external/MCP normalization: trim and treat blank as

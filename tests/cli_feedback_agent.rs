@@ -393,3 +393,25 @@ fn found_by_conflicts_with_from_agent() {
     .failure();
     assert!(!home.path().join(".quorum/feedback.jsonl").exists());
 }
+
+#[test]
+fn blank_found_by_is_rejected_and_writes_nothing() {
+    let home = TempDir::new().unwrap();
+    run_feedback(
+        home.path(),
+        &[
+            "--file",
+            "src/a.rs",
+            "--finding",
+            "x",
+            "--verdict",
+            "tp",
+            "--reason",
+            "r",
+            "--found-by",
+            "   ",
+        ],
+    )
+    .failure();
+    assert!(!home.path().join(".quorum/feedback.jsonl").exists());
+}
