@@ -391,38 +391,58 @@ async fn main() -> anyhow::Result<()> {
             // Context dims (Task 6.3): --by-source/--by-reviewed-repo/--misleading.
             // Context dims compose with --rolling by restricting aggregation to
             // the chronologically-last N records.
-            if opts.by_rule {
+            if opts.by_rule || opts.by_category || opts.by_quarter {
                 let fb_store = feedback::FeedbackStore::new(quorum_home.join("feedback.jsonl"));
-                let entries = match fb_store.load_all() {
+                let mut entries = match fb_store.load_all() {
                     Ok(e) => e,
                     Err(e) => {
                         eprintln!("error: cannot read feedback store: {e}");
                         std::process::exit(3);
                     }
                 };
-                // #523: `rule_id` was never written, so every row on disk is
-                // legacy and the view returned [] by construction. Derivation
-                // recovers the id from the title prefix bundled ast-grep
-                // findings already render, but only for ids that are actually
-                // declared -- see `derive_rule_id`.
-                //
-                // Degrades to today's behaviour rather than failing: if the
-                // rules directory is unreadable (an installed binary whose
-                // CARGO_MANIFEST_DIR no longer exists), the set is empty,
-                // nothing is derived, and only recorded rule_ids are grouped.
-                let known_rule_ids: std::collections::HashSet<String> = {
-                    let cwd =
-                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-                    // #716: the same user rules root `review` loads.
-                    let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
-                    let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
-                    meta.keys()
-                        .filter_map(|k| k.rsplit('/').next())
-                        .map(String::from)
-                        .collect()
+                // `--since` (validated YYYY-MM-DD by clap), inclusive, in UTC.
+                // ponytail: these three views only; the rest of stats ignores it (filed).
+                if let Some(d) = opts.since.as_deref()
+                    && let Ok(d) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                {
+                    entries.retain(|e| e.timestamp.date_naive() >= d);
+                }
+                let (mode, label, slices) = if opts.by_category {
+                    let mut s = dimensions::group_by_category(&entries);
+                    s.truncate(opts.top.unwrap_or(usize::MAX));
+                    ("by-category", "Category", s)
+                } else if opts.by_quarter {
+                    (
+                        "by-quarter",
+                        "Quarter",
+                        dimensions::group_by_quarter(&entries),
+                    )
+                } else {
+                    // #523: `rule_id` was never written, so every row on disk is
+                    // legacy and the view returned [] by construction. Derivation
+                    // recovers the id from the title prefix bundled ast-grep
+                    // findings already render, but only for ids that are actually
+                    // declared -- see `derive_rule_id`.
+                    //
+                    // Degrades to today's behaviour rather than failing: if the
+                    // rules directory is unreadable (an installed binary whose
+                    // CARGO_MANIFEST_DIR no longer exists), the set is empty,
+                    // nothing is derived, and only recorded rule_ids are grouped.
+                    let known_rule_ids: std::collections::HashSet<String> = {
+                        let cwd = std::env::current_dir()
+                            .unwrap_or_else(|_| std::path::PathBuf::from("."));
+                        // #716: the same user rules root `review` loads.
+                        let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
+                        let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
+                        meta.keys()
+                            .filter_map(|k| k.rsplit('/').next())
+                            .map(String::from)
+                            .collect()
+                    };
+                    let s =
+                        dimensions::group_by_rule(&entries, opts.rule.as_deref(), &known_rule_ids);
+                    ("by-rule", "Rule", s)
                 };
-                let slices =
-                    dimensions::group_by_rule(&entries, opts.rule.as_deref(), &known_rule_ids);
 
                 let is_pipe = !std::io::IsTerminal::is_terminal(&std::io::stdout());
                 let use_compact = output::should_use_compact(opts.compact);
@@ -430,7 +450,7 @@ async fn main() -> anyhow::Result<()> {
 
                 if use_json {
                     let payload = serde_json::json!({
-                        "mode": "by-rule",
+                        "mode": mode,
                         "rows": slices,
                         "meta": {
                             "total_feedback_entries": entries.len(),
@@ -447,7 +467,7 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     println!(
                         "{:<55} {:>4} {:>4} {:>4} {:>4} {:>6} {:>5}",
-                        "Rule", "TP", "FP", "Part", "Won't", "Prec%", "Total"
+                        label, "TP", "FP", "Part", "Won't", "Prec%", "Total"
                     );
                     println!("{}", "-".repeat(85));
                     for s in &slices {

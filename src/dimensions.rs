@@ -712,26 +712,62 @@ pub fn group_by_rule(
     glob_filter: Option<&str>,
     known_rule_ids: &HashSet<String>,
 ) -> Vec<RuleDimensionSlice> {
+    group_by(entries, |entry| {
+        let (rule_id, was_derived) = match &entry.rule_id {
+            Some(r) if !r.is_empty() => (r.clone(), false),
+            _ => (derive_rule_id(&entry.finding_title, known_rule_ids)?, true),
+        };
+        if let Some(pattern) = glob_filter
+            && !glob_match(pattern, &rule_id)
+        {
+            return None;
+        }
+        Some((rule_id, was_derived))
+    })
+}
+
+/// #709: per-category precision. Case-insensitive; a blank category is
+/// one `uncategorized` bucket.
+pub fn group_by_category(entries: &[FeedbackEntry]) -> Vec<RuleDimensionSlice> {
+    group_by(entries, |e| {
+        let c = e.finding_category.trim().to_lowercase();
+        Some((
+            if c.is_empty() {
+                "uncategorized".into()
+            } else {
+                c
+            },
+            false,
+        ))
+    })
+}
+
+/// #737: per-quarter precision (`2026-Q4`), oldest first so it reads as a
+/// time series; precision drift is invisible in an all-time total.
+pub fn group_by_quarter(entries: &[FeedbackEntry]) -> Vec<RuleDimensionSlice> {
+    use chrono::Datelike;
+    let mut slices = group_by(entries, |e| {
+        let t = e.timestamp;
+        Some((format!("{}-Q{}", t.year(), t.month0() / 3 + 1), false))
+    });
+    slices.sort_by(|a, b| a.key.cmp(&b.key));
+    slices
+}
+
+/// Verdict counts per key, largest first. `key` returns the bucket and
+/// whether that key was derived rather than recorded, or None to skip.
+fn group_by(
+    entries: &[FeedbackEntry],
+    key: impl Fn(&FeedbackEntry) -> Option<(String, bool)>,
+) -> Vec<RuleDimensionSlice> {
     // (tp, fp, partial, wontfix, derived)
     let mut buckets: HashMap<String, (u32, u32, u32, u32, u32)> = HashMap::new();
 
     for entry in entries {
-        let (rule_id, was_derived) = match &entry.rule_id {
-            Some(r) if !r.is_empty() => (r.clone(), false),
-            _ => match derive_rule_id(&entry.finding_title, known_rule_ids) {
-                Some(r) => (r, true),
-                None => continue,
-            },
-        };
-        let rule_id = &rule_id;
-
-        if let Some(pattern) = glob_filter
-            && !glob_match(pattern, rule_id)
-        {
+        let Some((k, was_derived)) = key(entry) else {
             continue;
-        }
-
-        let counts = buckets.entry(rule_id.clone()).or_default();
+        };
+        let counts = buckets.entry(k).or_default();
         if was_derived {
             counts.4 += 1;
         }

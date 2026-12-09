@@ -29,6 +29,8 @@ cargo run -- stats --by-repo                 # dimensional stats by repo
 cargo run -- stats --by-caller               # dimensional stats by caller
 cargo run -- stats --by-file                 # file hotspot ranking from feedback
 cargo run -- stats --by-file --top 10        # top N file hotspots
+cargo run -- stats --by-category             # tp/fp/partial/wontfix + precision per finding category (case-insensitive; blank = uncategorized; --top N)
+cargo run -- stats --by-quarter              # the same per calendar quarter, oldest first: precision drift shows here, not in all-time totals
 cargo run -- stats --rolling 50              # rolling 50-review windows
 cargo run -- stats --skills                  # per-axis skill audit rollup (zero-finding streaks)
 cargo run -- stats --integrator              # integrator decisions + severity clamp transitions
@@ -202,6 +204,7 @@ Not consulted yet (scopes and notes): `--deep`, `--ensemble`, `--daemon`, `--mod
 
 Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and Q4 2026 (per-quarter table in #737, from `feedback.jsonl`) while nothing flagged it. Two habits keep it visible.
 
+- `quorum stats --by-quarter` is the per-quarter precision table from #737; check it alongside the evals.
 - **Before tagging a release**, run `eval/axes/run_axes.py` and `eval/real` on `main` and compare with the last scorecard in `eval/*/results/`. `.github/workflows/eval-monthly.yml` also runs eval/axes monthly against the latest release and posts on #737.
 - A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
 

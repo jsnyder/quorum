@@ -427,6 +427,7 @@ pub struct BackfillLinkageOpts {
 }
 
 #[derive(Parser)]
+#[command(group(clap::ArgGroup::new("top_view").args(["by_file", "by_category"])))]
 pub struct StatsOpts {
     /// Output as JSON
     #[arg(long)]
@@ -479,6 +480,14 @@ pub struct StatsOpts {
     #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_rule"])]
     pub by_file: bool,
 
+    /// Per-category TP/FP/precision breakdown from feedback (#709)
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_quarter", "by_version", "integrator", "skills"])]
+    pub by_category: bool,
+
+    /// Per-quarter TP/FP/precision from feedback, oldest first (#737)
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_version", "integrator", "skills"])]
+    pub by_quarter: bool,
+
     /// Per-rule TP/FP/precision breakdown from feedback
     #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file"])]
     pub by_rule: bool,
@@ -500,8 +509,8 @@ pub struct StatsOpts {
     #[arg(long, requires = "by_rule")]
     pub rule: Option<String>,
 
-    /// Limit output rows for --by-file (default: show all)
-    #[arg(long, requires = "by_file", value_parser = parse_top_n)]
+    /// Limit output rows for --by-file or --by-category (default: show all)
+    #[arg(long, requires = "top_view", value_parser = parse_top_n)]
     pub top: Option<usize>,
 
     /// Hide dimensional highlights (top repos/callers/rolling) from the
@@ -1921,6 +1930,17 @@ mod tests {
         use clap::Parser;
         let res = Args::try_parse_from(["quorum", "stats", "--by-file", "--rolling", "10"]);
         assert!(res.is_err(), "--by-file and --rolling should conflict");
+    }
+
+    #[test]
+    fn stats_feedback_breakdowns_conflict_with_audit_views() {
+        use clap::Parser;
+        for view in ["--by-category", "--by-quarter"] {
+            for other in ["--integrator", "--skills", "--by-version", "--by-rule"] {
+                let res = Args::try_parse_from(["quorum", "stats", view, other]);
+                assert!(res.is_err(), "{view} with {other} should conflict");
+            }
+        }
     }
 
     #[test]
