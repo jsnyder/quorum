@@ -937,21 +937,17 @@ impl OpenAiClient {
         })
     }
 
-    /// #748: P(yes) from a decision model for one predicate question
-    /// (`POST {base}/decisions`, as LiteLLM and OpenAI serve it). Not a
-    /// standard chat endpoint, so callers treat any error as "no decision"
-    /// and fall back; it is opt-in via `quorum calibrate --decision-model`.
+    /// #748: one `POST {base}/decisions` call (LiteLLM and OpenAI serve it)
+    /// with the given named questions; returns the response JSON for
+    /// `decision_evidence::parse_answers`. Opt-in via
+    /// `quorum calibrate --decision-model`; a failure is an error.
     pub async fn decide(
         &self,
         model: &str,
         input: &str,
-        instructions: &str,
-    ) -> anyhow::Result<f64> {
-        let body = serde_json::json!({
-            "model": model,
-            "input": input,
-            "questions": [{"type": "predicate", "instructions": instructions}],
-        });
+        questions: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let body = serde_json::json!({"model": model, "input": input, "questions": questions});
         let url = format!("{}/decisions", self.base_url);
         let resp = self.send_with_retry(self.post_json(&url, body)).await?;
         let status = resp.status();
@@ -963,13 +959,7 @@ impl OpenAiClient {
                 sanitize_error_body(&text)
             );
         }
-        let json: serde_json::Value = resp.json().await?;
-        json["answers"][0]["probability"]
-            .as_f64()
-            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
-            .ok_or_else(|| {
-                anyhow::anyhow!("Unexpected decision response: no answers[0].probability in [0,1]")
-            })
+        Ok(resp.json().await?)
     }
 
     /// The single point where a request body becomes an outbound request.
@@ -2811,44 +2801,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn decide_posts_a_predicate_and_reads_the_probability() {
+    async fn decide_posts_the_named_questions_and_returns_the_answers() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
+        let answers = serde_json::json!({"answers": [{"name": "real", "type": "predicate", "probability": 0.73}]});
         Mock::given(method("POST"))
             .and(path("/decisions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.73}]})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(answers.clone()))
             .mount(&server)
             .await;
         let client = build_test_client(&server.uri());
-        let p = client.decide("luna", "Finding: x", "real?").await.unwrap();
-        assert!((p - 0.73).abs() < 1e-12);
+        let questions =
+            serde_json::json!([{"name": "real", "type": "predicate", "instructions": "real?"}]);
+        let got = client
+            .decide("luna", "Finding: x", questions.clone())
+            .await
+            .unwrap();
+        assert_eq!(got, answers);
         let reqs = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
         assert_eq!(body["model"], "luna");
-        assert_eq!(body["questions"][0]["type"], "predicate");
-        assert_eq!(body["questions"][0]["instructions"], "real?");
+        assert_eq!(body["input"], "Finding: x");
+        assert_eq!(body["questions"], questions);
     }
 
     #[tokio::test]
-    async fn decide_rejects_an_out_of_range_probability() {
+    async fn decide_reports_the_status_and_provider_message() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"answers": [{"probability": 1.7}]})),
-            )
+            .respond_with(ResponseTemplate::new(404).set_body_string("model gpt-x does not exist"))
             .mount(&server)
             .await;
         let client = build_test_client(&server.uri());
-        assert!(client.decide("luna", "x", "q").await.is_err());
+        let e = client
+            .decide("luna", "x", serde_json::json!([]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("Decision API Error (404)") && e.contains("does not exist"),
+            "{e}"
+        );
     }
 
     #[tokio::test]

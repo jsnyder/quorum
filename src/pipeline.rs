@@ -1151,7 +1151,7 @@ fn decision_probabilities(
     pipeline_config: &PipelineConfig,
     file_str: &str,
     source: &str,
-) -> anyhow::Result<std::collections::HashMap<String, f64>> {
+) -> anyhow::Result<std::collections::HashMap<String, quorum::decision_evidence::Decision>> {
     let mut out = std::collections::HashMap::new();
     let stacker = pipeline_config
         .calibrator_config
@@ -1169,6 +1169,16 @@ fn decision_probabilities(
             .is_some_and(|skip| skip(Path::new(file_str), source))
     {
         return Ok(out);
+    }
+    if stacker.prompt_version != quorum::decision_evidence::PROMPT_VERSION {
+        anyhow::bail!(
+            "the decision stacker in calibrator_model.toml was fitted for prompt v{}, this quorum \
+             asks prompt v{}; refit with `quorum calibrate --decision-model {}` or remove \
+             [real_score.decision]",
+            stacker.prompt_version,
+            quorum::decision_evidence::PROMPT_VERSION,
+            stacker.model
+        );
     }
     let earlier: Vec<&crate::feedback::FeedbackEntry> = pipeline_config.feedback.iter().collect();
     let jobs: Vec<(String, String)> = findings
@@ -1194,7 +1204,7 @@ fn decision_probabilities(
     let limit = pipeline_config
         .semaphore
         .clone()
-        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)));
     let (results, lost) = crate::llm_client::block_on_async(async {
         let mut set = tokio::task::JoinSet::new();
         for (id, input) in jobs {
@@ -1202,8 +1212,9 @@ fn decision_probabilities(
             set.spawn(async move {
                 let _permit = limit.acquire_owned().await;
                 let p = client
-                    .decide(&model, &input, quorum::decision_evidence::QUESTION)
-                    .await;
+                    .decide(&model, &input, quorum::decision_evidence::questions())
+                    .await
+                    .and_then(|json| quorum::decision_evidence::parse_answers(&json));
                 (id, p)
             });
         }
@@ -1217,12 +1228,16 @@ fn decision_probabilities(
         (done, lost)
     });
     let mut failed = lost;
+    let mut refused = 0usize;
     let mut first_error: Option<String> = None;
     for (id, p) in results {
         match p {
-            Ok(p) => {
-                out.insert(id, p);
+            Ok(Some(d)) => {
+                out.insert(id, d);
             }
+            // A refusal is a valid answer, not a failure: that finding is
+            // scored by P(real), and the run says so.
+            Ok(None) => refused += 1,
             Err(e) => {
                 failed += 1;
                 // The error can carry a response body: redact::for_log only.
@@ -1239,8 +1254,13 @@ fn decision_probabilities(
              the key's access, refit with `quorum calibrate --decision-model <model>`, or remove \
              [real_score.decision] from calibrator_model.toml to score with P(real) alone",
             stacker.model,
-            failed + out.len(),
+            failed + out.len() + refused,
             first_error.as_deref().unwrap_or("task failed")
+        );
+    }
+    if refused > 0 {
+        eprintln!(
+            "decision model declined to judge {refused} finding(s) in {file_str}; they are scored by P(real) alone"
         );
     }
     Ok(out)

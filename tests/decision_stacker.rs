@@ -5,6 +5,14 @@ mod support;
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+/// A prompt-v2 response: the `real` probability and the `act` score (0..4).
+fn answers(real: f64, act: f64) -> serde_json::Value {
+    serde_json::json!({"answers": [
+        {"name": "real", "type": "predicate", "probability": real},
+        {"name": "act", "type": "score", "score": act},
+    ]})
+}
+
 fn row(title: &str, file: &str, cat: &str, verdict: &str, model: Option<&str>, ts: &str) -> String {
     serde_json::json!({"file_path": file, "finding_title": title, "finding_category": cat,
         "verdict": verdict, "reason": "r", "model": model, "timestamp": ts, "provenance": "human"})
@@ -69,19 +77,13 @@ fn calibrate_fits_and_stores_a_decision_stacker() {
         Mock::given(method("POST"))
             .and(path("/decisions"))
             .and(body_string_contains("bogus"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.1}]})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(answers(0.1, 0.4)))
             .with_priority(1)
             .mount(&s)
             .await;
         Mock::given(method("POST"))
             .and(path("/decisions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.9}]})),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(answers(0.9, 3.6)))
             .with_priority(2)
             .mount(&s)
             .await;
@@ -101,13 +103,23 @@ fn calibrate_fits_and_stores_a_decision_stacker() {
     assert_eq!(reqs.len(), 400, "one call per sampled verdict");
     let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
     let input = body["input"].as_str().unwrap();
-    assert!(
-        input.contains("Earlier verdicts for llm findings in category 'correctness'"),
+    let evidence: serde_json::Value =
+        serde_json::from_str(&input[input.find('{').unwrap()..]).unwrap();
+    assert_eq!(
+        evidence["history"]["group"], "llm findings in category 'correctness'",
         "{input}"
     );
-    assert!(input.contains("Most similar earlier findings"), "{input}");
     assert!(
-        stderr.contains("Decision stacker (luna-test): fitted on 400 verdicts (0 calls failed)"),
+        !evidence["similar_earlier_findings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{input}"
+    );
+    assert_eq!(body["questions"][0]["name"], "real");
+    assert_eq!(body["questions"][1]["name"], "act");
+    assert!(
+        stderr.contains("Decision stacker (luna-test, prompt v2): fitted on 400 fixed/rejected verdicts (0 calls failed, 0 refused)"),
         "{stderr}"
     );
 
@@ -116,7 +128,7 @@ fn calibrate_fits_and_stores_a_decision_stacker() {
     let st = &model["real_score"]["decision"];
     assert_eq!(st["model"].as_str(), Some("luna-test"), "{text}");
     assert!(
-        st["w_decision"].as_float().unwrap() > 0.5,
+        st["w_dec_real"].as_float().unwrap() + st["w_dec_act"].as_float().unwrap() > 0.5,
         "decision score not trusted: {text}"
     );
 }
@@ -143,8 +155,10 @@ threshold = 0.5
 [real_score.decision]
 model = "luna-test"
 n_samples = 400
+prompt_version = 2
 w_real = 1.0
-w_decision = 1.0
+w_dec_real = 1.0
+w_dec_act = 0.0
 intercept = 0.0
 threshold = 0.5
 "#;
@@ -171,13 +185,45 @@ fn review_with(
     subject_file: (&str, &str),
     setup: &dyn Fn(&std::path::Path, &mut assert_cmd::Command),
 ) -> (usize, usize) {
+    let (n, calls, stderr, code) = review_full(
+        decision_status,
+        answers(0.01, 0.0),
+        MODEL_WITH_STACKER,
+        subject_file,
+        setup,
+    );
+    if decision_status != 200 {
+        // Fail fast: a deployed stacker whose calls fail fails the review,
+        // with the provider's reason and the way out (no silent fallback).
+        assert_eq!(code, Some(3), "{stderr}");
+        assert!(stderr.contains("Decision API Error (404)"), "{stderr}");
+        assert!(stderr.contains("[real_score.decision]"), "{stderr}");
+        return (0, calls);
+    }
+    assert!(matches!(code, Some(0..=2)), "{stderr}");
+    // Files left with no findings are omitted from the JSON; the summary
+    // line proves the review ran.
+    assert!(stderr.contains("Reviewed 1 file(s)"), "{stderr}");
+    (n, calls)
+}
+
+/// Runs the review against a mock that answers `/decisions` with `body`
+/// (status `decision_status`), with `model_toml` as the calibrator model.
+/// Returns (matching findings, /decisions calls, stderr).
+fn review_full(
+    decision_status: u16,
+    body: serde_json::Value,
+    model_toml: &str,
+    subject_file: (&str, &str),
+    setup: &dyn Fn(&std::path::Path, &mut assert_cmd::Command),
+) -> (usize, usize, String, Option<i32>) {
     let tmp = tempfile::tempdir().unwrap();
     let subject = tmp.path().join(subject_file.0);
     std::fs::write(&subject, subject_file.1).unwrap();
     let home = tempfile::tempdir().unwrap();
     let q = home.path().join(".quorum");
     std::fs::create_dir_all(&q).unwrap();
-    std::fs::write(q.join("calibrator_model.toml"), MODEL_WITH_STACKER).unwrap();
+    std::fs::write(q.join("calibrator_model.toml"), model_toml).unwrap();
     // Calibration runs only with some feedback present.
     std::fs::write(
         q.join("feedback.jsonl"),
@@ -210,10 +256,7 @@ fn review_with(
             .await;
         Mock::given(method("POST"))
             .and(path("/decisions"))
-            .respond_with(
-                ResponseTemplate::new(decision_status)
-                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.01}]})),
-            )
+            .respond_with(ResponseTemplate::new(decision_status).set_body_json(body.clone()))
             .mount(&s)
             .await;
         s
@@ -233,19 +276,8 @@ fn review_with(
         .iter()
         .filter(|r| r.url.path() == "/decisions")
         .count();
-    if decision_status != 200 {
-        // Fail fast: a deployed stacker whose calls fail fails the review,
-        // with the provider's reason and the way out (no silent fallback).
-        assert_eq!(out.status.code(), Some(3), "{stderr}");
-        assert!(stderr.contains("Decision API Error (404)"), "{stderr}");
-        assert!(stderr.contains("[real_score.decision]"), "{stderr}");
-        return (0, calls);
-    }
-    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
-    // Files left with no findings are omitted from the JSON; the summary
-    // line proves the review ran.
-    assert!(stderr.contains("Reviewed 1 file(s)"), "{stderr}");
-    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout} {stderr}"));
     let n = v
         .as_array()
         .unwrap_or_else(|| panic!("expected per-file array: {stdout}"))
@@ -253,7 +285,7 @@ fn review_with(
         .flat_map(|f| f["findings"].as_array().into_iter().flatten())
         .filter(|f| f["title"] == "unwrap() on a fallible parse can panic")
         .count();
-    (n, calls)
+    (n, calls, stderr.into_owned(), out.status.code())
 }
 
 #[test]
@@ -429,4 +461,119 @@ fn undersized_sample_makes_no_decision_calls() {
         0,
         "paid for a fit that cannot succeed"
     );
+}
+
+/// A model file whose stacker was fitted for prompt v1 is refused with a
+/// "refit" error, not silently applied to v2 answers.
+#[test]
+fn v1_stacker_fails_the_review_with_refit() {
+    let v1 = MODEL_WITH_STACKER
+        .replace("prompt_version = 2\n", "")
+        .replace("w_dec_real", "w_decision");
+    let (_, calls, stderr, code) =
+        review_full(200, answers(0.9, 3.0), &v1, RUST_SUBJECT, &|_, cmd| {
+            cmd.args(["--axes", "correctness"]);
+        });
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(calls, 0, "asked the decision model with a stale stacker");
+    assert!(
+        stderr.contains("fitted for prompt v1") && stderr.contains("refit"),
+        "{stderr}"
+    );
+}
+
+/// A refusal is a valid answer: the finding is scored by P(real) and the
+/// run says so (announced, not hidden).
+#[test]
+fn refusal_leaves_the_finding_to_p_real_and_is_announced() {
+    let refused = serde_json::json!({"answers": [
+        {"name": "real", "type": "refusal"}, {"name": "act", "type": "refusal"},
+    ]});
+    let (n, calls, stderr, code) =
+        review_full(200, refused, MODEL_WITH_STACKER, RUST_SUBJECT, &|_, cmd| {
+            cmd.args(["--axes", "correctness"]);
+        });
+    assert!(matches!(code, Some(0..=2)), "{stderr}");
+    assert!(calls > 0);
+    assert_eq!(n, 1, "P(real) = sigmoid(3) keeps it");
+    assert!(
+        stderr.contains("declined to judge 1 finding(s)"),
+        "{stderr}"
+    );
+}
+
+/// A fit where every call is refused says so (exit 3), not "needs more
+/// history" (CodeRabbit on #755).
+#[test]
+fn calibrate_reports_refusals_when_no_stacker_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"answers": [
+                    {"name": "real", "type": "refusal"}, {"name": "act", "type": "refusal"},
+                ]})),
+            )
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("refused 400 of 400"), "{stderr}");
+}
+
+/// Failures are reported ahead of refusals: one refusal must not hide
+/// 399 endpoint errors behind "try another model" (codex on #755).
+#[test]
+fn calibrate_reports_failures_before_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"answers": [
+                    {"name": "real", "type": "refusal"}, {"name": "act", "type": "refusal"},
+                ]})),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("rate limited by upstream"))
+            .with_priority(2)
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("399 of 400 /decisions calls failed (1 refused)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rate limited by upstream"), "{stderr}");
 }

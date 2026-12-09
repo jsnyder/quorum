@@ -69,7 +69,7 @@ pub struct CalibratorConfig {
     pub model: Option<CalibratorModel>,
     /// #748 slice 3: decision-model P(real) per finding id, filled per file
     /// by `pipeline::calibrate_findings` when a stacker is fitted.
-    pub decision_probs: std::collections::HashMap<String, f64>,
+    pub decision_probs: std::collections::HashMap<String, crate::decision_evidence::Decision>,
 }
 
 impl Default for CalibratorConfig {
@@ -114,6 +114,7 @@ fn make_no_match_trace(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        decision_act: None,
         decision_p: None,
         real_p: None,
         finding_title: finding.title.clone(),
@@ -161,6 +162,7 @@ fn make_trace_entry(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        decision_act: None,
         decision_p: None,
         real_p: None,
         finding_title: finding.title.clone(),
@@ -529,9 +531,9 @@ fn calibrate_core_decision(
         let p_real = rs.score(&crate::real_score::input_from_finding(finding, file_path));
         // Slice 3: with a fitted stacker and a decision for this finding, the
         // combined score and the stacker's threshold decide.
-        let decision_p = config.decision_probs.get(&finding.id).copied();
-        let (p_decide, threshold) = match (rs.decision.as_ref(), decision_p) {
-            (Some(st), Some(pd)) => (st.combine(p_real, pd), st.threshold),
+        let decision = config.decision_probs.get(&finding.id).copied();
+        let (p_decide, threshold) = match (rs.decision.as_ref(), decision) {
+            (Some(st), Some(d)) => (st.combine(p_real, &d), st.threshold),
             _ => (p_real, rs.threshold),
         };
         // QUORUM_FORCE_THRESHOLD is a P(FP) cut-off; here P(FP) = 1 - P(real).
@@ -558,7 +560,8 @@ fn calibrate_core_decision(
         );
         trace.logistic_p_fp = shadow;
         trace.real_p = Some(p_real);
-        trace.decision_p = decision_p;
+        trace.decision_p = decision.map(|d| d.real);
+        trace.decision_act = decision.map(|d| d.act);
         return CoreDecision {
             suppressed: disputed,
             boosted: false,
@@ -1603,8 +1606,11 @@ pub fn top_precedents<'a>(
     feedback: &'a [FeedbackEntry],
     k: usize,
 ) -> Vec<&'a FeedbackEntry> {
+    // Only verdicts with an outcome can be evidence; partial and
+    // out-of-scope rows must not take the slots (CodeRabbit on #755).
     let mut scored: Vec<(f64, &FeedbackEntry)> = feedback
         .iter()
+        .filter(|e| crate::decision_evidence::outcome(e).is_some())
         .map(|e| (finding_feedback_similarity(finding, e), e))
         .filter(|(s, _)| *s > 0.0)
         .collect();
@@ -6296,8 +6302,10 @@ mod tests {
             rs.decision = Some(crate::decision_evidence::DecisionStacker {
                 model: "luna".into(),
                 n_samples: 400,
+                prompt_version: crate::decision_evidence::PROMPT_VERSION,
                 w_real: 1.0,
-                w_decision: 1.0,
+                w_dec_real: 1.0,
+                w_dec_act: 0.0,
                 intercept: 0.0,
                 threshold: 0.5,
             });
@@ -6318,7 +6326,13 @@ mod tests {
         );
         assert!(!d.suppressed && d.trace.decision_p.is_none());
         // logit P(real) = 2; decision 0.1 (logit -2.2): combined 0.45 < 0.5 -> disputed.
-        config.decision_probs.insert(id, 0.1);
+        config.decision_probs.insert(
+            id,
+            crate::decision_evidence::Decision {
+                real: 0.1,
+                act: 0.5,
+            },
+        );
         let d = calibrate_core_decision(
             &mut f,
             &config,
@@ -6339,7 +6353,13 @@ mod tests {
         // Decision 0.2 alone (< 0.5) would dispute, but P(real) is in the
         // sum: 2 + logit(0.2) = 0.61 -> 0.65, kept.
         let mut g = finding_at("Unchecked index", "correctness", Severity::High, "x");
-        config.decision_probs.insert(g.id.clone(), 0.2);
+        config.decision_probs.insert(
+            g.id.clone(),
+            crate::decision_evidence::Decision {
+                real: 0.2,
+                act: 0.5,
+            },
+        );
         let d = calibrate_core_decision(
             &mut g,
             &config,
@@ -6352,6 +6372,28 @@ mod tests {
             "src/a.rs",
         );
         assert!(!d.suppressed, "P(real) not in the combined score");
+    }
+
+    /// CodeRabbit on #755: rows with no outcome (partial) ranked first could
+    /// fill every candidate slot and leave a finding with no precedents.
+    #[test]
+    fn top_precedents_ranks_only_verdicts_with_an_outcome() {
+        let f = finding_at(
+            "Unchecked index in parser",
+            "correctness",
+            Severity::High,
+            "x",
+        );
+        let mut rows: Vec<FeedbackEntry> = (0..30)
+            .map(|_| fb("Unchecked index in parser", "correctness", Verdict::Partial))
+            .collect();
+        rows.push(fb("Unchecked index", "correctness", Verdict::Tp));
+        let top = top_precedents(&f, &rows, 20);
+        assert!(
+            top.iter().all(|e| e.verdict != Verdict::Partial),
+            "partial ranked"
+        );
+        assert_eq!(top.len(), 1);
     }
 
     #[test]
