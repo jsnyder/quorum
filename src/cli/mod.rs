@@ -427,6 +427,7 @@ pub struct BackfillLinkageOpts {
 }
 
 #[derive(Parser)]
+#[command(group(clap::ArgGroup::new("top_view").args(["by_file", "by_category"])))]
 pub struct StatsOpts {
     /// Output as JSON
     #[arg(long)]
@@ -479,6 +480,14 @@ pub struct StatsOpts {
     #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_rule"])]
     pub by_file: bool,
 
+    /// Per-category TP/FP/precision breakdown from feedback (#709)
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_quarter"])]
+    pub by_category: bool,
+
+    /// Per-quarter TP/FP/precision from feedback, oldest first (#737)
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule"])]
+    pub by_quarter: bool,
+
     /// Per-rule TP/FP/precision breakdown from feedback
     #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file"])]
     pub by_rule: bool,
@@ -500,8 +509,8 @@ pub struct StatsOpts {
     #[arg(long, requires = "by_rule")]
     pub rule: Option<String>,
 
-    /// Limit output rows for --by-file (default: show all)
-    #[arg(long, requires = "by_file", value_parser = parse_top_n)]
+    /// Limit output rows for --by-file or --by-category (default: show all)
+    #[arg(long, requires = "top_view", value_parser = parse_top_n)]
     pub top: Option<usize>,
 
     /// Hide dimensional highlights (top repos/callers/rolling) from the
