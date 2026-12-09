@@ -204,6 +204,27 @@ impl Finding {
             .max(1)
     }
 
+    /// Confidence multiplier for the calibrator's decision.
+    pub fn calibration_factor(&self) -> f32 {
+        match self.calibrator_action {
+            Some(CalibratorAction::Confirmed) => 1.1,
+            Some(CalibratorAction::Disputed) => 0.6,
+            Some(CalibratorAction::Adjusted) => 0.85,
+            Some(CalibratorAction::Added) => 0.7,
+            None => 1.0,
+        }
+    }
+
+    /// Scale an already-fused confidence (the integrator's, on the axes
+    /// route) by the calibrator's decision, without recomputing its base the
+    /// way [`Self::compute_confidence`] does.
+    pub fn apply_calibration_to_confidence(&mut self) {
+        let factor = self.calibration_factor();
+        if let Some(c) = self.confidence.as_mut() {
+            *c = (*c * factor).clamp(0.0, 1.0);
+        }
+    }
+
     pub fn compute_confidence(&mut self) {
         let base = match (&self.source, &self.precision_tier) {
             (Source::LocalAst, Some(PrecisionTier::High)) | (Source::LocalAst, None) => 0.95,
@@ -229,13 +250,7 @@ impl Finding {
             .filter(|c| c.is_finite())
             .map(|c| c.clamp(0.0, 1.0))
             .unwrap_or(base);
-        let cal_factor = match self.calibrator_action {
-            Some(CalibratorAction::Confirmed) => 1.1,
-            Some(CalibratorAction::Disputed) => 0.6,
-            Some(CalibratorAction::Adjusted) => 0.85,
-            Some(CalibratorAction::Added) => 0.7,
-            None => 1.0,
-        };
+        let cal_factor = self.calibration_factor();
         let agreement_factor = match (&self.source, self.model_agreement) {
             (Source::Llm(_), Some(a)) if a.is_finite() => {
                 let a = a.clamp(0.0, 1.0);
@@ -476,6 +491,24 @@ impl FindingBuilder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calibration_scales_a_fused_confidence() {
+        let mut f = FindingBuilder::new().title("t").build();
+        f.confidence = Some(0.99);
+        f.apply_calibration_to_confidence();
+        assert_eq!(f.confidence, Some(0.99), "no decision, no change");
+        f.calibrator_action = Some(CalibratorAction::Disputed);
+        f.apply_calibration_to_confidence();
+        assert!(
+            (f.confidence.unwrap() - 0.594).abs() < 1e-6,
+            "{:?}",
+            f.confidence
+        );
+        f.confidence = None;
+        f.apply_calibration_to_confidence();
+        assert_eq!(f.confidence, None);
+    }
+
     use super::*;
 
     // -- ULID minting --

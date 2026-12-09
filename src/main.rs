@@ -3614,8 +3614,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 diff_ranges,
                             );
                         }
+                        // #693: axes findings get the same feedback calibration the
+                        // pipeline gives its own findings (classified first: in_diff is a
+                        // calibrator input).
+                        let (int_findings, cal_suppressed) =
+                            pipeline::calibrate_integrated_findings(
+                                int_findings,
+                                &pipeline_cfg,
+                                &file_str,
+                            );
                         result.findings.extend(int_findings);
-                        result.suppressed += int_output.suppressed.len();
+                        result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
 
                     // Every path that classified findings for this file has run.
@@ -3941,8 +3950,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                         diff_ranges,
                                     );
                                 }
+                                // #693: axes findings get the same feedback calibration the
+                                // pipeline gives its own findings (classified first: in_diff is a
+                                // calibrator input).
+                                let (int_findings, cal_suppressed) =
+                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
                                 result.findings.extend(int_findings);
-                                result.suppressed += int_output.suppressed.len();
+                                result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
 
                         // Every path that classified findings for this file has run.
