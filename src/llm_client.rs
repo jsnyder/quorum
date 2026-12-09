@@ -768,7 +768,10 @@ pub(crate) fn sanitize_error_body(raw: &str) -> String {
         )
         .expect("static regex")
     });
-    let scrubbed = SECRET_PAT.replace_all(raw, "[REDACTED]");
+    // The general redactor runs on the whole body first: cutting first can
+    // split a quoted secret so no pattern matches it (CodeRabbit on #753).
+    let redacted = quorum::redact::redact_secrets(raw);
+    let scrubbed = SECRET_PAT.replace_all(&redacted, "[REDACTED]");
     scrubbed.chars().take(200).collect()
 }
 
@@ -2099,6 +2102,18 @@ mod tests {
     // --- #119: sanitize_error_body ---
 
     #[test]
+    fn sanitize_error_body_redacts_before_truncating() {
+        // CodeRabbit on #753: a secret straddling the 200-character cut lost
+        // its closing quote and no longer matched the redactor.
+        let raw = format!(
+            "{} password=\"hunter2-very-long-secret-value\"",
+            "x".repeat(176)
+        );
+        let s = sanitize_error_body(&raw);
+        assert!(!s.contains("hunter2"), "got: {s}");
+    }
+
+    #[test]
     fn sanitize_error_body_scrubs_bearer_token() {
         let raw = "401: invalid bearer abcXYZ123_456";
         let s = sanitize_error_body(raw);
@@ -2206,19 +2221,15 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_error_body_does_not_address_prompt_echo_filed_as_followup() {
-        // Documented gap: a gateway echoing back the prompt body (which for
-        // a code-review tool contains source code, possibly with hardcoded
-        // secrets the user just asked Quorum to find) is bounded by the
-        // 200-codepoint cap but otherwise NOT scrubbed. This test locks the
-        // gap into the suite as documentation; future work tightens scope.
+    fn sanitize_error_body_scrubs_secrets_in_an_echoed_prompt() {
+        // Was a documented gap: a gateway echoing the prompt (source code,
+        // possibly with the hardcoded secrets under review) passed quoted
+        // literals through. Since #753 the general redactor runs on the
+        // whole body before the cap, so quoted credential assignments go.
         let raw = "function add_user(password: 'hunter2', api_token: 'static-text-here') { ... }";
         let s = sanitize_error_body(raw);
-        // 'hunter2' is NOT scrubbed — it's not a bearer/sk-/api_key shape.
-        assert!(
-            s.contains("hunter2"),
-            "scope: not scrubbing arbitrary literals"
-        );
+        assert!(!s.contains("hunter2"), "got: {s}");
+        assert!(!s.contains("static-text-here"), "got: {s}");
     }
 
     // --- #144: expand sanitize_error_body coverage ---

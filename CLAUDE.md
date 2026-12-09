@@ -146,7 +146,7 @@ Test fixtures in `rules/<language>/tests/`. Gap analysis in `docs/feedback-patte
   response" and "the reviewed source" are not separable categories.
 - Provider-agnostic: single OpenAI-compatible client, no provider-specific code paths. One opt-in exception (#748): `POST {base}/decisions` (LiteLLM and OpenAI decision models), used only when `calibrate --decision-model` stored a stacker; any error falls back to `real_score` alone
 - JSON output grouped by file when piped, human output when TTY
-- Exit codes: 0 = clean, 1 = warnings, 2 = critical, 3 = tool error
+- Exit codes: 0 = clean, 1 = warnings, 2 = critical, 3 = tool error. Any file that fails to review makes the run exit 3 even when other files have findings, and is named in `_meta.incomplete.files_failed` and the PR review (#753)
 - No emojis in code or output
 - CLI design follows DESIGN.md (adapted from clig.dev principles)
 - Architecture documented in docs/ARCHITECTURE.md

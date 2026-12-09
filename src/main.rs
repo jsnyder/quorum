@@ -3251,6 +3251,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let mut all_review_findings: Vec<github_report::ReviewFinding> = Vec::new();
     let mut file_results: Vec<pipeline::FileReviewResult> = Vec::new();
     let mut had_errors = false;
+    // #753: `path: reason` for every file that failed, for _meta.incomplete
+    // and the PR review (fail fast: a partial review must say so).
+    let mut failed_files: Vec<String> = Vec::new();
     // Shared across the sequential and parallel review paths; folded into the
     // exit status so a review whose skill axes all failed cannot exit 0.
     let skill_cells_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3338,6 +3341,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             if !file_path.exists() {
                 eprintln!("Error: File not found: {}", file_path.display());
                 had_errors = true;
+                failed_files.push(format!("{}: file not found", file_path.display()));
                 continue;
             }
 
@@ -3348,6 +3352,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 Err(e) => {
                     eprintln!("Error: Could not read {}: {}", file_path.display(), e);
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                     continue;
                 }
             };
@@ -3635,6 +3644,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                         file_path.display()
                                     );
                                     had_errors = true;
+                                    failed_files.push(format!(
+                                        "{}: {}",
+                                        file_path.display(),
+                                        quorum::redact::for_log(&e.to_string(), 200)
+                                    ));
                                     continue;
                                 }
                             };
@@ -3683,6 +3697,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     progress.clear_line();
                     eprintln!("Error: Review failed for {}: {}", file_path.display(), e);
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                 }
             }
         }
@@ -4014,10 +4033,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         e
                     );
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        opts.files[idx].display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                 }
                 Err(e) => {
                     eprintln!("Error: Task panicked: {}", e);
                     had_errors = true;
+                    failed_files.push(format!("(a file): review task panicked: {e}"));
                 }
             }
         }
@@ -4076,6 +4101,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             cells
         },
         scope_excluded: repo_scopes.excluded(),
+        files_failed: failed_files.clone(),
     };
 
     // Aggregated end-of-run summary (one line, always printed to stderr).
@@ -4483,7 +4509,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // LLM failures to a tool error. Applied before the GitHub branch too,
     // which used to return the unfloored code.
     let floor_incomplete = |code: i32| {
-        if review_incomplete.axes_failed > 0 {
+        // #753, fail fast: a file that failed to review is a tool error,
+        // whatever the other files found.
+        if had_errors {
+            3
+        } else if review_incomplete.axes_failed > 0 {
             code.max(1)
         } else {
             code
@@ -4580,8 +4610,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             version,
             run_id,
             commit_sha,
-            incomplete: Some(review_incomplete.clone())
-                .filter(|i| i.axes_failed > 0 || !i.scope_excluded.is_empty()),
+            incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
             api_base_url: None,
             bot_login: ctx.bot_login,
         };
