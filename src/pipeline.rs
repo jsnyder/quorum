@@ -1128,6 +1128,21 @@ pub fn calibrate_findings(
     }
 }
 
+/// [`calibrate_findings`] for findings whose confidence is already final
+/// (the integrator's fused value on the axes route, #693): the calibrator's
+/// decision scales it instead of `compute_confidence` recomputing it.
+pub fn calibrate_integrated_findings(
+    findings: Vec<Finding>,
+    pipeline_config: &PipelineConfig,
+    file_str: &str,
+) -> (Vec<Finding>, usize) {
+    let (mut kept, suppressed) = calibrate_findings(findings, pipeline_config, file_str, None);
+    for f in &mut kept {
+        f.apply_calibration_to_confidence();
+    }
+    (kept, suppressed)
+}
+
 fn render_hydration_for_grounding(ctx: &crate::hydration::HydrationContext) -> String {
     ctx.callee_signatures
         .iter()

@@ -3617,12 +3617,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // #693: axes findings get the same feedback calibration the
                         // pipeline gives its own findings (classified first: in_diff is a
                         // calibrator input).
-                        let (int_findings, cal_suppressed) = pipeline::calibrate_findings(
-                            int_findings,
-                            &pipeline_cfg,
-                            &file_str,
-                            None,
-                        );
+                        let (int_findings, cal_suppressed) =
+                            pipeline::calibrate_integrated_findings(
+                                int_findings,
+                                &pipeline_cfg,
+                                &file_str,
+                            );
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -3954,7 +3954,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
                                 let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_findings(int_findings, &pipeline_cfg, &file_str, None);
+                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
