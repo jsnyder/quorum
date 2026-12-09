@@ -1035,6 +1035,7 @@ pub fn compute_calibrator_model(feedback: &[serde_json::Value]) -> Option<Calibr
     }
 
     Some(CalibratorModel {
+        real_score: None,
         meta: ModelMeta {
             computed_at: chrono::Utc::now().to_rfc3339(),
             feedback_count: total,
@@ -4544,6 +4545,7 @@ mod tests {
 
     fn make_test_model() -> CalibratorModel {
         CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16T00:00:00Z".to_string(),
                 feedback_count: 10,

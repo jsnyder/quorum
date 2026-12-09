@@ -6193,6 +6193,46 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     // Compute composite model from feedback
     let mut composite_model = quorum::calibrate::compute_calibrator_model(&feedback);
 
+    // #748: the feedback-trained score that decides "disputed". It needs only
+    // feedback rows, not joined traces, so it trains even when the join is empty.
+    // computed_at of a deployed logistic carried forward below; its rate maps
+    // must not be refreshed under it (codex on #749).
+    let mut carried_logistic_at: Option<String> = None;
+    if let Some(m) = composite_model.as_mut() {
+        let entries: Vec<quorum::feedback::FeedbackEntry> = feedback
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
+        // Keep what is deployed when this run cannot replace it: the old
+        // logistic stays in shadow, and a failed retrain (too few verdicts)
+        // must not drop a working real_score.
+        let prior = quorum::calibrator_model::CalibratorModel::load_from(
+            &qhome.join("calibrator_model.toml").to_string_lossy(),
+        );
+        if let Some(mut prior) = prior {
+            let real_score = m.real_score.take().or(prior.real_score.take());
+            // The deployed logistic reads the maps it was trained with
+            // (word_lor, rates, global prior); keep that state whole rather
+            // than pairing its coefficients with fresh maps (CodeRabbit on #749).
+            if m.logistic_model.is_none() && prior.logistic_model.is_some() {
+                carried_logistic_at = prior.logistic_model.as_ref().map(|l| l.computed_at.clone());
+                *m = prior;
+            }
+            m.real_score = real_score;
+        }
+        match &m.real_score {
+            Some(rs) => eprintln!(
+                "Real score: trained on {} verdicts ({} fp); disputes below P(real) {:.3}",
+                rs.n_samples, rs.n_false, rs.threshold
+            ),
+            None => eprintln!(
+                "Real score: not trained (needs {} tp/wontfix/fp verdicts with both outcomes)",
+                quorum::real_score::MIN_SAMPLES
+            ),
+        }
+    }
+
     // Feature importance diagnostics (early exit when --feature-importance)
     if opts.feature_importance {
         if let Some(ref model) = composite_model {
@@ -6499,8 +6539,13 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
                 disable_fuzzy,
             )
         });
+        let still_carried = composite_model
+            .as_ref()
+            .and_then(|m| m.logistic_model.as_ref())
+            .is_some_and(|l| carried_logistic_at.as_deref() == Some(l.computed_at.as_str()));
         if let (Some(model), Some(joined)) = (&mut composite_model, joined_for_maps)
             && !joined.is_empty()
+            && !still_carried
         {
             let refs: Vec<&quorum::calibrate::JoinedSample> = joined.iter().collect();
             let all_stats = quorum::calibrate::compute_fold_local_stats(&refs);
@@ -6517,7 +6562,7 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
 
     let has_logistic = composite_model
         .as_ref()
-        .is_some_and(|m| m.logistic_model.is_some());
+        .is_some_and(|m| m.logistic_model.is_some() || m.real_score.is_some());
 
     if opts.dry_run {
         eprintln!("\n(dry run -- no file written)");
@@ -6544,16 +6589,21 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             }
         }
 
-        // Write thresholds
+        // Write thresholds, unless there are none: a run that only trained
+        // the model (no joined traces) must not erase the deployed ones.
         let toml_path = qhome.join("calibrator_thresholds.toml");
         let toml_str = config.to_toml();
-        match std::fs::write(&toml_path, &toml_str) {
-            Ok(()) => {
-                eprintln!("Wrote {}", toml_path.display());
-            }
-            Err(e) => {
-                eprintln!("\nerror: failed to write {}: {}", toml_path.display(), e);
-                return 3;
+        if config.suppress.is_none() && config.boost.is_none() {
+            eprintln!("No thresholds computed; kept {}", toml_path.display());
+        } else {
+            match std::fs::write(&toml_path, &toml_str) {
+                Ok(()) => {
+                    eprintln!("Wrote {}", toml_path.display());
+                }
+                Err(e) => {
+                    eprintln!("\nerror: failed to write {}: {}", toml_path.display(), e);
+                    return 3;
+                }
             }
         }
     }
@@ -7514,6 +7564,7 @@ mod prior_thresholds_tests {
 
     fn model_with(logistic: Option<LogisticModel>) -> CalibratorModel {
         CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-07-03T00:00:00Z".to_string(),
                 feedback_count: 10,

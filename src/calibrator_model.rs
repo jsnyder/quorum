@@ -73,6 +73,10 @@ pub struct CalibratorModel {
     pub file_fp_rate: Option<HashMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_finding_counts: Option<HashMap<String, usize>>,
+    /// #748: feedback-trained P(real). When present it decides "disputed"
+    /// and the logistic above is only computed for the trace (shadow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_score: Option<crate::real_score::RealScoreModel>,
 }
 
 impl CalibratorModel {
@@ -172,6 +176,7 @@ mod tests {
 
     fn make_model() -> CalibratorModel {
         CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-12T00:00:00Z".to_string(),
                 feedback_count: 100,

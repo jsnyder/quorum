@@ -100,6 +100,7 @@ pub mod calibrator_model;
 
 // L2-regularized logistic regression (pure Rust, no external deps).
 pub mod logistic;
+pub mod real_score;
 
 // Calibrate: corpus join + threshold computation from feedback + traces.
 pub mod calibrate;
