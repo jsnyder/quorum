@@ -346,6 +346,14 @@ pub struct CalibrateOpts {
     #[arg(long)]
     pub learn_weights: bool,
 
+    /// Also fit a decision-model stacker for the real score (#748): asks
+    /// this model (e.g. gpt-6-luna-decisions) about up to 400 recent
+    /// verdicts, each with its rule history and similar earlier verdicts as
+    /// evidence. Spends one /decisions call per sampled verdict, and one per
+    /// finding at review time afterwards. Needs QUORUM_API_KEY.
+    #[arg(long)]
+    pub decision_model: Option<String>,
+
     /// Show per-feature univariate AP diagnostics
     #[arg(long)]
     pub feature_importance: bool,
@@ -365,6 +373,7 @@ impl Default for CalibrateOpts {
             disable_fuzzy: false,
             backfill_paths: false,
             learn_weights: false,
+            decision_model: None,
             feature_importance: false,
         }
     }

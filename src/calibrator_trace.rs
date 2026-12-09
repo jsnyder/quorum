@@ -100,6 +100,9 @@ pub struct CalibratorTraceEntry {
     /// `logistic_p_fp` is the shadow (old) score and did not act.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub real_p: Option<f64>,
+    /// #748 slice 3: the decision model's P(real) when one was combined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_p: Option<f64>,
     /// Number of lines the finding spans (line_end - line_start + 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finding_span_lines: Option<u32>,
@@ -121,6 +124,7 @@ mod tests {
     #[test]
     fn trace_entry_serializes_to_json() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -160,6 +164,7 @@ mod tests {
     #[test]
     fn trace_entry_with_no_precedents() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "Unused variable".into(),
             finding_category: "quality".into(),
@@ -213,6 +218,7 @@ mod tests {
     fn trace_entry_omits_reason_when_none() {
         // Backward compat: pre-Track-B trace lines carry no reason field.
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "x".into(),
             finding_category: "y".into(),
@@ -260,6 +266,7 @@ mod tests {
     #[test]
     fn trace_entry_with_file_path_round_trips() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "test".into(),
             finding_category: "security".into(),
@@ -341,6 +348,7 @@ mod tests {
     #[test]
     fn trace_entry_same_file_count_serializes_and_backward_compat() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "x".into(),
             finding_category: "y".into(),
@@ -404,6 +412,7 @@ mod tests {
     #[test]
     fn trace_entry_with_provenance_nested_object() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "test".into(),
             finding_category: "security".into(),
@@ -453,6 +462,7 @@ mod tests {
     #[test]
     fn provenance_omitted_when_none() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "x".into(),
             finding_category: "y".into(),
@@ -485,6 +495,7 @@ mod tests {
     #[test]
     fn trace_entry_in_diff_serde_round_trip() {
         let trace = CalibratorTraceEntry {
+            decision_p: None,
             real_p: None,
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),

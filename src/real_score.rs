@@ -38,6 +38,26 @@ pub struct RealScoreModel {
     pub weights: BTreeMap<String, f64>,
     /// Disputed when P(real) is below this.
     pub threshold: f64,
+    /// Present when `calibrate --decision-model` fitted a stacker: the
+    /// decision model's probability is combined with P(real) and the
+    /// stacker's threshold decides instead of `threshold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<crate::decision_evidence::DecisionStacker>,
+}
+
+/// What the score sees about a live finding.
+pub fn input_from_finding(f: &crate::finding::Finding, file_path: &str) -> Input {
+    Input {
+        title: f.title.clone(),
+        category: f.category.as_str().to_string(),
+        file_path: file_path.to_string(),
+        rule_id: f.rule_id.clone(),
+        model: match &f.source {
+            crate::finding::Source::Llm(m) => Some(m.clone()),
+            _ => None,
+        },
+        agent: None,
+    }
 }
 
 pub fn input_from_entry(e: &FeedbackEntry) -> Input {
@@ -202,6 +222,7 @@ pub fn train(entries: &[FeedbackEntry], now: &str) -> Option<RealScoreModel> {
         }
     }
     let mut model = RealScoreModel {
+        decision: None,
         computed_at: now.to_string(),
         n_samples: rows.len(),
         n_false,
@@ -445,6 +466,7 @@ mod tests {
     #[test]
     fn model_round_trips_through_toml() {
         let m = RealScoreModel {
+            decision: None,
             computed_at: "now".into(),
             n_samples: 1,
             n_false: 0,

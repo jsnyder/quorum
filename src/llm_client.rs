@@ -934,6 +934,41 @@ impl OpenAiClient {
         })
     }
 
+    /// #748: P(yes) from a decision model for one predicate question
+    /// (`POST {base}/decisions`, as LiteLLM and OpenAI serve it). Not a
+    /// standard chat endpoint, so callers treat any error as "no decision"
+    /// and fall back; it is opt-in via `quorum calibrate --decision-model`.
+    pub async fn decide(
+        &self,
+        model: &str,
+        input: &str,
+        instructions: &str,
+    ) -> anyhow::Result<f64> {
+        let body = serde_json::json!({
+            "model": model,
+            "input": input,
+            "questions": [{"type": "predicate", "instructions": instructions}],
+        });
+        let url = format!("{}/decisions", self.base_url);
+        let resp = self.send_with_retry(self.post_json(&url, body)).await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = read_capped_error_body(resp).await;
+            anyhow::bail!(
+                "Decision API Error ({}): {}",
+                status.as_u16(),
+                sanitize_error_body(&text)
+            );
+        }
+        let json: serde_json::Value = resp.json().await?;
+        json["answers"][0]["probability"]
+            .as_f64()
+            .filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
+            .ok_or_else(|| {
+                anyhow::anyhow!("Unexpected decision response: no answers[0].probability in [0,1]")
+            })
+    }
+
     /// The single point where a request body becomes an outbound request.
     ///
     /// Every LLM path must cross this to reach the network, and redaction
@@ -2762,6 +2797,47 @@ mod tests {
             body.get("temperature").is_none(),
             "gpt-6 rejects temperature"
         );
+    }
+
+    #[tokio::test]
+    async fn decide_posts_a_predicate_and_reads_the_probability() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.73}]})),
+            )
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri());
+        let p = client.decide("luna", "Finding: x", "real?").await.unwrap();
+        assert!((p - 0.73).abs() < 1e-12);
+        let reqs = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert_eq!(body["model"], "luna");
+        assert_eq!(body["questions"][0]["type"], "predicate");
+        assert_eq!(body["questions"][0]["instructions"], "real?");
+    }
+
+    #[tokio::test]
+    async fn decide_rejects_an_out_of_range_probability() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 1.7}]})),
+            )
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri());
+        assert!(client.decide("luna", "x", "q").await.is_err());
     }
 
     #[tokio::test]

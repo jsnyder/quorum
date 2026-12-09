@@ -39,6 +39,8 @@ cargo run -- review file.rs --diff-file d.patch  # change-scoped review: axes ge
 cargo run -- review file.rs --diff-file d.patch --show-out-of-diff  # also show findings outside the diff (hidden by default)
 cargo run -- review src/*.rs --parallel 4        # parallel LLM calls (default: 4)
 cargo run -- review src/*.rs --complexity-threshold 10  # also report cyclomatic complexity >= 10 (off by default)
+cargo run -- calibrate                       # train real_score (what decides "disputed") from feedback.jsonl
+cargo run -- calibrate --decision-model gpt-6-luna-decisions  # also fit the decision-model stacker (~400 paid /decisions calls)
 cargo run -- feedback --file src/main.rs --finding "SQL injection" --verdict tp --reason "Fixed"
 cargo run -- feedback --file src/x.rs --finding "..." --verdict wontfix --reason "..." --found-by coderabbit  # owner verdict on another reviewer's finding
 cargo run -- feedback --pull owner/repo#42     # record verdicts from replies to quorum's PR comments
@@ -140,7 +142,7 @@ Test fixtures in `rules/<language>/tests/`. Gap analysis in `docs/feedback-patte
   interpolates a raw response. This matters because #546 showed a model can be
   talked into echoing text straight out of the file it was shown, so "the
   response" and "the reviewed source" are not separable categories.
-- Provider-agnostic: single OpenAI-compatible client, no provider-specific code paths
+- Provider-agnostic: single OpenAI-compatible client, no provider-specific code paths. One opt-in exception (#748): `POST {base}/decisions` (LiteLLM and OpenAI decision models), used only when `calibrate --decision-model` stored a stacker; any error falls back to `real_score` alone
 - JSON output grouped by file when piped, human output when TTY
 - Exit codes: 0 = clean, 1 = warnings, 2 = critical, 3 = tool error
 - No emojis in code or output
@@ -206,7 +208,7 @@ Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and
 
 - `quorum stats --by-quarter` is the per-quarter precision table from #737; check it alongside the evals.
 - **Before tagging a release**, run `eval/axes/run_axes.py` and `eval/real` on `main` and compare with the last scorecard in `eval/*/results/`. `.github/workflows/eval-monthly.yml` also runs eval/axes monthly against the latest release and posts on #737.
-- **What decides "disputed" (#748).** `quorum calibrate` trains `real_score` (`src/real_score.rs`): a logistic model on categorical fields from `feedback.jsonl` (source, category, extension, rule, model, test path; never provenance, which leaks the label). It is written to `calibrator_model.toml`. When it is present, a finding with P(real) below its threshold is disputed; the threshold keeps 95% of real training findings, and security findings are never disputed. The old composite logistic still runs, only to fill `logistic_p_fp` in the trace next to `real_p` (shadow). `calibrate` carries the deployed logistic forward when it does not learn a new one. No model file, no change: CI has none.
+- **What decides "disputed" (#748).** `quorum calibrate` trains `real_score` (`src/real_score.rs`): a logistic model on categorical fields from `feedback.jsonl` (source, category, extension, rule, model, test path; never provenance, which leaks the label). It is written to `calibrator_model.toml`. When it is present, a finding with P(real) below its threshold is disputed; the threshold keeps 95% of real training findings, and security findings are never disputed. The old composite logistic still runs, only to fill `logistic_p_fp` in the trace next to `real_p` (shadow). `calibrate` carries the deployed logistic forward when it does not learn a new one. No model file, no change: CI has none. With `calibrate --decision-model M`, the model also stores a stacker (`src/decision_evidence.rs`): at review time each non-security finding gets one `/decisions` call with its rule/category history ("N of M confirmed") and five most similar earlier verdicts as evidence, the stacker combines that with P(real), and its threshold decides (`decision_p` in the trace). A failed or missing call leaves that finding to P(real).
 - A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
 
 ## Feedback

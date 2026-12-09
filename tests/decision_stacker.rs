@@ -1,0 +1,246 @@
+//! #748 slice 3: `quorum calibrate --decision-model` asks a (mock) decision
+//! model about a recent sample, with evidence, and stores a fitted stacker.
+mod support;
+
+use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn row(title: &str, file: &str, cat: &str, verdict: &str, model: Option<&str>, ts: &str) -> String {
+    serde_json::json!({"file_path": file, "finding_title": title, "finding_category": cat,
+        "verdict": verdict, "reason": "r", "model": model, "timestamp": ts, "provenance": "human"})
+    .to_string()
+        + "\n"
+}
+
+#[test]
+fn calibrate_fits_and_stores_a_decision_stacker() {
+    let dir = tempfile::tempdir().unwrap();
+    // 600 older rows (the base P(real) model) and 400 recent ones (the sample).
+    // P(real) cannot tell the recent LLM findings apart: same title, file,
+    // category, model. The mock decision model can, from the title suffix.
+    let mut rows = String::new();
+    for k in 0..300 {
+        let ts = format!("2026-10-{:02}T00:00:00Z", k % 28 + 1);
+        rows += &row(
+            "noisy-rule: flagged",
+            "src/a.py",
+            "maintainability",
+            if k % 10 == 0 { "tp" } else { "fp" },
+            None,
+            &ts,
+        );
+        rows += &row(
+            "Unchecked index",
+            "src/b.rs",
+            "correctness",
+            if k % 10 == 0 { "fp" } else { "tp" },
+            Some("m"),
+            &ts,
+        );
+    }
+    for k in 0..400 {
+        let ts = format!("2026-11-{:02}T{:02}:00:00Z", k % 28 + 1, k % 24);
+        let real = k % 2 == 0;
+        let title = if real {
+            "Bug: real one"
+        } else {
+            "Bug: bogus one"
+        };
+        rows += &row(
+            title,
+            "src/c.rs",
+            "correctness",
+            if real { "tp" } else { "fp" },
+            Some("m"),
+            &ts,
+        );
+    }
+    std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .and(body_string_contains("bogus"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.1}]})),
+            )
+            .with_priority(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.9}]})),
+            )
+            .with_priority(2)
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+
+    let reqs = rt.block_on(server.received_requests()).unwrap();
+    assert_eq!(reqs.len(), 400, "one call per sampled verdict");
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let input = body["input"].as_str().unwrap();
+    assert!(
+        input.contains("Earlier verdicts for llm findings in category 'correctness'"),
+        "{input}"
+    );
+    assert!(input.contains("Most similar earlier findings"), "{input}");
+    assert!(
+        stderr.contains("Decision stacker (luna-test): fitted on 400 verdicts (0 calls failed)"),
+        "{stderr}"
+    );
+
+    let text = std::fs::read_to_string(dir.path().join("calibrator_model.toml")).unwrap();
+    let model: toml::Value = toml::from_str(&text).unwrap();
+    let st = &model["real_score"]["decision"];
+    assert_eq!(st["model"].as_str(), Some("luna-test"), "{text}");
+    assert!(
+        st["w_decision"].as_float().unwrap() > 0.5,
+        "decision score not trusted: {text}"
+    );
+}
+
+const MODEL_WITH_STACKER: &str = r#"word_lor = {}
+family_fp_rate = {}
+language_fp_rate = {}
+[meta]
+computed_at = "2026-12-09"
+feedback_count = 1
+global_fp_rate = 0.2
+[weights]
+score = 0.5
+word_lor = 1.0
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+[real_score]
+computed_at = "2026-12-09"
+n_samples = 1000
+n_false = 300
+intercept = 3.0
+threshold = 0.5
+[real_score.weights]
+[real_score.decision]
+model = "luna-test"
+n_samples = 400
+w_real = 0.0
+w_decision = 1.0
+intercept = 0.0
+threshold = 0.5
+"#;
+
+/// Review time: the decision model's answer decides through the stacker,
+/// and when the endpoint fails the finding falls back to P(real) alone.
+fn axes_unwrap_findings(decision_status: u16) -> usize {
+    let tmp = tempfile::tempdir().unwrap();
+    let subject = tmp.path().join("subject.rs");
+    std::fs::write(
+        &subject,
+        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let q = home.path().join(".quorum");
+    std::fs::create_dir_all(&q).unwrap();
+    std::fs::write(q.join("calibrator_model.toml"), MODEL_WITH_STACKER).unwrap();
+    // Calibration runs only with some feedback present.
+    std::fs::write(
+        q.join("feedback.jsonl"),
+        row(
+            "Unrelated",
+            "x.py",
+            "performance",
+            "tp",
+            None,
+            "2026-11-01T00:00:00Z",
+        ),
+    )
+    .unwrap();
+
+    let chat: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/llm/rust_unwrap_finding.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(chat))
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(decision_status)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.01}]})),
+            )
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum(home.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args([
+            "review",
+            "--json",
+            "--skip-context7",
+            "--axes",
+            "correctness",
+        ])
+        .arg(&subject)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["findings"].as_array().into_iter().flatten())
+        .filter(|f| f["title"] == "unwrap() on a fallible parse can panic")
+        .count()
+}
+
+#[test]
+fn decision_model_answer_decides_at_review_time() {
+    assert_eq!(
+        axes_unwrap_findings(200),
+        0,
+        "a 0.01 decision should dispute it"
+    );
+}
+
+#[test]
+fn failed_decision_call_falls_back_to_real_score() {
+    assert_eq!(
+        axes_unwrap_findings(404),
+        1,
+        "P(real) = sigmoid(3) keeps it"
+    );
+}

@@ -67,6 +67,9 @@ pub struct CalibratorConfig {
     /// Composite scoring model. When present, threshold comparisons use
     /// composite scores instead of raw `tp_weight / total`.
     pub model: Option<CalibratorModel>,
+    /// #748 slice 3: decision-model P(real) per finding id, filled per file
+    /// by `pipeline::calibrate_findings` when a stacker is fitted.
+    pub decision_probs: std::collections::HashMap<String, f64>,
 }
 
 impl Default for CalibratorConfig {
@@ -85,6 +88,7 @@ impl Default for CalibratorConfig {
             disable_fuzzy_matching: None,
             review_model: None,
             model: None,
+            decision_probs: std::collections::HashMap::new(),
         }
     }
 }
@@ -110,6 +114,7 @@ fn make_no_match_trace(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        decision_p: None,
         real_p: None,
         finding_title: finding.title.clone(),
         finding_category: finding.category.to_string(),
@@ -156,6 +161,7 @@ fn make_trace_entry(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        decision_p: None,
         real_p: None,
         finding_title: finding.title.clone(),
         finding_category: finding.category.to_string(),
@@ -520,21 +526,18 @@ fn calibrate_core_decision(
                     file_path,
                 )
             });
-        let p_real = rs.score(&crate::real_score::Input {
-            title: finding.title.clone(),
-            category: finding.category.as_str().to_string(),
-            file_path: file_path.to_string(),
-            rule_id: finding.rule_id.clone(),
-            model: match &finding.source {
-                crate::finding::Source::Llm(m) => Some(m.clone()),
-                _ => None,
-            },
-            agent: None,
-        });
+        let p_real = rs.score(&crate::real_score::input_from_finding(finding, file_path));
+        // Slice 3: with a fitted stacker and a decision for this finding, the
+        // combined score and the stacker's threshold decide.
+        let decision_p = config.decision_probs.get(&finding.id).copied();
+        let (p_decide, threshold) = match (rs.decision.as_ref(), decision_p) {
+            (Some(st), Some(pd)) => (st.combine(p_real, pd), st.threshold),
+            _ => (p_real, rs.threshold),
+        };
         // QUORUM_FORCE_THRESHOLD is a P(FP) cut-off; here P(FP) = 1 - P(real).
         let below = match sanitize_threshold(config.force_threshold, false) {
-            Some(t) => 1.0 - p_real > t,
-            None => p_real < rs.threshold,
+            Some(t) => 1.0 - p_decide > t,
+            None => p_decide < threshold,
         };
         let disputed = below && finding.category != Category::Security;
         if disputed {
@@ -555,6 +558,7 @@ fn calibrate_core_decision(
         );
         trace.logistic_p_fp = shadow;
         trace.real_p = Some(p_real);
+        trace.decision_p = decision_p;
         return CoreDecision {
             suppressed: disputed,
             boosted: false,
@@ -1593,6 +1597,21 @@ fn rubric_supports_severity_bump(target: &Severity, finding: &Finding) -> bool {
 
 /// Compute similarity between a finding and a feedback entry.
 /// Weighted combination of title similarity and category match.
+/// The `k` feedback entries most similar to `finding`, best first.
+pub fn top_precedents<'a>(
+    finding: &Finding,
+    feedback: &'a [FeedbackEntry],
+    k: usize,
+) -> Vec<&'a FeedbackEntry> {
+    let mut scored: Vec<(f64, &FeedbackEntry)> = feedback
+        .iter()
+        .map(|e| (finding_feedback_similarity(finding, e), e))
+        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(k).map(|(_, e)| e).collect()
+}
+
 fn finding_feedback_similarity(finding: &Finding, entry: &FeedbackEntry) -> f64 {
     let mut score = 0.0;
 
@@ -6140,6 +6159,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let rs = crate::real_score::RealScoreModel {
+            decision: None,
             computed_at: "2026-12-09".into(),
             n_samples: 1000,
             n_false: 300,
@@ -6264,6 +6284,58 @@ mod tests {
         // Without real_score the no-match path still passes findings through.
         let r = calibrate(vec![noisy()], &[], &CalibratorConfig::default(), "src/a.rs");
         assert_eq!(r.findings.len(), 1);
+    }
+
+    /// #748 slice 3: with a fitted stacker, the decision model's probability
+    /// for this finding is combined with P(real) and the stacker's threshold
+    /// decides; without a probability, P(real) alone decides as before.
+    #[test]
+    fn decision_stacker_decides_when_a_probability_is_present() {
+        let mut config = real_score_config();
+        if let Some(rs) = config.model.as_mut().and_then(|m| m.real_score.as_mut()) {
+            rs.decision = Some(crate::decision_evidence::DecisionStacker {
+                model: "luna".into(),
+                n_samples: 400,
+                w_real: 0.0,
+                w_decision: 1.0,
+                intercept: 0.0,
+                threshold: 0.5,
+            });
+        }
+        let mut f = finding_at("Unchecked index", "correctness", Severity::High, "x");
+        let id = f.id.clone();
+        // P(real) = sigmoid(2) keeps it; no decision probability -> kept.
+        let d = calibrate_core_decision(
+            &mut f.clone(),
+            &config,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            vec![],
+            Severity::High,
+            "src/a.rs",
+        );
+        assert!(!d.suppressed && d.trace.decision_p.is_none());
+        // The decision model says 0.1 -> combined 0.1 < 0.5 -> disputed.
+        config.decision_probs.insert(id, 0.1);
+        let d = calibrate_core_decision(
+            &mut f,
+            &config,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            vec![],
+            Severity::High,
+            "src/a.rs",
+        );
+        assert!(d.suppressed, "stacker not consulted");
+        assert_eq!(d.trace.decision_p, Some(0.1));
+        assert!(
+            d.trace.real_p.unwrap() > 0.8,
+            "P(real) still traced on its own"
+        );
     }
 
     #[test]
