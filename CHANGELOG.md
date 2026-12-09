@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.36.0] - 2026-12-09
+
+### Changed
+
+- **Decision prompt v2** (#748, #755). The decision model now gets a framing line plus labelled JSON evidence: the finding, the rule's (or source and category's) history as fixed / declined / rejected counts, and the five most similar earlier verdicts with what the maintainer did and why. It answers two named questions in one call: `real` (a predicate with explicit rules: minor or pre-existing defects count, misreadings and intended or mitigated behaviour do not) and `act` (a 5-level score of how likely the maintainer is to fix it). The stacker combines P(real), `real` and `act`, fitted on fixed against rejected verdicts; wontfix is excluded from its labels until it is reclassified (#754). On held-out December verdicts, at thresholds keeping 95% of fixed findings, v2 removed 14 of 43 rejected and 10 of 22 declined findings; v1 removed 13 and 1. On the maintainer's corpus the fit-sample AUC is 0.742 combined against 0.634 for P(real) alone, with all three inputs weighted. **A stacker fitted for v1 now fails reviews with a "refit" error;** run `quorum calibrate --decision-model <model>` (`gpt-6-luna` on OpenAI directly, `gpt-6-luna-decisions` through a LiteLLM/OpenRouter alias). Any `calibrate` run drops a stale-version stacker. A refusal is an answer, not a failure: that finding is scored by P(real), and stderr says so. Review-time decision calls run 8 at a time (was 4).
+
+### Fixed
+
+- **Fail fast: no hidden errors** (#753, now a CLAUDE.md constraint). A file that fails to review (not found, unreadable, a review error, a decision-model failure, a crashed worker) makes the run exit 3, even when other files have findings; before, `quorum review good.py missing.py` could exit 0. Failed files are listed with their reason in `_meta.incomplete.files_failed` and in a "Review failed" block in the PR review, and a run where every file failed still posts to the PR. Decision-model failures were a `tracing::warn` hidden at the default log level and a silent fallback to P(real); they now fail the review with the provider's error and the fix (model name or access, refit, or remove `[real_score.decision]`).
+- Provider error bodies are redacted by the general redactor before the 200-character cap. A cut could split a quoted secret so that no pattern matched it, and a provider echoing the prompt could pass quoted credentials through (#753).
+
 ## [0.35.0] - 2026-12-09
 
 ### Added
