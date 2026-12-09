@@ -41,10 +41,9 @@ pub struct RealScoreModel {
 }
 
 pub fn input_from_entry(e: &FeedbackEntry) -> Input {
-    let agent = match &e.provenance {
-        crate::feedback::Provenance::External { agent, .. } => Some(agent.clone()),
-        _ => e.found_by.clone(),
-    };
+    // Only `found_by` names who raised the finding. An External row's agent
+    // is the judge, not the source (codex/CodeRabbit on #749).
+    let agent = e.found_by.clone();
     Input {
         title: e.finding_title.clone(),
         category: e.finding_category.clone(),
@@ -278,6 +277,21 @@ mod tests {
             f.contains(&"rule=ignored-io-result".into()) && f.contains(&"src=rule".into()),
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn external_judge_is_not_the_source_but_found_by_is() {
+        let mut e = entry("Unchecked index", "correctness", "src/b.rs", Verdict::Tp);
+        e.provenance = crate::feedback::Provenance::External {
+            agent: "pal".into(),
+            model: None,
+            confidence: None,
+        };
+        let f = features(&input_from_entry(&e));
+        assert!(f.contains(&"src=unknown".into()), "{f:?}");
+        e.provenance = crate::feedback::Provenance::Human;
+        e.found_by = Some("coderabbit".into());
+        assert!(features(&input_from_entry(&e)).contains(&"src=ext:coderabbit".into()));
     }
 
     #[test]

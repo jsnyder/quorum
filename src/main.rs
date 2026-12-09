@@ -6181,6 +6181,9 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
 
     // #748: the feedback-trained score that decides "disputed". It needs only
     // feedback rows, not joined traces, so it trains even when the join is empty.
+    // computed_at of a deployed logistic carried forward below; its rate maps
+    // must not be refreshed under it (codex on #749).
+    let mut carried_logistic_at: Option<String> = None;
     if let Some(m) = composite_model.as_mut() {
         let entries: Vec<quorum::feedback::FeedbackEntry> = feedback
             .iter()
@@ -6199,6 +6202,7 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             // (word_lor, rates, global prior); keep that state whole rather
             // than pairing its coefficients with fresh maps (CodeRabbit on #749).
             if m.logistic_model.is_none() && prior.logistic_model.is_some() {
+                carried_logistic_at = prior.logistic_model.as_ref().map(|l| l.computed_at.clone());
                 *m = prior;
             }
             m.real_score = real_score;
@@ -6521,8 +6525,13 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
                 disable_fuzzy,
             )
         });
+        let still_carried = composite_model
+            .as_ref()
+            .and_then(|m| m.logistic_model.as_ref())
+            .is_some_and(|l| carried_logistic_at.as_deref() == Some(l.computed_at.as_str()));
         if let (Some(model), Some(joined)) = (&mut composite_model, joined_for_maps)
             && !joined.is_empty()
+            && !still_carried
         {
             let refs: Vec<&quorum::calibrate::JoinedSample> = joined.iter().collect();
             let all_stats = quorum::calibrate::compute_fold_local_stats(&refs);

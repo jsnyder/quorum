@@ -21,7 +21,24 @@ fn calibrate_writes_real_score() {
         );
     }
     std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
-    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    // Traces that join the feedback, so calibrate computes fresh rate maps.
+    // One trace per distinct finding (duplicates are skipped as ambiguous).
+    let traces: String = [
+        ("noisy-rule: flagged", "src/a.py", "maintainability"),
+        ("Unchecked index", "src/b.rs", "correctness"),
+    ]
+    .iter()
+    .map(|(title, file, cat)| {
+        serde_json::json!({"finding_title": title, "file_path": file,
+            "finding_category": cat, "tp_weight": 0.0, "fp_weight": 1.0,
+            "wontfix_weight": 0.0, "full_suppress_weight": 1.0, "soft_fp_weight": 0.0,
+            "matched_precedents": [], "action": null,
+            "input_severity": "medium", "output_severity": "medium"})
+        .to_string()
+            + "\n"
+    })
+    .collect();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), traces).unwrap();
     // The deployed model's logistic (today's deciding score) must survive a
     // recalibration, or the week-end comparison loses its shadow.
     std::fs::write(
@@ -29,6 +46,7 @@ fn calibrate_writes_real_score() {
         r#"word_lor = { sentinel = 1.5 }
 family_fp_rate = {}
 language_fp_rate = {}
+category_fp_rate_map = { sentinel = 0.123 }
 [meta]
 computed_at = "2026-06-10"
 feedback_count = 1
@@ -70,6 +88,10 @@ baseline_ap = 0.15
         stderr.contains("Real score: trained on 300 verdicts"),
         "{stderr}"
     );
+    assert!(
+        stderr.contains("Joined corpus:") && !stderr.contains("Joined corpus: 0 samples"),
+        "traces did not join, so the map refresh is not exercised: {stderr}"
+    );
 
     let text = std::fs::read_to_string(dir.path().join("calibrator_model.toml")).unwrap();
     let model: toml::Value = toml::from_str(&text).unwrap();
@@ -91,6 +113,11 @@ baseline_ap = 0.15
         model["word_lor"]["sentinel"].as_float(),
         Some(1.5),
         "the logistic's feature state was not carried with it: {text}"
+    );
+    assert_eq!(
+        model["category_fp_rate_map"]["sentinel"].as_float(),
+        Some(0.123),
+        "rate maps refreshed under the carried logistic: {text}"
     );
 }
 
