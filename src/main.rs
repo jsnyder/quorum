@@ -4012,7 +4012,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     Err(e) => (idx, Err(e)),
                 }
             });
-            handles.push(handle);
+            handles.push((idx, handle));
         }
 
         // Collect results in file order
@@ -4021,7 +4021,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             Vec<(crate::finding::Finding, suppress::SuppressionRule)>,
         );
         let mut indexed_results: Vec<Option<ParResult>> = vec![None; opts.files.len()];
-        for handle in handles {
+        for (task_idx, handle) in handles {
             match handle.await {
                 Ok((idx, Ok(result))) => {
                     indexed_results[idx] = Some(result);
@@ -4042,7 +4042,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 Err(e) => {
                     eprintln!("Error: Task panicked: {}", e);
                     had_errors = true;
-                    failed_files.push(format!("(a file): review task panicked: {e}"));
+                    failed_files.push(format!(
+                        "{}: review task panicked: {e}",
+                        opts.files[task_idx].display()
+                    ));
                 }
             }
         }
