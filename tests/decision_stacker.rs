@@ -218,6 +218,11 @@ fn axes_unwrap_findings(decision_status: u16) -> usize {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let reqs = rt.block_on(server.received_requests()).unwrap();
+    assert!(
+        reqs.iter().any(|r| r.url.path() == "/decisions"),
+        "the decision model was never asked"
+    );
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     v.as_array()
         .into_iter()

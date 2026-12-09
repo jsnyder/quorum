@@ -6172,7 +6172,7 @@ fn fit_decision_stacker(
         .collect();
 
     let model_name = model.to_string();
-    let answers: Vec<(f64, Option<f64>, bool)> = llm_client::block_on_async(async move {
+    let answers: (Vec<(f64, Option<f64>, bool)>, usize) = llm_client::block_on_async(async move {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
         let mut set = tokio::task::JoinSet::new();
         for (input, p_real, y) in jobs {
@@ -6186,13 +6186,17 @@ fn fit_decision_stacker(
                 (p_real, p, y)
             });
         }
-        let mut out = Vec::new();
-        while let Some(Ok(r)) = set.join_next().await {
-            out.push(r);
+        let (mut out, mut lost) = (Vec::new(), 0usize);
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok(r) => out.push(r),
+                Err(_) => lost += 1,
+            }
         }
-        out
+        (out, lost)
     });
-    let failed = answers.iter().filter(|a| a.1.is_none()).count();
+    let (answers, lost) = answers;
+    let failed = lost + answers.iter().filter(|a| a.1.is_none()).count();
     let fit_rows: Vec<(f64, f64, bool)> = answers
         .iter()
         .filter_map(|&(r, d, y)| d.map(|d| (r, d, y)))
@@ -6377,7 +6381,19 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             &qhome.join("calibrator_model.toml").to_string_lossy(),
         );
         if let Some(mut prior) = prior {
-            let real_score = m.real_score.take().or(prior.real_score.take());
+            let prior_stacker = prior.real_score.as_ref().and_then(|r| r.decision.clone());
+            let mut real_score = m.real_score.take().or(prior.real_score.take());
+            // Fitting a stacker costs paid calls: a run that fits none keeps
+            // the deployed one rather than switching the feature off.
+            if let (Some(rs), Some(st)) = (real_score.as_mut(), prior_stacker)
+                && rs.decision.is_none()
+            {
+                eprintln!(
+                    "Real score: kept the decision stacker for {} ({} verdicts); refit with --decision-model",
+                    st.model, st.n_samples
+                );
+                rs.decision = Some(st);
+            }
             // The deployed logistic reads the maps it was trained with
             // (word_lor, rates, global prior); keep that state whole rather
             // than pairing its coefficients with fresh maps (CodeRabbit on #749).
