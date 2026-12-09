@@ -740,10 +740,15 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
 
 /// #228: a value that is wholly one GitHub Actions `${{ ... }}` expression is
 /// resolved by the runner, like `!secret`, provided it reads a context
-/// (`secrets.`, `inputs.`, ...). Comparison operands, format strings and
-/// path prefixes inside it are not credentials; a credential-shaped literal
-/// (`secrets.X || 'sk-live-abc123'`), a bare literal expression, and text
-/// between two expressions (`${{ a }}key${{ b }}`) are.
+/// (`secrets.X`, `secrets['X']`, `inputs.y`, ...) and no string literal can
+/// become its result. A literal is judged by its role, not its shape: a
+/// comparison operand (`github.ref == 'refs/heads/main'`) or a function
+/// argument (`startsWith(github.ref, 'release-2024')`) never reaches the
+/// result; an operand of `||` / `&&` (`secrets.X || 'hunter2'`) or a bare
+/// literal does, and is a credential in the file. So is text between two
+/// expressions (`${{ a }}key${{ b }}`).
+// ponytail: a literal returned through a function (`format('key{0}', x)`) is
+// treated as an argument; parse the expression if that ever matters.
 fn is_github_expression_reference(value: &str) -> bool {
     // Decode YAML quoting first: a single-quoted scalar writes `'` as `''`.
     let decoded = if let Some(s) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
@@ -761,37 +766,28 @@ fn is_github_expression_reference(value: &str) -> bool {
     if inner.contains("}}") || inner.contains("${{") {
         return false;
     }
-    // A reference must read a context; `${{ 'literal' }}` is a value.
     const CONTEXTS: &[&str] = &[
-        "secrets.", "inputs.", "github.", "vars.", "env.", "steps.", "needs.", "matrix.", "runner.",
+        "secrets", "inputs", "github", "vars", "env", "steps", "needs", "matrix", "runner",
     ];
-    if !CONTEXTS.iter().any(|c| inner.contains(c)) {
+    let reads_context = CONTEXTS
+        .iter()
+        .any(|c| inner.contains(&format!("{c}.")) || inner.contains(&format!("{c}[")));
+    if !reads_context {
         return false;
     }
     // Odd-indexed pieces of a split on `'` are the single-quoted literals
-    // (GitHub expressions only have single-quoted strings). A literal counts
-    // as a credential when it is credential-shaped (8+ chars, letters and
-    // digits, not a `{0}` format string) and is not a comparison operand
-    // (`matrix.os == 'ubuntu-22.04'`).
-    // ponytail: shape heuristic; an all-letter literal secret slips through.
+    // (GitHub expressions only have single-quoted strings).
     let pieces: Vec<&str> = inner.split('\'').collect();
-    let placeholder = |lit: &str| (0..10).any(|i| lit.contains(&format!("{{{i}}}")));
-    let compared = |i: usize| {
+    let value_position = |i: usize| {
         let before = pieces[i - 1].trim_end();
         let after = pieces.get(i + 1).map_or("", |s| s.trim_start());
-        before.ends_with("==")
-            || before.ends_with("!=")
-            || after.starts_with("==")
-            || after.starts_with("!=")
+        let joins = |s: &str| s.is_empty() || s.ends_with("||") || s.ends_with("&&");
+        let joined = |s: &str| s.is_empty() || s.starts_with("||") || s.starts_with("&&");
+        joins(before) && joined(after)
     };
-    !(1..pieces.len()).step_by(2).any(|i| {
-        let lit = pieces[i];
-        lit.len() >= 8
-            && lit.chars().any(|c| c.is_ascii_alphabetic())
-            && lit.chars().any(|c| c.is_ascii_digit())
-            && !placeholder(lit)
-            && !compared(i)
-    })
+    !(1..pieces.len())
+        .step_by(2)
+        .any(|i| !pieces[i].is_empty() && value_position(i))
 }
 
 /// Check whether the value side of a block_mapping_pair uses a safe tag
@@ -3145,6 +3141,10 @@ def process(items=None):
             "${{ github.event_name == 'pull_request' && secrets.A || secrets.B }}",
             "${{ matrix.os == 'ubuntu-22.04' && secrets.A || secrets.B }}",
             "${{ startsWith(github.ref, 'refs/tags/') && secrets.A || '' }}",
+            // quorum CI on #738, round 3.
+            "${{ secrets['API_KEY'] }}",
+            "${{ github.ref == 'refs/heads/main' && secrets.X || secrets.Y }}",
+            "${{ startsWith(github.ref, 'release-2024') && secrets.X || secrets.Y }}",
         ] {
             assert!(is_github_expression_reference(ok), "{ok}");
         }
@@ -3158,6 +3158,8 @@ def process(items=None):
             "'${{ secrets.X || ''sk-live-abc123'' }}'",
             "${{ 'Super{Secret123!' }}",
             "${{ 'hunter2' }}",
+            "${{ secrets.X || 'hunter2' }}",
+            "${{ github.ref == 'x' && 'hunter2hunter2' || secrets.Y }}",
         ] {
             assert!(!is_github_expression_reference(bad), "{bad}");
         }
