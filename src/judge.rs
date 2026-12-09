@@ -314,7 +314,9 @@ pub fn build_judge_prompt(
 /// deleted findings on exactly the files that had the most.
 ///
 /// A verdict runs about 65 tokens of `{index, rule_id, verdict, confidence,
-/// reason}`, so 12 leaves roughly 2.5x headroom in the 2048-token budget.
+/// reason}`, so 12 leaves roughly 2.5x headroom in the original 2048-token
+/// budget. #739 raised the cap to 4096 (`JUDGE_MAX_COMPLETION_TOKENS`)
+/// because reasoning models spend part of it before the first verdict.
 /// ponytail: a fixed size rather than a token estimate -- an estimator would
 /// need its own calibration, and the failure it prevents is now visible in the
 /// output rather than silent. If reasons get more verbose, this is the knob.
