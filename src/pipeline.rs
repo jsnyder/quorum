@@ -1057,7 +1057,7 @@ pub async fn review_file(
         &file_str,
         source,
         local_index.as_mut(),
-    );
+    )?;
 
     let mut final_findings = final_findings;
     for f in &mut final_findings {
@@ -1086,7 +1086,7 @@ pub fn calibrate_findings(
     file_str: &str,
     source: &str,
     local_index: Option<&mut crate::feedback_index::FeedbackIndex>,
-) -> (Vec<Finding>, usize) {
+) -> anyhow::Result<(Vec<Finding>, usize)> {
     // Calibrate using feedback precedent (prefer FeedbackIndex for semantic matching)
     let has_feedback =
         !pipeline_config.feedback.is_empty() || pipeline_config.feedback_store.is_some();
@@ -1094,7 +1094,7 @@ pub fn calibrate_findings(
         let _span = tracing::info_span!("phase.calibrate", file = %file_str).entered();
         let cal_t0 = std::time::Instant::now();
         let mut config = pipeline_config.calibrator_config.clone();
-        config.decision_probs = decision_probabilities(&merged, pipeline_config, file_str, source);
+        config.decision_probs = decision_probabilities(&merged, pipeline_config, file_str, source)?;
 
         // Use shared FeedbackIndex (parallel mode) or local index for calibration
         let cal_result = if let Some(ref shared) = pipeline_config.feedback_index {
@@ -1133,9 +1133,9 @@ pub fn calibrate_findings(
             "phase complete"
         );
 
-        (cal_result.findings, cal_result.suppressed)
+        Ok((cal_result.findings, cal_result.suppressed))
     } else {
-        (merged, 0)
+        Ok((merged, 0))
     }
 }
 
@@ -1144,14 +1144,14 @@ pub fn calibrate_findings(
 /// Empty unless the calibrator model has a fitted stacker and a client is
 /// configured, the calibrator is enabled, and the repository does not keep
 /// this file from the model (the same `judge_skip` predicate, #632). Calls
-/// share the review's `--parallel` semaphore (4 at a time without one). A
-/// failed call leaves that finding to P(real) alone.
+/// share the review's `--parallel` semaphore (4 at a time without one). Any
+/// failed call is an error: no silent fallback.
 fn decision_probabilities(
     findings: &[Finding],
     pipeline_config: &PipelineConfig,
     file_str: &str,
     source: &str,
-) -> std::collections::HashMap<String, f64> {
+) -> anyhow::Result<std::collections::HashMap<String, f64>> {
     let mut out = std::collections::HashMap::new();
     let stacker = pipeline_config
         .calibrator_config
@@ -1160,7 +1160,7 @@ fn decision_probabilities(
         .and_then(|m| m.real_score.as_ref())
         .and_then(|r| r.decision.as_ref());
     let (Some(stacker), Some(client)) = (stacker, pipeline_config.decision_client.as_ref()) else {
-        return out;
+        return Ok(out);
     };
     if calibrator::calibrator_disabled(&pipeline_config.calibrator_config)
         || pipeline_config
@@ -1168,7 +1168,7 @@ fn decision_probabilities(
             .as_ref()
             .is_some_and(|skip| skip(Path::new(file_str), source))
     {
-        return out;
+        return Ok(out);
     }
     let earlier: Vec<&crate::feedback::FeedbackEntry> = pipeline_config.feedback.iter().collect();
     let jobs: Vec<(String, String)> = findings
@@ -1188,7 +1188,7 @@ fn decision_probabilities(
         })
         .collect();
     if jobs.is_empty() {
-        return out;
+        return Ok(out);
     }
     let model = stacker.model.clone();
     let limit = pipeline_config
@@ -1217,19 +1217,33 @@ fn decision_probabilities(
         (done, lost)
     });
     let mut failed = lost;
+    let mut first_error: Option<String> = None;
     for (id, p) in results {
         match p {
             Ok(p) => {
                 out.insert(id, p);
             }
-            Err(_) => failed += 1,
+            Err(e) => {
+                failed += 1;
+                // The error can carry a response body: redact::for_log only.
+                first_error.get_or_insert_with(|| quorum::redact::for_log(&e.to_string(), 300));
+            }
         }
     }
     if failed > 0 {
-        // No error text: it can carry response bodies (see redact::for_log).
-        tracing::warn!(failed, file = %file_str, "decision model unavailable for some findings; using P(real) alone");
+        // Fail fast: a deployed stacker whose calls fail is a broken setup
+        // (wrong model name, no decision-model access), not something to
+        // hide behind a fallback.
+        anyhow::bail!(
+            "decision model {}: {failed} of {} calls failed. First error: {}. Fix the model name or \
+             the key's access, refit with `quorum calibrate --decision-model <model>`, or remove \
+             [real_score.decision] from calibrator_model.toml to score with P(real) alone",
+            stacker.model,
+            failed + out.len(),
+            first_error.as_deref().unwrap_or("task failed")
+        );
     }
-    out
+    Ok(out)
 }
 
 /// [`calibrate_findings`] for findings whose confidence is already final
@@ -1240,13 +1254,13 @@ pub fn calibrate_integrated_findings(
     pipeline_config: &PipelineConfig,
     file_str: &str,
     source: &str,
-) -> (Vec<Finding>, usize) {
+) -> anyhow::Result<(Vec<Finding>, usize)> {
     let (mut kept, suppressed) =
-        calibrate_findings(findings, pipeline_config, file_str, source, None);
+        calibrate_findings(findings, pipeline_config, file_str, source, None)?;
     for f in &mut kept {
         f.apply_calibration_to_confidence();
     }
-    (kept, suppressed)
+    Ok((kept, suppressed))
 }
 
 fn render_hydration_for_grounding(ctx: &crate::hydration::HydrationContext) -> String {

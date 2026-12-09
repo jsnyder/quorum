@@ -3619,12 +3619,25 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // pipeline gives its own findings (classified first: in_diff is a
                         // calibrator input).
                         let (int_findings, cal_suppressed) =
-                            pipeline::calibrate_integrated_findings(
+                            match pipeline::calibrate_integrated_findings(
                                 int_findings,
                                 &pipeline_cfg,
                                 &file_str,
                                 &source,
-                            );
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    // Fail fast (decision-model errors and the like): the file is
+                                    // reported as failed and the run exits 3.
+                                    progress.clear_line();
+                                    eprintln!(
+                                        "Error: Review failed for {}: {e}",
+                                        file_path.display()
+                                    );
+                                    had_errors = true;
+                                    continue;
+                                }
+                            };
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -3955,8 +3968,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // #693: axes findings get the same feedback calibration the
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
-                                let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source);
+                                let (int_findings, cal_suppressed) = match pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source) {
+                                    Ok(v) => v,
+                                    Err(e) => return (idx, Err(e)),
+                                };
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -6183,7 +6198,9 @@ fn fit_decision_stacker(
         .collect();
 
     let model_name = model.to_string();
-    let answers: (Vec<(f64, Option<f64>, bool)>, usize) = llm_client::block_on_async(async move {
+    // (P(real), the decision or its error, label) per call; tasks lost.
+    type Answers = (Vec<(f64, Result<f64, String>, bool)>, usize);
+    let answers: Answers = llm_client::block_on_async(async move {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
         let mut set = tokio::task::JoinSet::new();
         for (input, p_real, y) in jobs {
@@ -6193,7 +6210,8 @@ fn fit_decision_stacker(
                 let p = client
                     .decide(&model, &input, quorum::decision_evidence::QUESTION)
                     .await
-                    .ok();
+                    // The error can carry a response body: redact::for_log only.
+                    .map_err(|e| quorum::redact::for_log(&e.to_string(), 300));
                 (p_real, p, y)
             });
         }
@@ -6207,16 +6225,18 @@ fn fit_decision_stacker(
         (out, lost)
     });
     let (answers, lost) = answers;
-    let failed = lost + answers.iter().filter(|a| a.1.is_none()).count();
+    let failed = lost + answers.iter().filter(|a| a.1.is_err()).count();
+    let first_error = answers.iter().find_map(|a| a.1.as_ref().err().cloned());
     let fit_rows: Vec<(f64, f64, bool)> = answers
         .iter()
-        .filter_map(|&(r, d, y)| d.map(|d| (r, d, y)))
+        .filter_map(|(r, d, y)| d.as_ref().ok().map(|d| (*r, *d, *y)))
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
         if failed > 0 {
             anyhow::bail!(
-                "{failed} of {} /decisions calls failed; check the endpoint and the model name",
-                failed + fit_rows.len()
+                "{failed} of {} /decisions calls failed; check the endpoint and the model name. First error: {}",
+                failed + fit_rows.len(),
+                first_error.as_deref().unwrap_or("task failed")
             );
         }
         return Ok(None);
