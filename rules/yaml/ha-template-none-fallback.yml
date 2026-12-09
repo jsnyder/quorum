@@ -2,7 +2,10 @@ id: ha-template-none-fallback
 language: Yaml
 severity: warning
 message: "Jinja template concatenated with unit suffix has no `| default(...)` filter. When the source sensor returns `None`, the template renders e.g. 'None%' or 'None K' instead of being unavailable."
-note: "Feedback: 4+ confirmed TPs ('Status sensor None% @ NoneK'). Add `| default(0)` or `| default('unknown')` before the unit. Known limitation: the `not:` check scans the whole scalar, so scalars containing multiple Jinja blocks where only one uses `default(...)` will not warn on the unprotected block."
+note: "Feedback: 4+ confirmed TPs ('Status sensor None% @ NoneK'). Add `| default(0)` or `| default('unknown')` before the unit. Known limitation: the `not:` check scans the whole scalar, so scalars containing multiple Jinja blocks where only one uses `default(...)` will not warn on the unprotected block. Corpus 2026-12-08: 1 tp / 8 fp since September. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
 rule:
   any:
     - all:

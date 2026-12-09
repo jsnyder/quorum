@@ -2,5 +2,9 @@ id: non-null-assertion
 language: TypeScript
 severity: hint
 message: "Non-null assertion `!` bypasses TypeScript's type safety. Prefer proper null checking."
+note: "eval/real 2026-12-08: 720 findings across the corpus, more than every other rule; style, not a defect. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
 rule:
   kind: non_null_expression

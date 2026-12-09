@@ -100,3 +100,13 @@ closable with a pattern edit to `string-byte-slice` and
 `discarded-fallible-result`; see #537.
 
 Revisit only with a concrete pattern observed in real code, not from intuition.
+
+## Three rules with no true positives since September (removed 2026-12-08, #737)
+
+| rule | verdicts since 2026-09 | why the pattern cannot tell |
+|---|---|---|
+| `python/re-compile-in-loop` | 0 tp / 4 fp | `re` caches compiled patterns, so `re.search(lit, x)` in a loop is a dictionary lookup, not a compile |
+| `bash/unquoted-variable` | 0 tp / 3 fp | shellcheck SC2086 does this with data-flow knowledge (numeric vars, `$#`, intentional splitting) the pattern lacks |
+| `rust/discarded-fallible-result` | 0 tp / 9 fp (1/49 before) | `let _ = tx.send(..)` on a channel whose receiver may legitimately be gone is the common case; already speculative, so it only generated judge work |
+
+Same audit moved `string-byte-slice` (0 tp / 14 fp since September), `ha-template-none-fallback` (1 tp / 8 fp) and `non-null-assertion` (720 findings in eval/real, style rather than defect) to `precision: speculative, judge: required`.

@@ -1182,7 +1182,10 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             && !yaml_value_has_safe_tag(&value, source)
         {
             let val_text = source[value.byte_range()].trim();
-            if !val_text.is_empty() {
+            // #228: a whole-value `${{ ... }}` is resolved by the runner.
+            let unquoted = val_text.trim_matches(|c| c == '"' || c == '\'').trim();
+            let is_expression = unquoted.starts_with("${{") && unquoted.ends_with("}}");
+            if !val_text.is_empty() && !is_expression {
                 findings.push(
                     FindingBuilder::new()
                         .title(&format!(
@@ -3075,6 +3078,28 @@ def process(items=None):
             findings.iter().any(|f| f.category == "security"),
             "Should flag hardcoded secrets in YAML. Got: {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+    }
+
+    /// #228: a GitHub Actions expression is a reference resolved at run
+    /// time, like `!secret`, not a value. A literal beside one still is.
+    #[test]
+    fn yaml_github_expression_not_flagged() {
+        let source =
+            "env:\n  GH_TOKEN: ${{ github.token }}\n  API_KEY: \"${{ secrets.QUORUM_API_KEY }}\"\n";
+        let tree = parse(source, Language::Yaml).unwrap();
+        let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+        assert!(
+            !findings.iter().any(|f| f.category == "security"),
+            "${{{{ }}}} expressions should NOT be flagged. Got: {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+        let source = "env:\n  API_KEY: sk-live-${{ github.run_id }}\n";
+        let tree = parse(source, Language::Yaml).unwrap();
+        let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+        assert!(
+            findings.iter().any(|f| f.category == "security"),
+            "a literal prefix on an expression is still hardcoded"
         );
     }
 

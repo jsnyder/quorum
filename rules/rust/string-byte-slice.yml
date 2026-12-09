@@ -2,7 +2,10 @@ id: string-byte-slice
 language: Rust
 severity: hint
 message: "Byte-index slicing on a `&str` panics if the index falls on a multi-byte UTF-8 character boundary. Consider `.chars().take(n)` or `.get(..n)`."
-note: "Feedback: ~5 confirmed true positives from off_by_one cluster"
+note: "Feedback: ~5 confirmed true positives from off_by_one cluster. Corpus 2026-12-08: 0 tp / 14 fp since September (2 tp / 2 fp before). Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
 rule:
   kind: index_expression
   has:
