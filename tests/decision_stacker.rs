@@ -283,6 +283,12 @@ fn scoped_out_file_makes_no_decision_calls() {
         .unwrap();
     });
     assert_eq!(calls, 0, "excluded file reached /decisions");
+    // Control: the same file without the scope rule does reach /decisions.
+    let (_, calls) = review_with(200, python, &|_, _| {});
+    assert!(
+        calls > 0,
+        "control made no decision call; the test proves nothing"
+    );
 }
 
 /// QUORUM_DISABLE_CALIBRATOR bypasses calibration, so no paid decision
