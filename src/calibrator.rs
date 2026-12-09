@@ -3,6 +3,7 @@
 //! FP precedent suppresses findings; TP precedent boosts confidence.
 
 use crate::calibrator_model::CalibratorModel;
+use crate::calibrator_trace::SeverityChangeReason;
 use crate::category::Category;
 use crate::feedback::{FeedbackEntry, Verdict};
 use crate::finding::{CalibratorAction, Finding, Severity};
@@ -520,17 +521,9 @@ fn calibrate_core_decision(
 
         // Boost: P(FP) < boost_threshold AND some TP evidence exists
         if p_fp < effective_boost && tp_weight > 0.0 && config.boost_tp {
-            let proposed = boost_severity(&finding.severity);
-            let gate_on = std::env::var("QUORUM_RUBRIC_GATE")
-                .map(|v| v != "off" && v != "0")
-                .unwrap_or(true);
-            if !gate_on || rubric_supports_severity_bump(&proposed, finding) {
-                finding.severity = proposed;
-                boosted = true;
-                reason = Some(crate::calibrator_trace::SeverityChangeReason::Boosted);
-            } else {
-                reason = Some(crate::calibrator_trace::SeverityChangeReason::BoostBlockedByGate);
-            }
+            let boost_reason = try_boost_severity(finding);
+            boosted = boost_reason == SeverityChangeReason::Boosted;
+            reason = Some(boost_reason);
             finding.calibrator_action = Some(CalibratorAction::Confirmed);
             let mut trace = make_trace_entry(
                 finding,
@@ -693,20 +686,9 @@ fn calibrate_core_decision(
     };
 
     if boost_triggered {
-        // Track A rubric gate: refuse calibrator severity bumps that the
-        // finding's own text doesn't justify under the rubric. Default ON;
-        // set `QUORUM_RUBRIC_GATE=off` (or `0`) to disable for ablation runs.
-        let proposed = boost_severity(&finding.severity);
-        let gate_on = std::env::var("QUORUM_RUBRIC_GATE")
-            .map(|v| v != "off" && v != "0")
-            .unwrap_or(true);
-        if !gate_on || rubric_supports_severity_bump(&proposed, finding) {
-            finding.severity = proposed;
-            boosted = true;
-            reason = Some(crate::calibrator_trace::SeverityChangeReason::Boosted);
-        } else {
-            reason = Some(crate::calibrator_trace::SeverityChangeReason::BoostBlockedByGate);
-        }
+        let boost_reason = try_boost_severity(finding);
+        boosted = boost_reason == SeverityChangeReason::Boosted;
+        reason = Some(boost_reason);
         finding.calibrator_action = Some(CalibratorAction::Confirmed);
     } else if tp_weight > fp_weight * 1.5 {
         // Confirm only when TP meaningfully outweighs FP.
@@ -1313,6 +1295,21 @@ pub fn calibrate_with_index(
         boosted,
         traces,
     }
+}
+
+fn try_boost_severity(finding: &mut Finding) -> SeverityChangeReason {
+    let proposed = boost_severity(&finding.severity);
+    if finding.rule_id.is_some() && proposed > finding.severity {
+        return SeverityChangeReason::BoostBlockedByRuleCeiling;
+    }
+    let gate_on = std::env::var("QUORUM_RUBRIC_GATE")
+        .map(|v| v != "off" && v != "0")
+        .unwrap_or(true);
+    if gate_on && !rubric_supports_severity_bump(&proposed, finding) {
+        return SeverityChangeReason::BoostBlockedByGate;
+    }
+    finding.severity = proposed;
+    SeverityChangeReason::Boosted
 }
 
 fn boost_severity(severity: &Severity) -> Severity {
@@ -2400,6 +2397,85 @@ mod tests {
     }
 
     // -- TP boosting --
+
+    fn assert_rule_severity_ceiling(config: &CalibratorConfig, logistic: bool) {
+        let llm = FindingBuilder::new()
+            .title("Unquoted shell variable")
+            .category("style".into())
+            .severity(Severity::Low)
+            .source(crate::finding::Source::Llm("test-model".into()))
+            .build();
+        let mut rule = llm.clone();
+        rule.source = crate::finding::Source::LocalAst;
+        rule.rule_id = Some("ast-grep:bash/unquoted-variable".into());
+        let feedback = vec![fb("Unquoted shell variable", "style", Verdict::Tp); 3];
+
+        let result = calibrate(vec![rule, llm], &feedback, config, "script.sh");
+
+        assert_eq!(result.suppressed, 0);
+        assert_eq!(result.findings.len(), 2);
+        assert_eq!(result.findings[0].severity, Severity::Low);
+        assert_eq!(result.findings[1].severity, Severity::Medium);
+        assert_eq!(result.boosted, 1);
+        for finding in &result.findings {
+            assert_eq!(finding.calibrator_action, Some(CalibratorAction::Confirmed));
+        }
+        assert_eq!(
+            result.traces[0].severity_change_reason,
+            Some(SeverityChangeReason::BoostBlockedByRuleCeiling)
+        );
+        assert_eq!(
+            result.traces[1].severity_change_reason,
+            Some(SeverityChangeReason::Boosted)
+        );
+        for trace in &result.traces {
+            assert_eq!(trace.logistic_p_fp.is_some(), logistic);
+        }
+    }
+
+    #[test]
+    fn weight_based_boost_respects_rule_severity_ceiling() {
+        let config = CalibratorConfig {
+            disable_calibrator: Some(false),
+            ..Default::default()
+        };
+        assert_rule_severity_ceiling(&config, false);
+    }
+
+    #[test]
+    fn logistic_boost_respects_rule_severity_ceiling() {
+        let model = CalibratorModel::from_toml(
+            r#"
+            word_lor = {}
+            family_fp_rate = {}
+            language_fp_rate = {}
+            meta = { computed_at = "", feedback_count = 100, global_fp_rate = 0.2 }
+            weights = { score = 0.5, word_lor = 1.0, family_fp_inv = 1.0, language_fp_inv = 0.5 }
+
+            [logistic_model]
+            computed_at = ""
+            n_samples = 100
+            n_fp = 20
+            selected_features = ["log1p_fp_weight"]
+            coefficients = [3.0]
+            intercept = 0.0
+            feature_means = [0.5]
+            feature_stddevs = [0.3]
+            suppress_threshold = 0.7
+            boost_threshold = 0.2
+            ap_score = 0.6
+            fp_recall_at_99_tp_recall = 0.3
+            baseline_ap = 0.2
+            "#,
+        )
+        .unwrap();
+        let config = CalibratorConfig {
+            model: Some(model),
+            disable_calibrator: Some(false),
+            ..Default::default()
+        };
+        assert_rule_severity_ceiling(&config, true);
+    }
 
     #[test]
     fn calibrate_boosts_severity_with_tp_precedent() {
