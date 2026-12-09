@@ -3227,9 +3227,8 @@ mod tests {
 
     /// `string-byte-slice` went speculative on 2026-12-08 (0 tp / 14 fp since
     /// September; it had been kept emitting for the #197 shape, `line[6..]`).
-    /// Without a judge the #197 shape is now withheld; with `--judge` it is
-    /// still sent for confirmation. Pins that the tag reaches the pipeline,
-    /// not just the YAML.
+    /// Without a judge the #197 shape is now withheld. Pins that the tag
+    /// reaches the pipeline, not just the YAML.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn string_byte_slice_is_withheld_without_a_judge() {
         let source = "fn strip(line: &str) -> &str {\n    &line[6..]\n}\n";

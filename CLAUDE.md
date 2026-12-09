@@ -198,14 +198,16 @@ Not consulted yet (scopes and notes): `--deep`, `--ensemble`, `--daemon`, `--mod
 
 ## Review quality (#737)
 
-Precision drifts quietly: rule findings fell from 62% to 20% real over 2026 while nothing flagged it. Two habits keep it visible.
+Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and Q4 2026 (per-quarter table in #737, from `feedback.jsonl`) while nothing flagged it. Two habits keep it visible.
 
 - **Before tagging a release**, run `eval/axes/run_axes.py` and `eval/real` on `main` and compare with the last scorecard in `eval/*/results/`. `.github/workflows/eval-monthly.yml` also runs eval/axes monthly against the latest release and posts on #737.
-- **Every finding on a PR gets a verdict**, CodeRabbit's and codex's included (`--from-agent`), not just quorum's. A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
+- A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
 
 ## Feedback
 
 **Every finding from a quorum review gets a verdict, recorded once, after triage is settled and before the branch merges.** This is non-negotiable — the calibrator learns from feedback, and unrecorded findings are wasted signal. Do not record at first sight: rows cannot be retracted (#514), and re-recording appends a second precedent at full weight rather than replacing the first. Seven wrong rows entered the corpus in one day from verdicts recorded before the discussion that changed the call. Triage each finding into the appropriate verdict with `--reason` explaining the call and an explicit `--category`; when `--category`, `--model` or `--in-diff` is omitted on the Human path, the verdict inherits what the review recorded for the resolved finding (model and category only for model findings; a rule finding inherits neither); the External path (`--from-agent`) records what the agent supplied and inherits nothing. Batch recordings in parallel where possible. Use `--provenance post_fix` (1.5x weight) for true positives that were fixed in the same branch.
+
+The same applies to findings from other reviewers on a PR (CodeRabbit, codex): record them with `--from-agent`, or the precision comparison between reviewers is skewed toward whatever got acted on.
 
 Feedback is stored at `~/.quorum/feedback.jsonl` and loaded automatically for calibration.
 Record feedback via CLI (`quorum feedback`), MCP `feedback` tool, or programmatically via the FeedbackStore API.

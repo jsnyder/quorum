@@ -110,3 +110,5 @@ Revisit only with a concrete pattern observed in real code, not from intuition.
 | `rust/discarded-fallible-result` | 0 tp / 9 fp (1/49 before) | `let _ = tx.send(..)` on a channel whose receiver may legitimately be gone is the common case; already speculative, so it only generated judge work |
 
 Same audit moved `string-byte-slice` (0 tp / 14 fp since September), `ha-template-none-fallback` (1 tp / 8 fp) and `non-null-assertion` (720 findings in eval/real, style rather than defect) to `precision: speculative, judge: required`.
+
+Revisit only with a concrete pattern observed in real code that the narrower discriminator above would have caught.

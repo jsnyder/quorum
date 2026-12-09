@@ -738,6 +738,32 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
     "secret_key",
 ];
 
+/// #228: a value that is wholly one GitHub Actions `${{ ... }}` expression is
+/// resolved by the runner, like `!secret`. Short quoted literals inside it are
+/// operators' operands (`inputs.token != ''`) or format strings
+/// (`format('Bearer {0}', secrets.X)`); a literal of 8+ characters with no
+/// `{` placeholder (`${{ 'sk-live-abc123' }}`) is a credential in the file,
+/// and so is text between two expressions (`${{ a }}key${{ b }}`).
+fn is_github_expression_reference(value: &str) -> bool {
+    let unquoted = value.trim_matches(|c| c == '"' || c == '\'').trim();
+    let Some(inner) = unquoted
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+    else {
+        return false;
+    };
+    if inner.contains("}}") || inner.contains("${{") {
+        return false;
+    }
+    // Odd-indexed pieces of a split on `'` are the single-quoted literals
+    // (GitHub expressions only have single-quoted strings).
+    !inner
+        .split('\'')
+        .skip(1)
+        .step_by(2)
+        .any(|lit| lit.len() >= 8 && !lit.contains('{'))
+}
+
 /// Check whether the value side of a block_mapping_pair uses a safe tag
 /// (!secret, !include, !env_var).
 fn yaml_value_has_safe_tag(value_node: &tree_sitter::Node, source: &str) -> bool {
@@ -1182,15 +1208,7 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             && !yaml_value_has_safe_tag(&value, source)
         {
             let val_text = source[value.byte_range()].trim();
-            // #228: a whole-value `${{ ... }}` is resolved by the runner. One
-            // expression only, with no string literal inside: `${{ 'k' }}`
-            // and `${{ a }}k${{ b }}` still carry the credential in the file.
-            let unquoted = val_text.trim_matches(|c| c == '"' || c == '\'').trim();
-            let is_expression = unquoted
-                .strip_prefix("${{")
-                .and_then(|s| s.strip_suffix("}}"))
-                .is_some_and(|inner| !inner.contains(['{', '}', '\'', '"']));
-            if !val_text.is_empty() && !is_expression {
+            if !val_text.is_empty() && !is_github_expression_reference(val_text) {
                 findings.push(
                     FindingBuilder::new()
                         .title(&format!(
@@ -3084,6 +3102,26 @@ def process(items=None):
             "Should flag hardcoded secrets in YAML. Got: {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn github_expression_reference_edges() {
+        for ok in [
+            "${{ secrets.X }}",
+            "\"${{ github.token }}\"",
+            "${{ inputs.token != '' && inputs.token || secrets.GITHUB_TOKEN }}",
+            "${{ format('Bearer {0}', secrets.X) }}",
+        ] {
+            assert!(is_github_expression_reference(ok), "{ok}");
+        }
+        for bad in [
+            "sk-live-${{ github.run_id }}",
+            "${{ 'sk-live-abc123' }}",
+            "${{ a }}sk-live-abc123${{ b }}",
+            "hunter2hunter2",
+        ] {
+            assert!(!is_github_expression_reference(bad), "{bad}");
+        }
     }
 
     /// #228: a GitHub Actions expression is a reference resolved at run

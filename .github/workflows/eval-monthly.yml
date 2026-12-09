@@ -26,8 +26,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       QUORUM_API_KEY: ${{ secrets.QUORUM_API_KEY }}
-      # ponytail: fixed floor (gpt-6.1-terra scored 45/49 on 2026-12-08);
-      # move it when the corpus or the default model changes.
+      QUORUM_BASE_URL: ${{ secrets.QUORUM_BASE_URL }}
+      # Pinned so the floor means something: gpt-6.1-terra scored 45/49 on
+      # 2026-12-08. ponytail: fixed floor; move both when the default changes.
+      QUORUM_MODEL: gpt-6.1-terra
       FLOOR: 44
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +45,7 @@ jobs:
         run: python eval/axes/run_axes.py --quorum ./quorum --out "$RUNNER_TEMP" | tee scorecard.txt
       - name: post and check floor
         run: |
+          # Column 4 of run_axes.py's render() table is "hits".
           hits=$(awk '$2 ~ /^[0-9]+$/ && NF > 10 { s += $4 } END { print s + 0 }' scorecard.txt)
           version=$(./quorum version)
           # shellcheck disable=SC2016 # the backticks are a Markdown fence
