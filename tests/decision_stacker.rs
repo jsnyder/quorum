@@ -533,3 +533,47 @@ fn calibrate_reports_refusals_when_no_stacker_fits() {
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("refused 400 of 400"), "{stderr}");
 }
+
+/// Failures are reported ahead of refusals: one refusal must not hide
+/// 399 endpoint errors behind "try another model" (codex on #755).
+#[test]
+fn calibrate_reports_failures_before_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"answers": [
+                    {"name": "real", "type": "refusal"}, {"name": "act", "type": "refusal"},
+                ]})),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&s)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("rate limited by upstream"))
+            .with_priority(2)
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("399 of 400 /decisions calls failed (1 refused)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("rate limited by upstream"), "{stderr}");
+}

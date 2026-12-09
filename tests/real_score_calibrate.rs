@@ -270,9 +270,17 @@ threshold = 0.4
 /// may not fit (CodeRabbit on #755).
 #[test]
 fn recalibration_drops_a_stacker_for_another_prompt_version() {
+    // 150 pairs retrain real_score; 40 pairs are too few, so the deployed
+    // real_score (stale stacker inside) is carried forward (codex on #755).
+    for pairs in [150, 40] {
+        drops_stale_stacker(pairs);
+    }
+}
+
+fn drops_stale_stacker(pairs: usize) {
     let dir = tempfile::tempdir().unwrap();
     let mut rows = String::new();
-    for k in 0..150 {
+    for k in 0..pairs {
         let ts = format!("2026-11-{:02}T00:00:00Z", k % 28 + 1);
         rows += &format!(
             "{}\n{}\n",

@@ -6285,18 +6285,20 @@ fn fit_decision_stacker(
         })
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
+        // Failures first: they point at the endpoint, the key or a rate
+        // limit, which changing models would not fix (codex on #755).
+        if failed > 0 {
+            anyhow::bail!(
+                "{failed} of {} /decisions calls failed ({refused} refused); check the endpoint and the model name. First error: {}",
+                failed + fit_rows.len() + refused,
+                first_error.as_deref().unwrap_or("task failed")
+            );
+        }
         if refused > 0 && fit_rows.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
             anyhow::bail!(
                 "the decision model refused {refused} of {} calls, too many to fit a stacker; \
                  try another --decision-model",
                 failed + fit_rows.len() + refused
-            );
-        }
-        if failed > 0 {
-            anyhow::bail!(
-                "{failed} of {} /decisions calls failed; check the endpoint and the model name. First error: {}",
-                failed + fit_rows.len() + refused,
-                first_error.as_deref().unwrap_or("task failed")
             );
         }
         return Ok(None);
@@ -6492,12 +6494,20 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         if let Some(mut prior) = prior {
             let prior_stacker = prior.real_score.as_ref().and_then(|r| r.decision.clone());
             let mut real_score = m.real_score.take().or(prior.real_score.take());
-            // Fitting a stacker costs paid calls: a run that fits none keeps
-            // the deployed one rather than switching the feature off.
-            // A stacker fitted for another prompt version is dropped, not
-            // kept: it would fail every review until a refit (#755).
-            let prior_stacker = match prior_stacker {
-                Some(st) if st.prompt_version != quorum::decision_evidence::PROMPT_VERSION => {
+            if let Some(rs) = real_score.as_mut() {
+                // Fitting a stacker costs paid calls: a run that fits none
+                // keeps the deployed one rather than switching the feature off.
+                let carried = rs.decision.is_none() && prior_stacker.is_some();
+                if carried {
+                    rs.decision = prior_stacker;
+                }
+                // A stacker fitted for another prompt version is dropped from
+                // whatever is saved, carried or not: kept, it would fail every
+                // review until a refit (#755, codex).
+                if let Some(st) = rs
+                    .decision
+                    .take_if(|st| st.prompt_version != quorum::decision_evidence::PROMPT_VERSION)
+                {
                     eprintln!(
                         "Real score: dropped the decision stacker for {} (prompt v{}, this quorum \
                          asks v{}); refit with --decision-model to use one",
@@ -6505,18 +6515,12 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
                         st.prompt_version,
                         quorum::decision_evidence::PROMPT_VERSION
                     );
-                    None
+                } else if carried && let Some(st) = &rs.decision {
+                    eprintln!(
+                        "Real score: kept the decision stacker for {} ({} verdicts); refit with --decision-model",
+                        st.model, st.n_samples
+                    );
                 }
-                other => other,
-            };
-            if let (Some(rs), Some(st)) = (real_score.as_mut(), prior_stacker)
-                && rs.decision.is_none()
-            {
-                eprintln!(
-                    "Real score: kept the decision stacker for {} ({} verdicts); refit with --decision-model",
-                    st.model, st.n_samples
-                );
-                rs.decision = Some(st);
             }
             // The deployed logistic reads the maps it was trained with
             // (word_lor, rates, global prior); keep that state whole rather
