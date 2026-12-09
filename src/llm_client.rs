@@ -287,6 +287,9 @@ const RESPONSES_API_MODELS: &[&str] = &[
 /// applies (LiteLLM's Anthropic default of 4096 truncated Fable's answers).
 /// It is an upper bound, not a spend: a model stops when its answer ends.
 const REVIEW_MAX_COMPLETION_TOKENS: u32 = 16_384;
+/// Judge output is a short JSON array per batch; 2048 was the old `max_tokens`.
+/// Reasoning models spend part of this on reasoning tokens.
+const JUDGE_MAX_COMPLETION_TOKENS: u32 = 4096;
 
 /// Returns `false` for reasoning models that reject the `temperature` parameter.
 /// OpenAI o-series and gpt-5 and later models return HTTP 400 when temperature is included.
@@ -889,7 +892,8 @@ impl OpenAiClient {
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt}
             ],
-            "max_tokens": 2048
+            // #739: `max_tokens` is rejected by current OpenAI models.
+            "max_completion_tokens": JUDGE_MAX_COMPLETION_TOKENS
         });
         if supports_temperature(model) {
             body["temperature"] = serde_json::json!(0);
@@ -914,7 +918,7 @@ impl OpenAiClient {
             .unwrap_or("unknown");
         if finish_reason == "length" {
             anyhow::bail!(
-                "Judge response truncated (finish_reason=length); increase max_tokens or reduce batch size"
+                "Judge response truncated (finish_reason=length); increase JUDGE_MAX_COMPLETION_TOKENS or reduce batch size"
             );
         }
 
@@ -2719,6 +2723,44 @@ mod tests {
         assert_eq!(
             body["max_completion_tokens"],
             serde_json::json!(super::REVIEW_MAX_COMPLETION_TOKENS)
+        );
+    }
+
+    /// #739: current OpenAI models reject `max_tokens` with a 400
+    /// ("Use 'max_completion_tokens' instead"), so every judge batch failed
+    /// for `--judge-model gpt-6.1-terra`. The judge must send the parameter
+    /// the review path sends, and never the legacy one.
+    #[tokio::test]
+    async fn judge_completion_sends_max_completion_tokens() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(mock_response_200())
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri());
+        client
+            .judge_completion("gpt-6.1-terra", "p", "s")
+            .await
+            .unwrap();
+
+        let reqs = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert!(
+            body.get("max_tokens").is_none(),
+            "legacy max_tokens sent: {body}"
+        );
+        assert!(
+            body["max_completion_tokens"]
+                .as_u64()
+                .is_some_and(|n| n > 0)
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "gpt-6 rejects temperature"
         );
     }
 
