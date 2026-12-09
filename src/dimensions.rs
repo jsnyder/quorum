@@ -1755,6 +1755,7 @@ mod tests {
 
     fn fb_entry(file: &str, verdict: Verdict, ts: DateTime<Utc>) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: file.into(),
             finding_title: "test finding".into(),
             finding_category: "test".into(),
@@ -1893,6 +1894,7 @@ mod tests {
 
     fn feedback_entry_with_rule(rule_id: Option<&str>, verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "test".into(),
             finding_category: "security".into(),

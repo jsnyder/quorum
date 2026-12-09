@@ -524,6 +524,7 @@ mod tests {
 
     fn make_entry(title: &str, category: &str, verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: title.into(),
             finding_category: category.into(),
@@ -854,6 +855,7 @@ mod tests {
         let ts = Utc::now();
         // Two near-duplicates: same title/category/ts, opposite verdicts.
         let e_tp = FeedbackEntry {
+            found_by: None,
             file_path: "a.rs".into(),
             finding_title: "SQL injection in auth path".into(),
             finding_category: "security".into(),

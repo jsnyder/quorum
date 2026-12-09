@@ -304,3 +304,114 @@ fn feedback_without_from_agent_still_writes_human() {
         "default path must be Human: {fb}"
     );
 }
+
+/// #736: the owner judging another reviewer's finding records a Human row
+/// with `found_by`, so every verdict is accepted, wontfix included, and
+/// `stats` compares reviewers on owner-judged rows.
+#[test]
+fn found_by_records_owner_verdict_on_agent_finding() {
+    let home = TempDir::new().unwrap();
+    run_feedback(
+        home.path(),
+        &[
+            "--file",
+            "src/a.rs",
+            "--finding",
+            "Prefer a typed error",
+            "--verdict",
+            "wontfix",
+            "--reason",
+            "accepted debt",
+            "--found-by",
+            " CodeRabbit ",
+        ],
+    )
+    .success();
+    let fb = std::fs::read_to_string(home.path().join(".quorum/feedback.jsonl")).unwrap();
+    let row: serde_json::Value = serde_json::from_str(fb.lines().last().unwrap()).unwrap();
+    assert_eq!(row["found_by"], "coderabbit", "{row}");
+    assert_eq!(row["provenance"], "human", "{row}");
+    assert_eq!(row["verdict"], "wontfix", "{row}");
+
+    // A non-owner row carrying found_by (hand-edited) is not owner-judged.
+    let mut other = row.clone();
+    other["provenance"] = "unknown".into();
+    other["verdict"] = "tp".into();
+    std::fs::write(
+        home.path().join(".quorum/feedback.jsonl"),
+        format!("{fb}{other}\n"),
+    )
+    .unwrap();
+
+    let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
+        .args(["stats"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("coderabbit: 1 judged (0 tp, 0 partial, 0 fp, 1 wontfix)"),
+        "{text}"
+    );
+    let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["found_by"],
+        serde_json::json!([{"reviewer": "coderabbit", "tp": 0, "partial": 0, "fp": 0, "wontfix": 1}]),
+        "{v}"
+    );
+    let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
+        .args(["stats", "--compact"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("found_by:coderabbit:0/0/0/1"), "{text}");
+}
+
+#[test]
+fn found_by_conflicts_with_from_agent() {
+    let home = TempDir::new().unwrap();
+    run_feedback(
+        home.path(),
+        &[
+            "--file",
+            "src/a.rs",
+            "--finding",
+            "x",
+            "--verdict",
+            "tp",
+            "--reason",
+            "r",
+            "--found-by",
+            "codex",
+            "--from-agent",
+            "codex",
+        ],
+    )
+    .failure();
+    assert!(!home.path().join(".quorum/feedback.jsonl").exists());
+}
+
+#[test]
+fn blank_found_by_is_rejected_and_writes_nothing() {
+    let home = TempDir::new().unwrap();
+    run_feedback(
+        home.path(),
+        &[
+            "--file",
+            "src/a.rs",
+            "--finding",
+            "x",
+            "--verdict",
+            "tp",
+            "--reason",
+            "r",
+            "--found-by",
+            "   ",
+        ],
+    )
+    .failure();
+    assert!(!home.path().join(".quorum/feedback.jsonl").exists());
+}

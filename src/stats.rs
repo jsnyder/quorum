@@ -180,6 +180,9 @@ pub struct StatsReport {
     /// Per-agent overlap with quorum's own (Human-tier) verdicts. Surfaced
     /// in the External corpus block.
     pub external_overlap: analytics::ExternalOverlap,
+    /// #736: owner verdicts per reviewer that raised the finding, as
+    /// [tp, partial, fp, wontfix]. Sorted by reviewer name.
+    pub found_by: Vec<(String, [usize; 4])>,
     /// Per-finding precision trend (None when linkage rate is below the
     /// per-finding gate so renderers don't have to recompute the cutoff).
     pub precision_trend_per_finding: Vec<analytics::PrecisionWindow>,
@@ -332,6 +335,26 @@ pub fn compute_report(
         }
     }
     let external_overlap = analytics::compute_external_overlap(&feedback, &quorum_verdicts);
+    let mut found_by = std::collections::BTreeMap::<String, [usize; 4]>::new();
+    for e in &feedback {
+        let Some(who) = &e.found_by else { continue };
+        // Owner-judged only: the label must hold even for a hand-edited row.
+        if !matches!(
+            e.provenance,
+            crate::feedback::Provenance::Human | crate::feedback::Provenance::PostFix
+        ) {
+            continue;
+        }
+        let slot = match e.verdict {
+            crate::feedback::Verdict::Tp => 0,
+            crate::feedback::Verdict::Partial => 1,
+            crate::feedback::Verdict::Fp => 2,
+            crate::feedback::Verdict::Wontfix => 3,
+            _ => continue,
+        };
+        found_by.entry(who.clone()).or_default()[slot] += 1;
+    }
+    let found_by: Vec<_> = found_by.into_iter().collect();
 
     let precision_trend_per_finding = if headline_trend_uses_finding_id {
         analytics::precision_trend_per_finding(&feedback, 7)
@@ -367,6 +390,7 @@ pub fn compute_report(
         capture_total,
         headline_trend_uses_finding_id,
         external_overlap,
+        found_by,
         precision_trend_per_finding,
         counters,
     })
@@ -686,6 +710,15 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
     if !report.external_overlap.per_agent.is_empty() {
         out.push_str(&format_external_corpus(&report.external_overlap));
     }
+    if !report.found_by.is_empty() {
+        out.push_str("\nFound by (owner-judged)\n");
+        for (who, [tp, partial, fp, wontfix]) in &report.found_by {
+            let n = tp + partial + fp + wontfix;
+            out.push_str(&format!(
+                "  {who}: {n} judged ({tp} tp, {partial} partial, {fp} fp, {wontfix} wontfix)\n"
+            ));
+        }
+    }
 
     out.push_str(&format!(
         "\n{bold}Activity (last 7 days){reset}\n",
@@ -971,6 +1004,15 @@ pub fn format_compact(report: &StatsReport) -> String {
             .collect();
         parts.push(format!("external:{}", agent_parts.join(",")));
     }
+    if !report.found_by.is_empty() {
+        // reviewer:tp/partial/fp/wontfix
+        let found: Vec<String> = report
+            .found_by
+            .iter()
+            .map(|(who, [tp, partial, fp, wontfix])| format!("{who}:{tp}/{partial}/{fp}/{wontfix}"))
+            .collect();
+        parts.push(format!("found_by:{}", found.join(",")));
+    }
 
     // #491: only non-zero counters, so the compact line stays short on
     // clean runs but a failure spike is impossible to miss.
@@ -1185,6 +1227,9 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
                 })
             }).collect::<Vec<_>>()
         },
+        "found_by": report.found_by.iter().map(|(who, [tp, partial, fp, wontfix])| {
+            serde_json::json!({"reviewer": who, "tp": tp, "partial": partial, "fp": fp, "wontfix": wontfix})
+        }).collect::<Vec<_>>(),
         "counters": report.counters,
         "precision_trend_per_finding": report.precision_trend_per_finding.iter().map(|w| {
             serde_json::json!({
@@ -2151,6 +2196,7 @@ mod tests {
             capture_total,
             headline_trend_uses_finding_id: uses_finding_id,
             external_overlap: analytics::ExternalOverlap::default(),
+            found_by: Vec::new(),
             precision_trend_per_finding: trend_per_finding,
             counters: Default::default(),
         }
@@ -2238,6 +2284,7 @@ mod tests {
 
         for i in 0..17 {
             fb.record(&crate::feedback::FeedbackEntry {
+                found_by: None,
                 file_path: "x.rs".into(),
                 finding_title: "t".into(),
                 finding_category: "c".into(),
@@ -2258,6 +2305,7 @@ mod tests {
         }
         for _ in 0..3 {
             fb.record(&crate::feedback::FeedbackEntry {
+                found_by: None,
                 file_path: "y.rs".into(),
                 finding_title: "t".into(),
                 finding_category: "c".into(),
@@ -2456,6 +2504,7 @@ mod tests {
             capture_total: 0,
             headline_trend_uses_finding_id: false,
             external_overlap: analytics::ExternalOverlap::default(),
+            found_by: Vec::new(),
             precision_trend_per_finding: Vec::new(),
             counters: Default::default(),
         };
@@ -2472,6 +2521,7 @@ mod tests {
     #[test]
     fn format_compact_includes_external_overlap_when_present() {
         let report = StatsReport {
+            found_by: Vec::new(),
             feedback_count: 100,
             precision: 0.75,
             tp: 60,
@@ -2545,6 +2595,7 @@ mod tests {
             capture_total: 0,
             headline_trend_uses_finding_id: false,
             external_overlap: analytics::ExternalOverlap::default(),
+            found_by: Vec::new(),
             precision_trend_per_finding: Vec::new(),
             counters: Default::default(),
         };
@@ -2706,6 +2757,7 @@ mod tests {
             capture_total: 0,
             headline_trend_uses_finding_id: false,
             external_overlap: analytics::ExternalOverlap::default(),
+            found_by: Vec::new(),
             precision_trend_per_finding: Vec::new(),
             counters: Default::default(),
         };

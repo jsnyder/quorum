@@ -555,6 +555,7 @@ mod tests {
 
     fn entry(model: &str, verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "security".into(),
@@ -575,6 +576,7 @@ mod tests {
 
     fn entry_with(provenance: crate::feedback::Provenance, verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "a.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -1331,6 +1333,7 @@ mod tests {
 
         let feedback = vec![
             FeedbackEntry {
+                found_by: None,
                 file_path: "a.rs".into(),
                 finding_title: "t".into(),
                 finding_category: "c".into(),
@@ -1348,6 +1351,7 @@ mod tests {
                 manifest_sha256: None,
             },
             FeedbackEntry {
+                found_by: None,
                 file_path: "b.rs".into(),
                 finding_title: "t".into(),
                 finding_category: "c".into(),
