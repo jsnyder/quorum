@@ -17,6 +17,18 @@ notes = [
 paths = ["eval/corpus/**", "eval/axes/corpus/**", "rules/**/tests/**", "tests/fixtures/**"]
 axes = []
 
+# ...and their planted positives are not findings either: without these, a PR
+# that touches a rule fixture got an inline comment on every `# ruleid:` line
+# (#727). Suppressed findings are still counted in the summary.
+# Only the rule fixtures: eval/axes/run_axes.py and the benchmark review the
+# eval corpora with --axes, which bypasses [[scope]] but not [[suppress]], so
+# suppressing them would zero every eval. tests/fixtures/** is left out too:
+# tests/cli.rs reviews those files from the repo root and asserts on them.
+[[suppress]]
+pattern = ""
+file = "rules/**/tests/**"
+reason = "planted fixture positives (#727)"
+
 # The trust boundary: what leaves the process and what model output can do.
 [[scope]]
 paths = [

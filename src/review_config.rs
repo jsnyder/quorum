@@ -158,8 +158,17 @@ const GLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 
 impl ReviewConfig {
     /// Every glob must be a glob. Checked at load so a typo is an error
-    /// naming the pattern, not a scope that silently matches nothing.
+    /// naming the pattern, not a scope that silently matches nothing. An
+    /// empty suppress `pattern` matches every title, so it needs a `file`
+    /// glob (#727); without one it would mute the whole repository.
     pub fn validate_globs(&self) -> Result<(), String> {
+        if self
+            .suppress
+            .iter()
+            .any(|r| r.pattern.trim().is_empty() && r.file.is_none())
+        {
+            return Err("[[suppress]] with an empty pattern needs a `file` glob in .quorum/review.toml (it would suppress every finding)".into());
+        }
         let scope_globs = self.scopes.iter().flat_map(|s| s.paths.iter());
         let suppress_globs = self.suppress.iter().filter_map(|r| r.file.as_ref());
         for g in scope_globs.chain(suppress_globs) {
@@ -292,6 +301,28 @@ pub fn relative_to_root(file: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The repository's own config must not suppress anything the evals
+    /// review: run_axes.py passes --axes, which bypasses [[scope]] but not
+    /// [[suppress]], so a fixture-style suppression there zeroes every eval
+    /// (caught by CodeRabbit on #742). The rule fixtures it does suppress
+    /// stay suppressed (#727).
+    #[test]
+    fn repo_config_never_suppresses_eval_corpora() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cfg = load(root).expect("repo .quorum/review.toml loads");
+        for path in [
+            "eval/axes/corpus/security/upload.py",
+            "eval/corpus/rust/x.rs",
+            "eval/real/corpus/x.py",
+        ] {
+            assert!(cfg.suppress_for(path).is_empty(), "{path} is suppressed");
+        }
+        assert!(
+            !cfg.suppress_for("rules/python/tests/eval-exec-non-literal.py")
+                .is_empty()
+        );
+    }
+
     use super::*;
 
     const SAMPLE: &str = r#"
