@@ -1004,6 +1004,15 @@ pub fn format_compact(report: &StatsReport) -> String {
             .collect();
         parts.push(format!("external:{}", agent_parts.join(",")));
     }
+    if !report.found_by.is_empty() {
+        // reviewer:tp/partial/fp/wontfix
+        let found: Vec<String> = report
+            .found_by
+            .iter()
+            .map(|(who, [tp, partial, fp, wontfix])| format!("{who}:{tp}/{partial}/{fp}/{wontfix}"))
+            .collect();
+        parts.push(format!("found_by:{}", found.join(",")));
+    }
 
     // #491: only non-zero counters, so the compact line stays short on
     // clean runs but a failure spike is impossible to miss.
@@ -1218,6 +1227,9 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
                 })
             }).collect::<Vec<_>>()
         },
+        "found_by": report.found_by.iter().map(|(who, [tp, partial, fp, wontfix])| {
+            serde_json::json!({"reviewer": who, "tp": tp, "partial": partial, "fp": fp, "wontfix": wontfix})
+        }).collect::<Vec<_>>(),
         "counters": report.counters,
         "precision_trend_per_finding": report.precision_trend_per_finding.iter().map(|w| {
             serde_json::json!({

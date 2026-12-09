@@ -352,6 +352,22 @@ fn found_by_records_owner_verdict_on_agent_finding() {
         text.contains("coderabbit: 1 judged (0 tp, 0 partial, 0 fp, 1 wontfix)"),
         "{text}"
     );
+    let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["found_by"],
+        serde_json::json!([{"reviewer": "coderabbit", "tp": 0, "partial": 0, "fp": 0, "wontfix": 1}]),
+        "{v}"
+    );
+    let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
+        .args(["stats", "--compact"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("found_by:coderabbit:0/0/0/1"), "{text}");
 }
 
 #[test]
