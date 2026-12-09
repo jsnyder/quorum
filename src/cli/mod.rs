@@ -481,11 +481,11 @@ pub struct StatsOpts {
     pub by_file: bool,
 
     /// Per-category TP/FP/precision breakdown from feedback (#709)
-    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_quarter"])]
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_quarter", "by_version", "integrator", "skills"])]
     pub by_category: bool,
 
     /// Per-quarter TP/FP/precision from feedback, oldest first (#737)
-    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule"])]
+    #[arg(long, conflicts_with_all = ["by_repo", "by_caller", "rolling", "by_source", "by_reviewed_repo", "misleading", "by_file", "by_rule", "by_version", "integrator", "skills"])]
     pub by_quarter: bool,
 
     /// Per-rule TP/FP/precision breakdown from feedback
@@ -1930,6 +1930,17 @@ mod tests {
         use clap::Parser;
         let res = Args::try_parse_from(["quorum", "stats", "--by-file", "--rolling", "10"]);
         assert!(res.is_err(), "--by-file and --rolling should conflict");
+    }
+
+    #[test]
+    fn stats_feedback_breakdowns_conflict_with_audit_views() {
+        use clap::Parser;
+        for view in ["--by-category", "--by-quarter"] {
+            for other in ["--integrator", "--skills", "--by-version", "--by-rule"] {
+                let res = Args::try_parse_from(["quorum", "stats", view, other]);
+                assert!(res.is_err(), "{view} with {other} should conflict");
+            }
+        }
     }
 
     #[test]
