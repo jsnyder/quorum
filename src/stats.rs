@@ -338,6 +338,13 @@ pub fn compute_report(
     let mut found_by = std::collections::BTreeMap::<String, [usize; 4]>::new();
     for e in &feedback {
         let Some(who) = &e.found_by else { continue };
+        // Owner-judged only: the label must hold even for a hand-edited row.
+        if !matches!(
+            e.provenance,
+            crate::feedback::Provenance::Human | crate::feedback::Provenance::PostFix
+        ) {
+            continue;
+        }
         let slot = match e.verdict {
             crate::feedback::Verdict::Tp => 0,
             crate::feedback::Verdict::Partial => 1,

@@ -333,6 +333,16 @@ fn found_by_records_owner_verdict_on_agent_finding() {
     assert_eq!(row["provenance"], "human", "{row}");
     assert_eq!(row["verdict"], "wontfix", "{row}");
 
+    // A non-owner row carrying found_by (hand-edited) is not owner-judged.
+    let mut other = row.clone();
+    other["provenance"] = "unknown".into();
+    other["verdict"] = "tp".into();
+    std::fs::write(
+        home.path().join(".quorum/feedback.jsonl"),
+        format!("{fb}{other}\n"),
+    )
+    .unwrap();
+
     let out = support::quorum_with_quorum_home(&home.path().join(".quorum"))
         .args(["stats"])
         .output()
