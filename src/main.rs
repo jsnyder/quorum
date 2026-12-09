@@ -5381,6 +5381,8 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
         .filter_map(|v| v["comment_id"].as_u64())
         .collect();
     let planned = feedback_pull::plan(&comments, &ingested, &writers);
+    // Only this PR's comments: the ledger spans every PR in the repository.
+    let already = comments.iter().filter(|c| ingested.contains(&c.id)).count();
     let feedback_path = home.join("feedback.jsonl");
     let mut recorded = 0;
     for p in &planned {
@@ -5427,10 +5429,7 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
         recorded += 1;
         println!("{out}");
     }
-    eprintln!(
-        "Pulled {recorded} verdict(s) from {repo_key}#{pr} ({} already pulled)",
-        ingested.len()
-    );
+    eprintln!("Pulled {recorded} verdict(s) from {repo_key}#{pr} ({already} already pulled)");
     drop(lock);
     0
 }

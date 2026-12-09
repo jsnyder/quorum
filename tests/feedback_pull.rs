@@ -135,6 +135,12 @@ fn replies_become_verdicts_once() {
     let out = pull();
     assert!(out.status.success());
     assert_eq!(rows(home.path()).len(), 2);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("Pulled 0 verdict(s) from acme/widget#7 (2 already pulled)"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     // ...nor does the same repository spelled differently.
     let out = pull_as("ACME/Widget#7");
     assert!(
