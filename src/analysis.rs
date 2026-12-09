@@ -750,7 +750,12 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
 // ponytail: a literal returned through a function (`format('key{0}', x)`) is
 // treated as an argument; parse the expression if that ever matters.
 fn is_github_expression_reference(value: &str) -> bool {
-    // Decode YAML quoting first: a single-quoted scalar writes `'` as `''`.
+    // Decode YAML first: a folded/literal block scalar (`>-`, `|`) puts the
+    // value on the next line; a single-quoted scalar writes `'` as `''`.
+    let value = match value.split_once('\n') {
+        Some((head, rest)) if head.trim_start().starts_with(['>', '|']) => rest.trim(),
+        _ => value,
+    };
     let decoded = if let Some(s) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
         s.replace("''", "'")
     } else {
@@ -767,11 +772,13 @@ fn is_github_expression_reference(value: &str) -> bool {
         return false;
     }
     const CONTEXTS: &[&str] = &[
-        "secrets", "inputs", "github", "vars", "env", "steps", "needs", "matrix", "runner",
+        "secrets", "inputs", "github", "vars", "env", "steps", "needs", "matrix", "runner", "job",
+        "jobs", "strategy",
     ];
+    let lower = inner.to_ascii_lowercase();
     let reads_context = CONTEXTS
         .iter()
-        .any(|c| inner.contains(&format!("{c}.")) || inner.contains(&format!("{c}[")));
+        .any(|c| lower.contains(&format!("{c}.")) || lower.contains(&format!("{c}[")));
     if !reads_context {
         return false;
     }
@@ -3143,6 +3150,9 @@ def process(items=None):
             "${{ startsWith(github.ref, 'refs/tags/') && secrets.A || '' }}",
             // quorum CI on #738, round 3.
             "${{ secrets['API_KEY'] }}",
+            "${{ job.container.id }}",
+            "${{ Secrets.X }}",
+            ">-\n  ${{ secrets.API_KEY }}",
             "${{ github.ref == 'refs/heads/main' && secrets.X || secrets.Y }}",
             "${{ startsWith(github.ref, 'release-2024') && secrets.X || secrets.Y }}",
         ] {
