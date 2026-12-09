@@ -745,8 +745,14 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
 /// `{` placeholder (`${{ 'sk-live-abc123' }}`) is a credential in the file,
 /// and so is text between two expressions (`${{ a }}key${{ b }}`).
 fn is_github_expression_reference(value: &str) -> bool {
-    let unquoted = value.trim_matches(|c| c == '"' || c == '\'').trim();
-    let Some(inner) = unquoted
+    // Decode YAML quoting first: a single-quoted scalar writes `'` as `''`.
+    let decoded = if let Some(s) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        s.replace("''", "'")
+    } else {
+        value.trim_matches('"').to_string()
+    };
+    let Some(inner) = decoded
+        .trim()
         .strip_prefix("${{")
         .and_then(|s| s.strip_suffix("}}"))
     else {
@@ -755,13 +761,22 @@ fn is_github_expression_reference(value: &str) -> bool {
     if inner.contains("}}") || inner.contains("${{") {
         return false;
     }
+    // A reference must read a context; `${{ 'literal' }}` is a value.
+    const CONTEXTS: &[&str] = &[
+        "secrets.", "inputs.", "github.", "vars.", "env.", "steps.", "needs.", "matrix.", "runner.",
+    ];
+    if !CONTEXTS.iter().any(|c| inner.contains(c)) {
+        return false;
+    }
     // Odd-indexed pieces of a split on `'` are the single-quoted literals
-    // (GitHub expressions only have single-quoted strings).
+    // (GitHub expressions only have single-quoted strings). Short operands
+    // (`!= ''`) and format strings with `{0}` placeholders are allowed.
+    let placeholder = |lit: &str| (0..10).any(|i| lit.contains(&format!("{{{i}}}")));
     !inner
         .split('\'')
         .skip(1)
         .step_by(2)
-        .any(|lit| lit.len() >= 8 && !lit.contains('{'))
+        .any(|lit| lit.len() >= 8 && !placeholder(lit))
 }
 
 /// Check whether the value side of a block_mapping_pair uses a safe tag
@@ -3119,6 +3134,11 @@ def process(items=None):
             "${{ 'sk-live-abc123' }}",
             "${{ a }}sk-live-abc123${{ b }}",
             "hunter2hunter2",
+            // CodeRabbit on #738: YAML single-quote escaping, braces, short literals.
+            "'${{ ''sk-live-abc123'' }}'",
+            "'${{ secrets.X || ''sk-live-abc123'' }}'",
+            "${{ 'Super{Secret123!' }}",
+            "${{ 'hunter2' }}",
         ] {
             assert!(!is_github_expression_reference(bad), "{bad}");
         }
