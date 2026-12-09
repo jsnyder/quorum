@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-09
+
+### Added
+
+- **What decides "disputed" is now a score trained on your verdicts** (#748, #749). The composite logistic ranked recent findings at AUC 0.46 (0.36 for October–December), slightly backwards, while demoting about 40% of findings. `quorum calibrate` now also trains `real_score` (`src/real_score.rs`): a logistic model on fields `feedback.jsonl` records and a review also knows (source, category folded like a live finding's, file extension, source × extension, rule, model, test path). Provenance is never a feature: `post_fix` exists only on true positives, and using it inflated an early bakeoff to 0.85. Out-of-scope false positives (real defects tracked elsewhere) are not false labels. On a monthly time split of the real corpus it scores 0.71 / 0.77 / 0.68 for October / November / December. When the model file has it, a finding with P(real) below a threshold that keeps 95% of real training findings is disputed, including findings no precedent matches; security findings are never disputed. The old logistic still runs, only to fill `logistic_p_fp` in the trace next to `real_p`, for the week-end comparison on #748; `calibrate` carries the deployed logistic and its feature state forward when it does not learn a new one, keeps deployed thresholds when it computes none, and keeps a deployed `real_score` when retraining fails. Nothing changes until `quorum calibrate` is run.
+- **`quorum calibrate --decision-model M`: a decision model judges each finding with quorum's evidence** (#748, #751). It is given the finding, the rule's (or source and category's) verdict history ("3 of 11 confirmed real") and the five most similar earlier verdicts with their reasons, and a fitted stacker combines its probability with P(real). Fitting asks M about the most recent 200 real and 200 false verdicts, each with evidence from verdicts before it and P(real) from a model trained only on older ones. On a copy of the maintainer's corpus with `gpt-6-luna-decisions`: AUC 0.64 with P(real) alone, 0.71 combined, 400 calls in 39 s. Afterwards each review makes one `POST {base}/decisions` call per non-security finding, in parallel per file, through `post_json` (redaction and auth at the chokepoint); any failure leaves that finding to P(real), and `decision_p` is traced. This endpoint is the one opt-in exception to "provider-agnostic". A plain `calibrate` keeps a deployed stacker.
+- **`quorum feedback --pull owner/repo#N`** (#734, #744) records maintainers' replies to quorum's inline PR comments as verdicts: `tp`, `fp [kind]: reason`, `partial: reason` or `wontfix: reason` on the first line of a reply. A parent counts only if `github-actions[bot]` or a confirmed writer posted it, and a reply only from someone with write access; each comment is recorded once (ledger under a lock, written first). Redirects are followed only to URLs that pass the same policy as the API base.
+- **`quorum feedback --found-by <agent>`** (#736, #745) records your verdict on another reviewer's finding as a Human row with `found_by`, so `wontfix`, `--fp-kind` and `post_fix` all work. `stats` shows a per-reviewer tp/partial/fp/wontfix breakdown (also in `--json` and compact output). `--from-agent` remains for verdicts the agent itself made.
+- **`quorum stats --by-category` and `--by-quarter`** (#709, #746): tp/fp/partial/wontfix and precision per finding category (case-insensitive, blank as `uncategorized`, `--top N`) and per calendar quarter, oldest first, which is where precision drift shows. `--since` now filters these and `--by-rule`; the other views still ignore it (filed as #747).
+
 ### Changed
 
 - Three bundled rules with no true positives since September were deleted: `python/re-compile-in-loop`, `bash/unquoted-variable`, `rust/discarded-fallible-result` (evidence in `rules/README-removed-rules.md`). `string-byte-slice`, `ha-template-none-fallback` and `non-null-assertion` are now `precision: speculative` and only reach output when `--judge` confirms them. This includes the #197 shape (`&line[6..]` on a `&str`), which `string-byte-slice` used to report by default: 0 of its 14 verdicts since September were true positives (#737).
@@ -9,6 +19,8 @@
 
 ### Fixed
 
+- **Axes findings were never calibrated** (#693, #750). On the default `--axes` route the integrated findings were appended after the pipeline had calibrated, so recorded verdicts never suppressed, disputed or confirmed them. Both the sequential and the parallel path now calibrate them after diff classification, and the calibrator's decision scales their fused confidence.
+- `--judge-model` with a current OpenAI model returned HTTP 400: the judge now sends `max_completion_tokens` (#739, #740).
 - `yaml/hardcoded-secret` no longer flags a value that is wholly a GitHub Actions `${{ }}` expression such as `${{ secrets.X }}` (#228). A long string literal inside the expression, or text between two expressions, is still flagged.
 
 ## [0.34.0] - 2026-12-08
