@@ -21,11 +21,26 @@ fn llm_findings(home: &std::path::Path, files: &[std::path::PathBuf], parallel: 
         .unwrap()
     });
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let v: serde_json::Value = serde_json::from_str(&stdout)
-        .unwrap_or_else(|e| panic!("{e}: {stdout} {}", String::from_utf8_lossy(&out.stderr)));
-    v.as_array()
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // 0 clean, 1 warnings, 2 critical; 3 is a tool error, and
+    // "no findings" from a failed run would prove nothing.
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "review failed: {stderr}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout} {stderr}"));
+    let files: Vec<_> = v
+        .as_array()
+        .unwrap_or_else(|| panic!("expected per-file array: {stdout}"))
+        .iter()
+        .filter(|e| e.get("file").is_some())
+        .collect();
+    // Files left with no findings are omitted from the JSON, so the summary
+    // line is what proves both were reviewed.
+    assert!(stderr.contains("Reviewed 2 file(s)"), "{stderr}");
+    files
         .into_iter()
-        .flatten()
         .flat_map(|f| f["findings"].as_array().into_iter().flatten())
         .filter(|f| f["title"] == TITLE)
         .count()
