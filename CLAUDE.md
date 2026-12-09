@@ -206,6 +206,7 @@ Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and
 
 - `quorum stats --by-quarter` is the per-quarter precision table from #737; check it alongside the evals.
 - **Before tagging a release**, run `eval/axes/run_axes.py` and `eval/real` on `main` and compare with the last scorecard in `eval/*/results/`. `.github/workflows/eval-monthly.yml` also runs eval/axes monthly against the latest release and posts on #737.
+- **What decides "disputed" (#748).** `quorum calibrate` trains `real_score` (`src/real_score.rs`): a logistic model on categorical fields from `feedback.jsonl` (source, category, extension, rule, model, test path; never provenance, which leaks the label). It is written to `calibrator_model.toml`. When it is present, a finding with P(real) below its threshold is disputed; the threshold keeps 95% of real training findings, and security findings are never disputed. The old composite logistic still runs, only to fill `logistic_p_fp` in the trace next to `real_p` (shadow). `calibrate` carries the deployed logistic forward when it does not learn a new one. No model file, no change: CI has none.
 - A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
 
 ## Feedback

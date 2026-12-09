@@ -156,6 +156,7 @@ mod tests {
 
     fn sample_entry() -> CalibratorTraceEntry {
         CalibratorTraceEntry {
+            real_p: None,
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
             tp_weight: 1.234_567_8,

@@ -6179,6 +6179,34 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     // Compute composite model from feedback
     let mut composite_model = quorum::calibrate::compute_calibrator_model(&feedback);
 
+    // #748: the feedback-trained score that decides "disputed". It needs only
+    // feedback rows, not joined traces, so it trains even when the join is empty.
+    if let Some(m) = composite_model.as_mut() {
+        let entries: Vec<quorum::feedback::FeedbackEntry> = feedback
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect();
+        m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
+        // The old score stays in shadow: keep the deployed logistic (what
+        // decided until now) when this run does not learn a new one.
+        if m.logistic_model.is_none() {
+            m.logistic_model = quorum::calibrator_model::CalibratorModel::load_from(
+                &qhome.join("calibrator_model.toml").to_string_lossy(),
+            )
+            .and_then(|prior| prior.logistic_model);
+        }
+        match &m.real_score {
+            Some(rs) => eprintln!(
+                "Real score: trained on {} verdicts ({} fp); disputes below P(real) {:.3}",
+                rs.n_samples, rs.n_false, rs.threshold
+            ),
+            None => eprintln!(
+                "Real score: not trained (needs {} tp/wontfix/fp verdicts with both outcomes)",
+                quorum::real_score::MIN_SAMPLES
+            ),
+        }
+    }
+
     // Feature importance diagnostics (early exit when --feature-importance)
     if opts.feature_importance {
         if let Some(ref model) = composite_model {
@@ -6503,7 +6531,7 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
 
     let has_logistic = composite_model
         .as_ref()
-        .is_some_and(|m| m.logistic_model.is_some());
+        .is_some_and(|m| m.logistic_model.is_some() || m.real_score.is_some());
 
     if opts.dry_run {
         eprintln!("\n(dry run -- no file written)");
@@ -7500,6 +7528,7 @@ mod prior_thresholds_tests {
 
     fn model_with(logistic: Option<LogisticModel>) -> CalibratorModel {
         CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-07-03T00:00:00Z".to_string(),
                 feedback_count: 10,

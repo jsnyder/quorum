@@ -110,6 +110,7 @@ fn make_no_match_trace(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        real_p: None,
         finding_title: finding.title.clone(),
         finding_category: finding.category.to_string(),
         tp_weight: 0.0,
@@ -155,6 +156,7 @@ fn make_trace_entry(
     file_path: &str,
 ) -> crate::calibrator_trace::CalibratorTraceEntry {
     crate::calibrator_trace::CalibratorTraceEntry {
+        real_p: None,
         finding_title: finding.title.clone(),
         finding_category: finding.category.to_string(),
         tp_weight,
@@ -341,6 +343,144 @@ fn sanitize_threshold(t: Option<f64>, composite: bool) -> Option<f64> {
     })
 }
 
+/// P(FP) from the composite logistic model (the pre-#748 deciding score).
+#[allow(clippy::too_many_arguments)]
+fn old_logistic_p_fp(
+    finding: &Finding,
+    config: &CalibratorConfig,
+    logistic: &crate::calibrator_model::LogisticModel,
+    tp_weight: f64,
+    fp_weight: f64,
+    wontfix_weight: f64,
+    soft_fp_weight: f64,
+    matched_precedents: &[crate::calibrator_trace::PrecedentTrace],
+    input_severity: &Severity,
+    file_path: &str,
+) -> f64 {
+    let full_suppress_weight = fp_weight + soft_fp_weight + wontfix_weight;
+    // Compute word LOR features from the model's vocabulary
+    let (max_word_lor, min_word_lor, count_negative_lor_tokens) =
+        if let Some(model) = config.model.as_ref() {
+            let words = crate::calibrate::tokenize_title(&finding.title);
+            let word_lors: Vec<f64> = words
+                .iter()
+                .filter_map(|w| model.word_lor.get(w.as_str()).copied())
+                .collect();
+            if word_lors.is_empty() {
+                (0.0, 0.0, 0.0)
+            } else {
+                (
+                    word_lors.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                    word_lors.iter().copied().fold(f64::INFINITY, f64::min),
+                    word_lors.iter().filter(|&&v| v < -0.5).count() as f64,
+                )
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+    let normalized_file_path = crate::file_util::normalize_file_path_deep(file_path);
+    let global_fp_rate = config
+        .model
+        .as_ref()
+        .map(|m| m.meta.global_fp_rate)
+        .unwrap_or(0.0);
+    let severity_str = match input_severity {
+        Severity::Info => "info",
+        Severity::Low => "low",
+        Severity::Medium => "medium",
+        Severity::High => "high",
+        Severity::Critical => "critical",
+    };
+
+    let is_test_file = if crate::calibrate::is_test_file_path(file_path) {
+        1.0
+    } else {
+        0.0
+    };
+    let source_is_ast = matches!(
+        finding.source,
+        crate::finding::Source::LocalAst | crate::finding::Source::Linter(_)
+    );
+
+    let review_features = ReviewFeatures {
+        log1p_tp_weight: tp_weight.ln_1p(),
+        log1p_fp_weight: fp_weight.ln_1p(),
+        precedent_count: (matched_precedents.len() as f64).min(10.0),
+        max_similarity: matched_precedents
+            .iter()
+            .map(|p| p.similarity)
+            .fold(0.0_f64, f64::max),
+        mean_similarity: if matched_precedents.is_empty() {
+            0.0
+        } else {
+            matched_precedents.iter().map(|p| p.similarity).sum::<f64>()
+                / matched_precedents.len() as f64
+        },
+        has_no_precedents: if matched_precedents.is_empty() {
+            1.0
+        } else {
+            0.0
+        },
+        log1p_soft_fp_weight: soft_fp_weight.ln_1p(),
+        log1p_full_suppress_weight: full_suppress_weight.ln_1p(),
+        log1p_wontfix_weight: wontfix_weight.ln_1p(),
+        category_fp_rate: config
+            .model
+            .as_ref()
+            .and_then(|m| m.category_fp_rate_map.as_ref())
+            .and_then(|map| map.get(finding.category.as_str()).copied())
+            .unwrap_or(global_fp_rate),
+        severity_fp_rate: config
+            .model
+            .as_ref()
+            .and_then(|m| m.severity_fp_rate.as_ref())
+            .and_then(|map| map.get(severity_str).copied())
+            .unwrap_or(global_fp_rate),
+        model_fp_rate: config
+            .model
+            .as_ref()
+            .and_then(|m| m.model_fp_rate.as_ref())
+            .and_then(|map| {
+                let key = config.review_model.as_deref().unwrap_or("unknown");
+                map.get(key).copied()
+            })
+            .unwrap_or(global_fp_rate),
+        max_word_lor,
+        min_word_lor,
+        count_negative_lor_tokens,
+        is_test_file,
+        source_is_ast: if source_is_ast { 1.0 } else { 0.0 },
+        finding_count_same_file: config
+            .model
+            .as_ref()
+            .and_then(|m| m.file_finding_counts.as_ref())
+            .and_then(|counts| counts.get(&normalized_file_path))
+            .map(|&c| (c as f64).ln_1p())
+            .unwrap_or(0.0),
+        file_fp_rate: config
+            .model
+            .as_ref()
+            .and_then(|m| m.file_fp_rate.as_ref())
+            .and_then(|map| map.get(&normalized_file_path).copied())
+            .unwrap_or(global_fp_rate),
+        finding_span_lines: ((finding.line_end.saturating_sub(finding.line_start) + 1) as f64)
+            .ln_1p(),
+        is_mock_or_fixture: if crate::calibrate::is_mock_or_fixture_path(file_path) {
+            1.0
+        } else {
+            0.0
+        },
+        is_generated_or_vendor: if crate::calibrate::is_generated_or_vendor_path(file_path) {
+            1.0
+        } else {
+            0.0
+        },
+    };
+
+    logistic_score(logistic, &review_features)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn calibrate_core_decision(
     finding: &mut Finding,
@@ -358,133 +498,83 @@ fn calibrate_core_decision(
     let mut boosted = false;
     let full_suppress_weight = fp_weight + soft_fp_weight + wontfix_weight;
 
+    // #748: the feedback-trained score decides. The old logistic is computed
+    // only for the trace (shadow), for the week-end comparison; precedent
+    // weights and boosts no longer act. Security findings are never demoted.
+    if let Some(rs) = config.model.as_ref().and_then(|m| m.real_score.as_ref()) {
+        let shadow = config
+            .model
+            .as_ref()
+            .and_then(|m| m.logistic_model.as_ref())
+            .map(|lm| {
+                old_logistic_p_fp(
+                    finding,
+                    config,
+                    lm,
+                    tp_weight,
+                    fp_weight,
+                    wontfix_weight,
+                    soft_fp_weight,
+                    &matched_precedents,
+                    &input_severity,
+                    file_path,
+                )
+            });
+        let p_real = rs.score(&crate::real_score::Input {
+            title: finding.title.clone(),
+            category: finding.category.as_str().to_string(),
+            file_path: file_path.to_string(),
+            rule_id: finding.rule_id.clone(),
+            model: match &finding.source {
+                crate::finding::Source::Llm(m) => Some(m.clone()),
+                _ => None,
+            },
+            agent: None,
+        });
+        let disputed = p_real < rs.threshold && finding.category != Category::Security;
+        if disputed {
+            finding.calibrator_action = Some(CalibratorAction::Disputed);
+        }
+        let mut trace = make_trace_entry(
+            finding,
+            tp_weight,
+            fp_weight,
+            wontfix_weight,
+            full_suppress_weight,
+            soft_fp_weight,
+            matched_precedents,
+            finding.calibrator_action.clone(),
+            input_severity,
+            disputed.then_some(crate::calibrator_trace::SeverityChangeReason::Disputed),
+            file_path,
+        );
+        trace.logistic_p_fp = shadow;
+        trace.real_p = Some(p_real);
+        return CoreDecision {
+            suppressed: disputed,
+            boosted: false,
+            trace,
+        };
+    }
+
     // Logistic model path: when present, P(FP) directly drives suppress/boost decisions.
     if let Some(logistic) = config
         .model
         .as_ref()
         .and_then(|m| m.logistic_model.as_ref())
     {
-        // Compute word LOR features from the model's vocabulary
-        let (max_word_lor, min_word_lor, count_negative_lor_tokens) =
-            if let Some(model) = config.model.as_ref() {
-                let words = crate::calibrate::tokenize_title(&finding.title);
-                let word_lors: Vec<f64> = words
-                    .iter()
-                    .filter_map(|w| model.word_lor.get(w.as_str()).copied())
-                    .collect();
-                if word_lors.is_empty() {
-                    (0.0, 0.0, 0.0)
-                } else {
-                    (
-                        word_lors.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-                        word_lors.iter().copied().fold(f64::INFINITY, f64::min),
-                        word_lors.iter().filter(|&&v| v < -0.5).count() as f64,
-                    )
-                }
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-
-        let normalized_file_path = crate::file_util::normalize_file_path_deep(file_path);
-        let global_fp_rate = config
-            .model
-            .as_ref()
-            .map(|m| m.meta.global_fp_rate)
-            .unwrap_or(0.0);
-        let severity_str = match input_severity {
-            Severity::Info => "info",
-            Severity::Low => "low",
-            Severity::Medium => "medium",
-            Severity::High => "high",
-            Severity::Critical => "critical",
-        };
-
-        let is_test_file = if crate::calibrate::is_test_file_path(file_path) {
-            1.0
-        } else {
-            0.0
-        };
-        let source_is_ast = matches!(
-            finding.source,
-            crate::finding::Source::LocalAst | crate::finding::Source::Linter(_)
+        let p_fp = old_logistic_p_fp(
+            finding,
+            config,
+            logistic,
+            tp_weight,
+            fp_weight,
+            wontfix_weight,
+            soft_fp_weight,
+            &matched_precedents,
+            &input_severity,
+            file_path,
         );
-
-        let review_features = ReviewFeatures {
-            log1p_tp_weight: tp_weight.ln_1p(),
-            log1p_fp_weight: fp_weight.ln_1p(),
-            precedent_count: (matched_precedents.len() as f64).min(10.0),
-            max_similarity: matched_precedents
-                .iter()
-                .map(|p| p.similarity)
-                .fold(0.0_f64, f64::max),
-            mean_similarity: if matched_precedents.is_empty() {
-                0.0
-            } else {
-                matched_precedents.iter().map(|p| p.similarity).sum::<f64>()
-                    / matched_precedents.len() as f64
-            },
-            has_no_precedents: if matched_precedents.is_empty() {
-                1.0
-            } else {
-                0.0
-            },
-            log1p_soft_fp_weight: soft_fp_weight.ln_1p(),
-            log1p_full_suppress_weight: full_suppress_weight.ln_1p(),
-            log1p_wontfix_weight: wontfix_weight.ln_1p(),
-            category_fp_rate: config
-                .model
-                .as_ref()
-                .and_then(|m| m.category_fp_rate_map.as_ref())
-                .and_then(|map| map.get(finding.category.as_str()).copied())
-                .unwrap_or(global_fp_rate),
-            severity_fp_rate: config
-                .model
-                .as_ref()
-                .and_then(|m| m.severity_fp_rate.as_ref())
-                .and_then(|map| map.get(severity_str).copied())
-                .unwrap_or(global_fp_rate),
-            model_fp_rate: config
-                .model
-                .as_ref()
-                .and_then(|m| m.model_fp_rate.as_ref())
-                .and_then(|map| {
-                    let key = config.review_model.as_deref().unwrap_or("unknown");
-                    map.get(key).copied()
-                })
-                .unwrap_or(global_fp_rate),
-            max_word_lor,
-            min_word_lor,
-            count_negative_lor_tokens,
-            is_test_file,
-            source_is_ast: if source_is_ast { 1.0 } else { 0.0 },
-            finding_count_same_file: config
-                .model
-                .as_ref()
-                .and_then(|m| m.file_finding_counts.as_ref())
-                .and_then(|counts| counts.get(&normalized_file_path))
-                .map(|&c| (c as f64).ln_1p())
-                .unwrap_or(0.0),
-            file_fp_rate: config
-                .model
-                .as_ref()
-                .and_then(|m| m.file_fp_rate.as_ref())
-                .and_then(|map| map.get(&normalized_file_path).copied())
-                .unwrap_or(global_fp_rate),
-            finding_span_lines: ((finding.line_end.saturating_sub(finding.line_start) + 1) as f64)
-                .ln_1p(),
-            is_mock_or_fixture: if crate::calibrate::is_mock_or_fixture_path(file_path) {
-                1.0
-            } else {
-                0.0
-            },
-            is_generated_or_vendor: if crate::calibrate::is_generated_or_vendor_path(file_path) {
-                1.0
-            } else {
-                0.0
-            },
-        };
-
-        let p_fp = logistic_score(logistic, &review_features);
 
         // force_threshold overrides the logistic model's thresholds.
         // Logistic thresholds are probabilities [0,1] — use non-composite
@@ -5768,6 +5858,7 @@ mod tests {
     fn make_composite_model() -> CalibratorModel {
         use std::collections::HashMap;
         CalibratorModel {
+            real_score: None,
             meta: crate::calibrator_model::ModelMeta {
                 computed_at: "2026-05-12T00:00:00Z".to_string(),
                 feedback_count: 100,
@@ -5987,6 +6078,105 @@ mod tests {
         assert!((f.get_by_name("nonexistent") - 0.0).abs() < 1e-9);
     }
 
+    /// #748: a model with both the old logistic (which would suppress any
+    /// finding with fp_weight 2.0) and a real_score that knows one noisy rule.
+    fn real_score_config() -> CalibratorConfig {
+        use crate::calibrator_model::{CalibratorModel, LogisticModel, ModelMeta, ScoreWeights};
+        let lm = LogisticModel {
+            computed_at: "2026-05-16T12:00:00Z".to_string(),
+            n_samples: 1000,
+            n_fp: 200,
+            selected_features: vec!["log1p_fp_weight".to_string()],
+            coefficients: vec![3.0],
+            intercept: 0.0,
+            feature_means: vec![0.3],
+            feature_stddevs: vec![0.2],
+            suppress_threshold: 0.7,
+            boost_threshold: 0.1,
+            ap_score: 0.6,
+            fp_recall_at_99_tp_recall: 0.3,
+            baseline_ap: 0.15,
+        };
+        let rs = crate::real_score::RealScoreModel {
+            computed_at: "2026-12-09".into(),
+            n_samples: 1000,
+            n_false: 300,
+            intercept: 2.0,
+            weights: [("rule=noisy-rule".to_string(), -6.0)].into(),
+            threshold: 0.5,
+        };
+        CalibratorConfig {
+            model: Some(CalibratorModel {
+                meta: ModelMeta {
+                    computed_at: "2026-05-16".into(),
+                    feedback_count: 100,
+                    global_fp_rate: 0.2,
+                    learned_weights: None,
+                },
+                weights: ScoreWeights {
+                    score: 0.5,
+                    word_lor: 1.0,
+                    family_fp_inv: 1.0,
+                    language_fp_inv: 0.5,
+                },
+                logistic_model: Some(lm),
+                word_lor: std::collections::HashMap::new(),
+                family_fp_rate: std::collections::HashMap::new(),
+                language_fp_rate: std::collections::HashMap::new(),
+                category_fp_rate_map: None,
+                severity_fp_rate: None,
+                model_fp_rate: None,
+                file_fp_rate: None,
+                file_finding_counts: None,
+                real_score: Some(rs),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn decide(config: &CalibratorConfig, title: &str, category: &str) -> CoreDecision {
+        let mut f = finding_at(title, category, Severity::High, title);
+        calibrate_core_decision(
+            &mut f,
+            config,
+            0.1,
+            2.0,
+            0.0,
+            2.0,
+            vec![],
+            Severity::High,
+            "src/a.rs",
+        )
+    }
+
+    #[test]
+    fn real_score_decides_and_old_logistic_only_shadows() {
+        let config = real_score_config();
+        // The old logistic would suppress this (fp_weight 2.0); P(real) = sigmoid(2) keeps it.
+        let d = decide(&config, "Unchecked index", "correctness");
+        assert!(!d.suppressed, "old logistic still deciding");
+        let p = d.trace.real_p.expect("real_p traced");
+        assert!((p - crate::logistic::sigmoid(2.0)).abs() < 1e-9, "{p}");
+        assert!(
+            d.trace.logistic_p_fp.unwrap() > 0.7,
+            "shadow score not traced"
+        );
+
+        let d = decide(&config, "noisy-rule: flagged", "maintainability");
+        assert!(d.suppressed, "low P(real) not disputed");
+        assert_eq!(
+            d.trace.severity_change_reason,
+            Some(crate::calibrator_trace::SeverityChangeReason::Disputed)
+        );
+    }
+
+    #[test]
+    fn real_score_never_disputes_security() {
+        let d = decide(&real_score_config(), "noisy-rule: flagged", "security");
+        assert!(!d.suppressed);
+        assert!(d.trace.real_p.unwrap() < 0.5, "score still traced");
+    }
+
     #[test]
     fn logistic_model_suppresses_finding() {
         use crate::calibrator_model::{CalibratorModel, LogisticModel, ModelMeta, ScoreWeights};
@@ -6008,6 +6198,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let model = CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16".into(),
                 feedback_count: 100,
@@ -6086,6 +6277,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let model = CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16".into(),
                 feedback_count: 100,
@@ -6162,6 +6354,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let model = CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16".into(),
                 feedback_count: 100,
@@ -6278,6 +6471,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let model = CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16".into(),
                 feedback_count: 100,
@@ -6358,6 +6552,7 @@ mod tests {
             baseline_ap: 0.15,
         };
         let model = CalibratorModel {
+            real_score: None,
             meta: ModelMeta {
                 computed_at: "2026-05-16".into(),
                 feedback_count: 100,
