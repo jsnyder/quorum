@@ -531,7 +531,12 @@ fn calibrate_core_decision(
             },
             agent: None,
         });
-        let disputed = p_real < rs.threshold && finding.category != Category::Security;
+        // QUORUM_FORCE_THRESHOLD is a P(FP) cut-off; here P(FP) = 1 - P(real).
+        let below = match sanitize_threshold(config.force_threshold, false) {
+            Some(t) => 1.0 - p_real > t,
+            None => p_real < rs.threshold,
+        };
+        let disputed = below && finding.category != Category::Security;
         if disputed {
             finding.calibrator_action = Some(CalibratorAction::Disputed);
         }
@@ -6168,6 +6173,16 @@ mod tests {
             d.trace.severity_change_reason,
             Some(crate::calibrator_trace::SeverityChangeReason::Disputed)
         );
+    }
+
+    #[test]
+    fn real_score_honours_force_threshold_as_p_false() {
+        // P(real) for the noisy rule is sigmoid(-4) ~ 0.018, so P(false) ~ 0.982.
+        let mut config = real_score_config();
+        config.force_threshold = Some(0.99);
+        assert!(!decide(&config, "noisy-rule: flagged", "maintainability").suppressed);
+        config.force_threshold = Some(0.9);
+        assert!(decide(&config, "noisy-rule: flagged", "maintainability").suppressed);
     }
 
     #[test]

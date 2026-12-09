@@ -6187,13 +6187,19 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             .filter_map(|v| serde_json::from_value(v.clone()).ok())
             .collect();
         m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
-        // The old score stays in shadow: keep the deployed logistic (what
-        // decided until now) when this run does not learn a new one.
-        if m.logistic_model.is_none() {
-            m.logistic_model = quorum::calibrator_model::CalibratorModel::load_from(
-                &qhome.join("calibrator_model.toml").to_string_lossy(),
-            )
-            .and_then(|prior| prior.logistic_model);
+        // Keep what is deployed when this run cannot replace it: the old
+        // logistic stays in shadow, and a failed retrain (too few verdicts)
+        // must not drop a working real_score.
+        let prior = quorum::calibrator_model::CalibratorModel::load_from(
+            &qhome.join("calibrator_model.toml").to_string_lossy(),
+        );
+        if let Some(prior) = prior {
+            if m.logistic_model.is_none() {
+                m.logistic_model = prior.logistic_model;
+            }
+            if m.real_score.is_none() {
+                m.real_score = prior.real_score;
+            }
         }
         match &m.real_score {
             Some(rs) => eprintln!(
@@ -6558,16 +6564,21 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             }
         }
 
-        // Write thresholds
+        // Write thresholds, unless there are none: a run that only trained
+        // the model (no joined traces) must not erase the deployed ones.
         let toml_path = qhome.join("calibrator_thresholds.toml");
         let toml_str = config.to_toml();
-        match std::fs::write(&toml_path, &toml_str) {
-            Ok(()) => {
-                eprintln!("Wrote {}", toml_path.display());
-            }
-            Err(e) => {
-                eprintln!("\nerror: failed to write {}: {}", toml_path.display(), e);
-                return 3;
+        if config.suppress.is_none() && config.boost.is_none() {
+            eprintln!("No thresholds computed; kept {}", toml_path.display());
+        } else {
+            match std::fs::write(&toml_path, &toml_str) {
+                Ok(()) => {
+                    eprintln!("Wrote {}", toml_path.display());
+                }
+                Err(e) => {
+                    eprintln!("\nerror: failed to write {}: {}", toml_path.display(), e);
+                    return 3;
+                }
             }
         }
     }

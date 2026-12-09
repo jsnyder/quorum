@@ -56,6 +56,10 @@ baseline_ap = 0.15
     )
     .unwrap();
 
+    // No joined traces, so no thresholds: the deployed ones must survive.
+    let thresholds = "[suppress]\nprecision_target = 0.95\nthreshold = 0.3\n";
+    std::fs::write(dir.path().join("calibrator_thresholds.toml"), thresholds).unwrap();
+
     let out = support::quorum_with_quorum_home(dir.path())
         .arg("calibrate")
         .output()
@@ -74,8 +78,83 @@ baseline_ap = 0.15
     let w = rs["weights"]["rule=noisy-rule"].as_float().unwrap();
     assert!(w < 0.0, "noisy rule should lower P(real): {w}");
     assert_eq!(
+        std::fs::read_to_string(dir.path().join("calibrator_thresholds.toml")).unwrap(),
+        thresholds,
+        "deployed thresholds overwritten"
+    );
+    assert_eq!(
         model["logistic_model"]["computed_at"].as_str(),
         Some("2026-06-10"),
         "deployed logistic not carried over: {text}"
+    );
+}
+
+/// A recalibration that cannot train (too few verdicts) keeps the deployed score.
+#[test]
+fn failed_retrain_keeps_deployed_real_score() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows: String = (0..150)
+        .map(|k| {
+            format!(
+                "{}\n",
+                serde_json::json!({"file_path": "src/b.rs", "finding_title": "t",
+                    "finding_category": "correctness", "verdict": if k % 2 == 0 { "tp" } else { "fp" },
+                    "reason": "r", "model": "m", "timestamp": "2026-11-01T00:00:00Z", "provenance": "human"})
+            )
+        })
+        .collect();
+    std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    let deployed = r#"word_lor = {}
+family_fp_rate = {}
+language_fp_rate = {}
+[meta]
+computed_at = "2026-06-10"
+feedback_count = 1
+global_fp_rate = 0.2
+[weights]
+score = 0.5
+word_lor = 1.0
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+[logistic_model]
+computed_at = "2026-06-10"
+n_samples = 1000
+n_fp = 200
+selected_features = ["log1p_fp_weight"]
+coefficients = [3.0]
+intercept = 0.0
+feature_means = [0.3]
+feature_stddevs = [0.2]
+suppress_threshold = 0.7
+boost_threshold = 0.1
+ap_score = 0.6
+fp_recall_at_99_tp_recall = 0.3
+baseline_ap = 0.15
+[real_score]
+computed_at = "2026-12-01"
+n_samples = 5000
+n_false = 1500
+intercept = 1.0
+threshold = 0.5
+[real_score.weights]
+"rule=noisy-rule" = -3.0
+"#;
+    std::fs::write(dir.path().join("calibrator_model.toml"), deployed).unwrap();
+    let out = support::quorum_with_quorum_home(dir.path())
+        .arg("calibrate")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::fs::read_to_string(dir.path().join("calibrator_model.toml")).unwrap();
+    let model: toml::Value = toml::from_str(&text).unwrap();
+    assert_eq!(
+        model["real_score"]["computed_at"].as_str(),
+        Some("2026-12-01"),
+        "deployed real_score lost: {text}"
     );
 }

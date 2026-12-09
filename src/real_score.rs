@@ -63,6 +63,11 @@ fn rule_key(i: &Input) -> Option<String> {
     if let Some(r) = i.rule_id.as_deref().filter(|r| !r.is_empty()) {
         return Some(r.rsplit('/').next().unwrap_or(r).to_string());
     }
+    // A model or agent produced it: a hyphenated title ("use-after-free in
+    // parser") is prose, not a rule id.
+    if i.model.as_deref().is_some_and(|m| !m.is_empty()) || i.agent.is_some() {
+        return None;
+    }
     let head = i.title.trim().split([':', ' ']).next()?;
     let ok = head.len() >= 3
         && head.contains('-')
@@ -238,6 +243,21 @@ mod tests {
         let f = features(&i);
         assert!(f.iter().all(|k| !k.starts_with("rule=")), "{f:?}");
         assert!(f.contains(&"src=llm".into()) && f.contains(&"model=gpt-6.1-terra".into()));
+    }
+
+    #[test]
+    fn hyphenated_llm_or_agent_titles_are_not_rules() {
+        for (model, agent) in [(Some("gpt-6.1-terra"), None), (None, Some("coderabbit"))] {
+            let i = Input {
+                title: "use-after-free in parser".into(),
+                model: model.map(String::from),
+                agent: agent.map(String::from),
+                ..Default::default()
+            };
+            let f = features(&i);
+            assert!(f.iter().all(|k| !k.starts_with("rule=")), "{f:?}");
+            assert!(!f.contains(&"src=rule".into()), "{f:?}");
+        }
     }
 
     #[test]
