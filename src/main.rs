@@ -5296,7 +5296,7 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     let client = match reqwest::Client::builder()
         // Every hop must pass the same policy as the base (CodeRabbit on #744).
         .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() >= 3 {
+            if a.previous().len() > 3 {
                 a.error("too many redirects")
             } else if feedback_pull::api_base_allowed(a.url().as_str()) {
                 a.follow()
