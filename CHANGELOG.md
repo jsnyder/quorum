@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Three bundled rules with no true positives since September were deleted: `python/re-compile-in-loop`, `bash/unquoted-variable`, `rust/discarded-fallible-result` (evidence in `rules/README-removed-rules.md`). `string-byte-slice`, `ha-template-none-fallback` and `non-null-assertion` are now `precision: speculative` and only reach output when `--judge` confirms them. This includes the #197 shape (`&line[6..]` on a `&str`), which `string-byte-slice` used to report by default: 0 of its 14 verdicts since September were true positives (#737).
+- A monthly workflow runs eval/axes against the latest release and posts the scorecard on #737.
+
+### Fixed
+
+- `yaml/hardcoded-secret` no longer flags a value that is wholly a GitHub Actions `${{ }}` expression such as `${{ secrets.X }}` (#228). A long string literal inside the expression, or text between two expressions, is still flagged.
+
 ## [0.34.0] - 2026-12-08
 
 ### Security

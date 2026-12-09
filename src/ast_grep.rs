@@ -1511,12 +1511,6 @@ rule:
                 2,
             ),
             (
-                "rules/rust/tests/discarded-fallible-result.rs",
-                "rs",
-                "discarded-fallible-result",
-                4,
-            ),
-            (
                 "rules/typescript/tests/console-log-non-test.ts",
                 "ts",
                 "console-log-non-test",
@@ -1985,8 +1979,8 @@ metadata:
         }
     }
 
-    /// The three Rust rules with single-digit corpus precision (2026-09-14:
-    /// 1/49, 2/44, 0/7) are withheld unless a judge confirms them. CI runs
+    /// Rust rules with low corpus precision (2026-09-14: 1/49 and 2/44;
+    /// 2026-12-08: string-byte-slice 0 tp / 14 fp since September) are withheld unless a judge confirms them. CI runs
     /// without a feedback corpus, so the calibrator cannot suppress them
     /// there; the rule tag is the only lever that works everywhere. Pinned
     /// so a YAML edit cannot quietly put them back on every PR.
@@ -1998,7 +1992,7 @@ metadata:
         for id in [
             "silent-error-conversion",
             "expect-empty-message",
-            "discarded-fallible-result",
+            "string-byte-slice",
         ] {
             let key = format!("ast-grep:rust/{id}");
             let meta = metadata

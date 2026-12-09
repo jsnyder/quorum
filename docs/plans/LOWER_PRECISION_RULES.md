@@ -1,5 +1,8 @@
 # Candidate AST Rules (Lower Precision / Requires Judge)
 
+> Note (2026-12-08): `re-compile-in-loop`, `unquoted-variable` and `discarded-fallible-result` were later removed for zero true positives; see `rules/README-removed-rules.md`.
+
+
 The following rules were identified as high-value but may have lower precision or higher false-positive rates. They should be evaluated by a judge before promotion to bundled rules.
 
 ## 1. subprocess-no-check (Python)

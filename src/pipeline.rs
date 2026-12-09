@@ -3225,17 +3225,12 @@ mod tests {
         );
     }
 
-    /// #520 recall guard: the narrow rules carry the true positives.
-    ///
-    /// The #197 bug -- `line[6..]` on a non-ASCII `+++ b/` prefix -- is caught
-    /// by `string-byte-slice`, which is NOT `judge: required` (3 tp / 2 fp in
-    /// the feedback corpus) and must keep emitting by default. Its speculative
-    /// sibling `string-byte-slice-broad` was deleted in part 2 (0 tp / 72 fp;
-    /// see rules/README-removed-rules.md), so this test now guards the half
-    /// that was always doing the work.
+    /// `string-byte-slice` went speculative on 2026-12-08 (0 tp / 14 fp since
+    /// September; it had been kept emitting for the #197 shape, `line[6..]`).
+    /// Without a judge the #197 shape is now withheld. Pins that the tag
+    /// reaches the pipeline, not just the YAML.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn narrow_rules_still_emit_when_the_speculative_ones_are_withheld() {
-        // The #197 shape: byte-index slice on a &str.
+    async fn string_byte_slice_is_withheld_without_a_judge() {
         let source = "fn strip(line: &str) -> &str {\n    &line[6..]\n}\n";
         let tree = parser::parse(source, Language::Rust).unwrap();
         let config = PipelineConfig::default();
@@ -3253,8 +3248,14 @@ mod tests {
             .filter_map(|f| f.rule_id.as_deref())
             .collect();
         assert!(
-            rules.contains(&"ast-grep:rust/string-byte-slice"),
-            "the narrow rule carries the true positives and must survive: {rules:?}"
+            !rules.contains(&"ast-grep:rust/string-byte-slice"),
+            "speculative rule must not reach output unjudged: {rules:?}"
+        );
+        // Positive control: the rule did match, and was withheld rather than
+        // silently failing to load or match.
+        assert_eq!(
+            result.judge_metrics.withheld_no_judge, 1,
+            "string-byte-slice should match the #197 shape and be withheld"
         );
     }
 

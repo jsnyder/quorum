@@ -103,16 +103,16 @@ The base_url validator (`src/llm_client.rs::validate_base_url`) requires HTTPS b
 
 The **Advises** column is a coverage hint, not execution: quorum detects whether a linter is configured for the languages in a review and tells you when one is missing. It does not run linters or ingest their findings -- that path existed but had no caller and was deleted in #525. Run your linters from your own toolchain or CI.
 
-### ast-grep custom rules (85 bundled)
+### ast-grep custom rules (82 bundled)
 
 Bundled rules live in `rules/<language>/`. Users can add custom rules to `<state dir>/rules/<language>/` (`$QUORUM_HOME/rules/...` when set, else `~/.quorum/rules/...`; e.g. `~/.quorum/rules/typescript/my-rule.yml`). Both directories are scanned automatically when ast-grep is in PATH. The pipeline never derives the user rules root or the judge cache path itself: they are `PipelineConfig.user_rules_dir` / `judge_cache_path`, set by the CLI from the state dir and left `None` (no user rules, no persistent cache) in unit tests (#558).
 
 Bundled rules by language:
-- **Python** (26): assert-in-prod-code, bare-except-pass, bare-except-with-logic, bind-all-interfaces, blocking-call-in-async, broad-exception-catch, db-connection-no-context-manager, eval-exec-non-literal, fastapi-unbounded-pagination, flask-debug-true, flask-unsafe-form-access, insecure-file-permissions, md5-usage, mutation-during-iteration, naive-url-blacklist, non-threadsafe-singleton, open-no-encoding, re-compile-in-loop, requests-verify-false, resource-no-context-manager, sqlalchemy-raw-query, subprocess-no-check, subprocess-shell-true, unreachable-except-clause, urlopen-no-context-manager, use-sys-exit
+- **Python** (25): assert-in-prod-code, bare-except-pass, bare-except-with-logic, bind-all-interfaces, blocking-call-in-async, broad-exception-catch, db-connection-no-context-manager, eval-exec-non-literal, fastapi-unbounded-pagination, flask-debug-true, flask-unsafe-form-access, insecure-file-permissions, md5-usage, mutation-during-iteration, naive-url-blacklist, non-threadsafe-singleton, open-no-encoding, requests-verify-false, resource-no-context-manager, sqlalchemy-raw-query, subprocess-no-check, subprocess-shell-true, unreachable-except-clause, urlopen-no-context-manager, use-sys-exit
 - **TypeScript** (19): as-any-cast, bare-catch, console-log-non-test, cors-wildcard-origin, eval-non-literal, json-parse-as-type, non-literal-regexp, non-null-assertion, nullish-coalescing-preferred, path-traversal-join, promise-async-executor, sql-template-injection, sync-in-async, tautological-length, tls-reject-unauthorized-false, ts-regex-word-merge, ts-test-fixed-wait, ts-weak-crypto-random, unsafe-url-concat
 - **JavaScript** (3): bind-all-interfaces, bind-in-event-listener, console-log-artifact
-- **Rust** (10): block-on-in-async, builder-unwrap-or-default, discarded-fallible-result, expect-empty-message, handle-block-on-no-flavor-check, ignored-io-result, silent-error-conversion, string-byte-slice, unwrap-after-infallible, unwrap-on-duration-since
-- **Bash** (4): predictable-tmp, toctou-lock-touch, unquoted-variable, unsafe-grep-variable
+- **Rust** (9): block-on-in-async, builder-unwrap-or-default, expect-empty-message, handle-block-on-no-flavor-check, ignored-io-result, silent-error-conversion, string-byte-slice, unwrap-after-infallible, unwrap-on-duration-since
+- **Bash** (3): predictable-tmp, toctou-lock-touch, unsafe-grep-variable
 - **YAML** (3): float-zero-fallback, ha-jinja-loop-scoped-reassignment, ha-template-none-fallback
 - **Go** (18): bare-error-format, bind-all-interfaces, defer-in-loop, empty-error-check, error-sprintf, errors-new-fmt, exec-command-variable, http-body-not-closed, ignored-error-return, init-side-effects, mutex-copy, nil-map-assign, range-loop-variable-capture, sql-string-concat, string-byte-slice-in-loop, sync-pool-non-pointer, tls-insecure-skip, waitgroup-add-in-goroutine
 - **HCL/Terraform** (2): iam-wildcard-action, iam-wildcard-resource
@@ -196,9 +196,18 @@ writing). There is no record mode in the harness on purpose.
 
 Not consulted yet (scopes and notes): `--deep`, `--ensemble`, `--daemon`, `--mode plan|docs`, the MCP `review` tool. On a fork PR the file is contributor-controlled (not fixed here: #661). This repository's own file scopes the eval corpora and fixtures to no model review and the trust-boundary files to `audit`.
 
+## Review quality (#737)
+
+Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and Q4 2026 (per-quarter table in #737, from `feedback.jsonl`) while nothing flagged it. Two habits keep it visible.
+
+- **Before tagging a release**, run `eval/axes/run_axes.py` and `eval/real` on `main` and compare with the last scorecard in `eval/*/results/`. `.github/workflows/eval-monthly.yml` also runs eval/axes monthly against the latest release and posts on #737.
+- A rule whose verdicts run mostly fp gets `precision: speculative` or is deleted with its evidence in `rules/README-removed-rules.md`.
+
 ## Feedback
 
 **Every finding from a quorum review gets a verdict, recorded once, after triage is settled and before the branch merges.** This is non-negotiable — the calibrator learns from feedback, and unrecorded findings are wasted signal. Do not record at first sight: rows cannot be retracted (#514), and re-recording appends a second precedent at full weight rather than replacing the first. Seven wrong rows entered the corpus in one day from verdicts recorded before the discussion that changed the call. Triage each finding into the appropriate verdict with `--reason` explaining the call and an explicit `--category`; when `--category`, `--model` or `--in-diff` is omitted on the Human path, the verdict inherits what the review recorded for the resolved finding (model and category only for model findings; a rule finding inherits neither); the External path (`--from-agent`) records what the agent supplied and inherits nothing. Batch recordings in parallel where possible. Use `--provenance post_fix` (1.5x weight) for true positives that were fixed in the same branch.
+
+The same applies to findings from other reviewers on a PR (CodeRabbit, codex): record them with `--from-agent`, or the precision comparison between reviewers is skewed toward whatever got acted on.
 
 Feedback is stored at `~/.quorum/feedback.jsonl` and loaded automatically for calibration.
 Record feedback via CLI (`quorum feedback`), MCP `feedback` tool, or programmatically via the FeedbackStore API.

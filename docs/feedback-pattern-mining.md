@@ -1,5 +1,8 @@
 # Feedback Corpus Pattern Mining: AST Rule Gap Analysis
 
+> Note (2026-12-08): `re-compile-in-loop`, `unquoted-variable` and `discarded-fallible-result` were later removed for zero true positives; see `rules/README-removed-rules.md`.
+
+
 **Date:** 2026-04-13
 **Corpus:** ~/.quorum/feedback.jsonl (4,463 entries)
 **Method:** Contrastive rule mining — cluster TPs by structural shape, identify gaps vs existing detection

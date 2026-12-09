@@ -738,6 +738,138 @@ const YAML_SECRET_KEY_PATTERNS: &[&str] = &[
     "secret_key",
 ];
 
+/// #228: a value that is wholly one GitHub Actions `${{ ... }}` expression is
+/// resolved by the runner, like `!secret`, provided it reads a context
+/// (`secrets.X`, `secrets['X']`, `inputs.y`, ...) and no string literal can
+/// become its result. A literal is judged by its role, not its shape: a
+/// comparison operand (`github.ref == 'refs/heads/main'`) or a function
+/// argument (`startsWith(github.ref, 'release-2024')`) never reaches the
+/// result; an operand of `||` / `&&` (`secrets.X || 'hunter2'`) or a bare
+/// literal does, and is a credential in the file. So is text between two
+/// expressions (`${{ a }}key${{ b }}`).
+// ponytail: a literal returned through a function (`format('key{0}', x)`) is
+// treated as an argument; parse the expression if that ever matters.
+fn is_github_expression_reference(value: &str) -> bool {
+    // Decode YAML first: a folded/literal block scalar (`>-`, `|`) puts the
+    // value on the next line; a single-quoted scalar writes `'` as `''`.
+    let value = match value.split_once('\n') {
+        Some((head, rest)) if head.trim_start().starts_with(['>', '|']) => rest.trim(),
+        _ => value,
+    };
+    let decoded = if let Some(s) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        s.replace("''", "'")
+    } else {
+        value.trim_matches('"').to_string()
+    };
+    let Some(inner) = decoded
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|s| s.strip_suffix("}}"))
+    else {
+        return false;
+    };
+    if inner.contains("}}") || inner.contains("${{") {
+        return false;
+    }
+    const CONTEXTS: &[&str] = &[
+        "secrets", "inputs", "github", "vars", "env", "steps", "needs", "matrix", "runner", "job",
+        "jobs", "strategy",
+    ];
+    let lower = inner.to_ascii_lowercase();
+    let reads_context = CONTEXTS
+        .iter()
+        .any(|c| lower.contains(&format!("{c}.")) || lower.contains(&format!("{c}[")));
+    if !reads_context {
+        return false;
+    }
+    // Grouping parentheses don't change a literal's role: drop them (a paren
+    // after an identifier is a call and stays).
+    let flat = drop_grouping_parens(inner);
+    // Odd-indexed pieces of a split on `'` are the single-quoted literals
+    // (GitHub expressions only have single-quoted strings).
+    let pieces: Vec<&str> = flat.split('\'').collect();
+    let value_position = |i: usize| {
+        let before = pieces[i - 1].trim_end();
+        let after = pieces.get(i + 1).map_or("", |s| s.trim_start());
+        let joins = |s: &str| s.is_empty() || s.ends_with("||") || s.ends_with("&&");
+        let joined = |s: &str| s.is_empty() || s.starts_with("||") || s.starts_with("&&");
+        joins(before) && joined(after)
+    };
+    // `format`/`join` copy their arguments into the result; predicates
+    // (`startsWith`, `contains`, ...) do not. A format template's `{N}`
+    // placeholders are not credential text (`'Bearer {0}'`).
+    let copied_into_result = |i: usize| {
+        let prefix = pieces[..i].join("'");
+        let Some(name) = enclosing_call(&prefix) else {
+            return false;
+        };
+        let text = (0..10).fold(pieces[i].to_string(), |t, n| {
+            t.replace(&format!("{{{n}}}"), "")
+        });
+        (name.eq_ignore_ascii_case("format") || name.eq_ignore_ascii_case("join"))
+            && text.trim().len() >= 8
+    };
+    !(1..pieces.len())
+        .step_by(2)
+        .any(|i| !pieces[i].is_empty() && (value_position(i) || copied_into_result(i)))
+}
+
+/// Replace grouping parentheses (not call parentheses) outside string
+/// literals with spaces.
+fn drop_grouping_parens(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut stack = Vec::new();
+    let mut in_literal = false;
+    for c in expr.chars() {
+        match c {
+            '\'' => {
+                in_literal = !in_literal;
+                out.push(c);
+            }
+            '(' if !in_literal => {
+                let call = out
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .is_some_and(|p| p.is_alphanumeric() || p == '_');
+                stack.push(call);
+                out.push(if call { '(' } else { ' ' });
+            }
+            ')' if !in_literal => out.push(if stack.pop().unwrap_or(true) {
+                ')'
+            } else {
+                ' '
+            }),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Name of the innermost function call still open at the end of `prefix`.
+fn enclosing_call(prefix: &str) -> Option<&str> {
+    let mut depth = 0i32;
+    let mut in_literal = false;
+    for (idx, c) in prefix.char_indices().rev() {
+        match c {
+            '\'' => in_literal = !in_literal,
+            ')' if !in_literal => depth += 1,
+            '(' if !in_literal => {
+                if depth == 0 {
+                    let head = prefix[..idx].trim_end();
+                    let start = head
+                        .rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                        .map_or(0, |p| p + 1);
+                    return Some(&head[start..]).filter(|n| !n.is_empty());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Check whether the value side of a block_mapping_pair uses a safe tag
 /// (!secret, !include, !env_var).
 fn yaml_value_has_safe_tag(value_node: &tree_sitter::Node, source: &str) -> bool {
@@ -1182,7 +1314,7 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             && !yaml_value_has_safe_tag(&value, source)
         {
             let val_text = source[value.byte_range()].trim();
-            if !val_text.is_empty() {
+            if !val_text.is_empty() && !is_github_expression_reference(val_text) {
                 findings.push(
                     FindingBuilder::new()
                         .title(&format!(
@@ -3076,6 +3208,95 @@ def process(items=None):
             "Should flag hardcoded secrets in YAML. Got: {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
         );
+    }
+
+    /// End to end through the YAML scanner, not just the helper: a block
+    /// scalar and a differently cased context are references.
+    #[test]
+    fn yaml_github_expression_shapes_through_scanner() {
+        for source in [
+            "env:\n  API_KEY: >-\n    ${{ secrets.API_KEY }}\n",
+            "env:\n  API_KEY: ${{ Secrets.API_KEY }}\n",
+        ] {
+            let tree = parse(source, Language::Yaml).unwrap();
+            let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+            assert!(
+                !findings.iter().any(|f| f.category == "security"),
+                "{source:?} flagged: {:?}",
+                findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn github_expression_reference_edges() {
+        for ok in [
+            "${{ secrets.X }}",
+            "\"${{ github.token }}\"",
+            "${{ inputs.token != '' && inputs.token || secrets.GITHUB_TOKEN }}",
+            "${{ format('Bearer {0}', secrets.X) }}",
+            // quorum CI on #738: comparison operands and path prefixes.
+            "${{ github.event_name == 'pull_request' && secrets.A || secrets.B }}",
+            "${{ matrix.os == 'ubuntu-22.04' && secrets.A || secrets.B }}",
+            "${{ startsWith(github.ref, 'refs/tags/') && secrets.A || '' }}",
+            // quorum CI on #738, round 3.
+            "${{ secrets['API_KEY'] }}",
+            "${{ job.container.id }}",
+            "${{ Secrets.X }}",
+            "${{ (github.ref == 'refs/heads/main') && secrets.A || secrets.B }}",
+            "${{ format('Bearer {0}', secrets.X) }}",
+            ">-\n  ${{ secrets.API_KEY }}",
+            "${{ github.ref == 'refs/heads/main' && secrets.X || secrets.Y }}",
+            "${{ startsWith(github.ref, 'release-2024') && secrets.X || secrets.Y }}",
+        ] {
+            assert!(is_github_expression_reference(ok), "{ok}");
+        }
+        for bad in [
+            "sk-live-${{ github.run_id }}",
+            "${{ 'sk-live-abc123' }}",
+            "${{ a }}sk-live-abc123${{ b }}",
+            "hunter2hunter2",
+            // CodeRabbit on #738: YAML single-quote escaping, braces, short literals.
+            "'${{ ''sk-live-abc123'' }}'",
+            "'${{ secrets.X || ''sk-live-abc123'' }}'",
+            "${{ 'Super{Secret123!' }}",
+            "${{ 'hunter2' }}",
+            "${{ secrets.X || 'hunter2' }}",
+            "${{ github.ref == 'x' && 'hunter2hunter2' || secrets.Y }}",
+            // CodeRabbit + quorum CI on #738, round 5.
+            "${{ secrets.X || ('hunter2hunter2') }}",
+            "${{ secrets.TOKEN || ((('hunter2'))) }}",
+            "${{ format('{0}{1}', 'sk-live-abc123', secrets.X) }}",
+        ] {
+            assert!(!is_github_expression_reference(bad), "{bad}");
+        }
+    }
+
+    /// #228: a GitHub Actions expression is a reference resolved at run
+    /// time, like `!secret`, not a value. A literal beside one still is.
+    #[test]
+    fn yaml_github_expression_not_flagged() {
+        let source =
+            "env:\n  GH_TOKEN: ${{ github.token }}\n  API_KEY: \"${{ secrets.QUORUM_API_KEY }}\"\n";
+        let tree = parse(source, Language::Yaml).unwrap();
+        let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+        assert!(
+            !findings.iter().any(|f| f.category == "security"),
+            "${{{{ }}}} expressions should NOT be flagged. Got: {:?}",
+            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+        for source in [
+            "env:\n  API_KEY: sk-live-${{ github.run_id }}\n",
+            "env:\n  API_KEY: \"${{ 'sk-live-abc123' }}\"\n",
+            "env:\n  API_KEY: ${{ a }}sk-live-abc123${{ b }}\n",
+        ] {
+            let tree = parse(source, Language::Yaml).unwrap();
+            let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+            assert!(
+                findings.iter().any(|f| f.category == "security"),
+                "a literal in or around an expression is still hardcoded: {source}"
+            );
+        }
     }
 
     #[test]
