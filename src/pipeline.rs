@@ -1051,8 +1051,13 @@ pub async fn review_file(
         classify_findings_for_file(&mut merged, file_path, diff_ranges);
     }
 
-    let (final_findings, suppressed_count) =
-        calibrate_findings(merged, pipeline_config, &file_str, local_index.as_mut());
+    let (final_findings, suppressed_count) = calibrate_findings(
+        merged,
+        pipeline_config,
+        &file_str,
+        source,
+        local_index.as_mut(),
+    );
 
     let mut final_findings = final_findings;
     for f in &mut final_findings {
@@ -1079,6 +1084,7 @@ pub fn calibrate_findings(
     merged: Vec<Finding>,
     pipeline_config: &PipelineConfig,
     file_str: &str,
+    source: &str,
     local_index: Option<&mut crate::feedback_index::FeedbackIndex>,
 ) -> (Vec<Finding>, usize) {
     // Calibrate using feedback precedent (prefer FeedbackIndex for semantic matching)
@@ -1088,7 +1094,7 @@ pub fn calibrate_findings(
         let _span = tracing::info_span!("phase.calibrate", file = %file_str).entered();
         let cal_t0 = std::time::Instant::now();
         let mut config = pipeline_config.calibrator_config.clone();
-        config.decision_probs = decision_probabilities(&merged, pipeline_config, file_str);
+        config.decision_probs = decision_probabilities(&merged, pipeline_config, file_str, source);
 
         // Use shared FeedbackIndex (parallel mode) or local index for calibration
         let cal_result = if let Some(ref shared) = pipeline_config.feedback_index {
@@ -1136,11 +1142,15 @@ pub fn calibrate_findings(
 /// #748 slice 3: decision-model P(real) for each non-security finding,
 /// given the rule/category history and the most similar earlier verdicts.
 /// Empty unless the calibrator model has a fitted stacker and a client is
-/// configured; a failed call leaves that finding to P(real) alone.
+/// configured, the calibrator is enabled, and the repository does not keep
+/// this file from the model (the same `judge_skip` predicate, #632). Calls
+/// share the review's `--parallel` semaphore (4 at a time without one). A
+/// failed call leaves that finding to P(real) alone.
 fn decision_probabilities(
     findings: &[Finding],
     pipeline_config: &PipelineConfig,
     file_str: &str,
+    source: &str,
 ) -> std::collections::HashMap<String, f64> {
     let mut out = std::collections::HashMap::new();
     let stacker = pipeline_config
@@ -1152,6 +1162,14 @@ fn decision_probabilities(
     let (Some(stacker), Some(client)) = (stacker, pipeline_config.decision_client.as_ref()) else {
         return out;
     };
+    if calibrator::calibrator_disabled(&pipeline_config.calibrator_config)
+        || pipeline_config
+            .judge_skip
+            .as_ref()
+            .is_some_and(|skip| skip(Path::new(file_str), source))
+    {
+        return out;
+    }
     let earlier: Vec<&crate::feedback::FeedbackEntry> = pipeline_config.feedback.iter().collect();
     let jobs: Vec<(String, String)> = findings
         .iter()
@@ -1160,7 +1178,7 @@ fn decision_probabilities(
             let precedents = calibrator::top_precedents(
                 f,
                 &pipeline_config.feedback,
-                quorum::decision_evidence::TOP_K,
+                quorum::decision_evidence::CANDIDATES,
             );
             let input = quorum::real_score::input_from_finding(f, file_str);
             (
@@ -1173,26 +1191,32 @@ fn decision_probabilities(
         return out;
     }
     let model = stacker.model.clone();
-    let results = crate::llm_client::block_on_async(async {
+    let limit = pipeline_config
+        .semaphore
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+    let (results, lost) = crate::llm_client::block_on_async(async {
         let mut set = tokio::task::JoinSet::new();
         for (id, input) in jobs {
-            let (client, model) = (client.clone(), model.clone());
+            let (client, model, limit) = (client.clone(), model.clone(), limit.clone());
             set.spawn(async move {
+                let _permit = limit.acquire_owned().await;
                 let p = client
                     .decide(&model, &input, quorum::decision_evidence::QUESTION)
                     .await;
                 (id, p)
             });
         }
-        let mut done = Vec::new();
+        let (mut done, mut lost) = (Vec::new(), 0usize);
         while let Some(r) = set.join_next().await {
-            if let Ok(r) = r {
-                done.push(r);
+            match r {
+                Ok(r) => done.push(r),
+                Err(_) => lost += 1,
             }
         }
-        done
+        (done, lost)
     });
-    let mut failed = 0usize;
+    let mut failed = lost;
     for (id, p) in results {
         match p {
             Ok(p) => {
@@ -1215,8 +1239,10 @@ pub fn calibrate_integrated_findings(
     findings: Vec<Finding>,
     pipeline_config: &PipelineConfig,
     file_str: &str,
+    source: &str,
 ) -> (Vec<Finding>, usize) {
-    let (mut kept, suppressed) = calibrate_findings(findings, pipeline_config, file_str, None);
+    let (mut kept, suppressed) =
+        calibrate_findings(findings, pipeline_config, file_str, source, None);
     for f in &mut kept {
         f.apply_calibration_to_confidence();
     }

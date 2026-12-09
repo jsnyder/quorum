@@ -96,7 +96,7 @@ impl Default for CalibratorConfig {
 /// True when the calibrator should bypass post-processing entirely. Honors
 /// the explicit config override first; otherwise falls back to the
 /// `QUORUM_DISABLE_CALIBRATOR` env var (production ablation knob).
-fn calibrator_disabled(config: &CalibratorConfig) -> bool {
+pub fn calibrator_disabled(config: &CalibratorConfig) -> bool {
     config
         .disable_calibrator
         .unwrap_or_else(|| std::env::var("QUORUM_DISABLE_CALIBRATOR").is_ok())
@@ -6296,7 +6296,7 @@ mod tests {
             rs.decision = Some(crate::decision_evidence::DecisionStacker {
                 model: "luna".into(),
                 n_samples: 400,
-                w_real: 0.0,
+                w_real: 1.0,
                 w_decision: 1.0,
                 intercept: 0.0,
                 threshold: 0.5,
@@ -6317,7 +6317,7 @@ mod tests {
             "src/a.rs",
         );
         assert!(!d.suppressed && d.trace.decision_p.is_none());
-        // The decision model says 0.1 -> combined 0.1 < 0.5 -> disputed.
+        // logit P(real) = 2; decision 0.1 (logit -2.2): combined 0.45 < 0.5 -> disputed.
         config.decision_probs.insert(id, 0.1);
         let d = calibrate_core_decision(
             &mut f,
@@ -6336,6 +6336,22 @@ mod tests {
             d.trace.real_p.unwrap() > 0.8,
             "P(real) still traced on its own"
         );
+        // Decision 0.2 alone (< 0.5) would dispute, but P(real) is in the
+        // sum: 2 + logit(0.2) = 0.61 -> 0.65, kept.
+        let mut g = finding_at("Unchecked index", "correctness", Severity::High, "x");
+        config.decision_probs.insert(g.id.clone(), 0.2);
+        let d = calibrate_core_decision(
+            &mut g,
+            &config,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            vec![],
+            Severity::High,
+            "src/a.rs",
+        );
+        assert!(!d.suppressed, "P(real) not in the combined score");
     }
 
     #[test]

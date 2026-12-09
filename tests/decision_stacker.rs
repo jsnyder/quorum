@@ -12,9 +12,8 @@ fn row(title: &str, file: &str, cat: &str, verdict: &str, model: Option<&str>, t
         + "\n"
 }
 
-#[test]
-fn calibrate_fits_and_stores_a_decision_stacker() {
-    let dir = tempfile::tempdir().unwrap();
+/// 600 older rows (the base P(real) model) and 400 recent ones (the sample).
+fn write_fit_corpus(dir: &std::path::Path) {
     // 600 older rows (the base P(real) model) and 400 recent ones (the sample).
     // P(real) cannot tell the recent LLM findings apart: same title, file,
     // category, model. The mock decision model can, from the title suffix.
@@ -55,8 +54,14 @@ fn calibrate_fits_and_stores_a_decision_stacker() {
             &ts,
         );
     }
-    std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
-    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    std::fs::write(dir.join("feedback.jsonl"), rows).unwrap();
+    std::fs::write(dir.join("calibrator_traces.jsonl"), "").unwrap();
+}
+
+#[test]
+fn calibrate_fits_and_stores_a_decision_stacker() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
@@ -138,7 +143,7 @@ threshold = 0.5
 [real_score.decision]
 model = "luna-test"
 n_samples = 400
-w_real = 0.0
+w_real = 1.0
 w_decision = 1.0
 intercept = 0.0
 threshold = 0.5
@@ -147,13 +152,28 @@ threshold = 0.5
 /// Review time: the decision model's answer decides through the stacker,
 /// and when the endpoint fails the finding falls back to P(real) alone.
 fn axes_unwrap_findings(decision_status: u16) -> usize {
+    let (n, calls) = review_with(decision_status, RUST_SUBJECT, &|_, cmd| {
+        cmd.args(["--axes", "correctness"]);
+    });
+    assert!(calls > 0, "the decision model was never asked");
+    n
+}
+
+/// Runs the review; returns (matching findings, /decisions calls made).
+/// `setup` gets the subject's directory and the command before it runs.
+const RUST_SUBJECT: (&str, &str) = (
+    "subject.rs",
+    "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+);
+
+fn review_with(
+    decision_status: u16,
+    subject_file: (&str, &str),
+    setup: &dyn Fn(&std::path::Path, &mut assert_cmd::Command),
+) -> (usize, usize) {
     let tmp = tempfile::tempdir().unwrap();
-    let subject = tmp.path().join("subject.rs");
-    std::fs::write(
-        &subject,
-        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
-    )
-    .unwrap();
+    let subject = tmp.path().join(subject_file.0);
+    std::fs::write(&subject, subject_file.1).unwrap();
     let home = tempfile::tempdir().unwrap();
     let q = home.path().join(".quorum");
     std::fs::create_dir_all(&q).unwrap();
@@ -198,38 +218,34 @@ fn axes_unwrap_findings(decision_status: u16) -> usize {
             .await;
         s
     });
-    let out = support::quorum(home.path())
-        .env("QUORUM_BASE_URL", server.uri())
+    let mut cmd = support::quorum(home.path());
+    cmd.env("QUORUM_BASE_URL", server.uri())
         .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
         .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
-        .args([
-            "review",
-            "--json",
-            "--skip-context7",
-            "--axes",
-            "correctness",
-        ])
-        .arg(&subject)
-        .output()
-        .unwrap();
+        .args(["review", "--json", "--skip-context7"]);
+    setup(tmp.path(), &mut cmd);
+    let out = cmd.arg(&subject).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        matches!(out.status.code(), Some(0..=2)),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let reqs = rt.block_on(server.received_requests()).unwrap();
-    assert!(
-        reqs.iter().any(|r| r.url.path() == "/decisions"),
-        "the decision model was never asked"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    // Files left with no findings are omitted from the JSON; the summary
+    // line proves the review ran.
+    assert!(stderr.contains("Reviewed 1 file(s)"), "{stderr}");
+    let calls = rt
+        .block_on(server.received_requests())
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/decisions")
+        .count();
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    v.as_array()
-        .into_iter()
-        .flatten()
+    let n = v
+        .as_array()
+        .unwrap_or_else(|| panic!("expected per-file array: {stdout}"))
+        .iter()
         .flat_map(|f| f["findings"].as_array().into_iter().flatten())
         .filter(|f| f["title"] == "unwrap() on a fallible parse can panic")
-        .count()
+        .count();
+    (n, calls)
 }
 
 #[test]
@@ -247,5 +263,66 @@ fn failed_decision_call_falls_back_to_real_score() {
         axes_unwrap_findings(404),
         1,
         "P(real) = sigmoid(3) keeps it"
+    );
+}
+
+/// A file the repository keeps from the model is not sent to the decision
+/// model either (#632 invariant; codex on #751).
+#[test]
+fn scoped_out_file_makes_no_decision_calls() {
+    // A Python file: its local `open()` finding is `reliability`, not
+    // security, so only the scope exclusion keeps it from /decisions.
+    let python = ("subject.py", "def f(p):\n    return open(p).read()\n");
+    let (_, calls) = review_with(200, python, &|dir, _| {
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::create_dir_all(dir.join(".quorum")).unwrap();
+        std::fs::write(
+            dir.join(".quorum/review.toml"),
+            "[[scope]]\npaths = [\"subject.py\"]\naxes = []\n",
+        )
+        .unwrap();
+    });
+    assert_eq!(calls, 0, "excluded file reached /decisions");
+}
+
+/// QUORUM_DISABLE_CALIBRATOR bypasses calibration, so no paid decision
+/// calls either (CodeRabbit on #751).
+#[test]
+fn disabled_calibrator_makes_no_decision_calls() {
+    let (_, calls) = review_with(200, RUST_SUBJECT, &|_, cmd| {
+        cmd.env("QUORUM_DISABLE_CALIBRATOR", "1")
+            .args(["--axes", "correctness"]);
+    });
+    assert_eq!(calls, 0, "decision calls made with the calibrator disabled");
+}
+
+/// An endpoint that fails every call is reported as such, not as "needs
+/// more history" (quorum CI and CodeRabbit on #751).
+#[test]
+fn calibrate_reports_failed_decision_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    write_fit_corpus(dir.path());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("400 of 400 /decisions calls failed"),
+        "{stderr}"
     );
 }

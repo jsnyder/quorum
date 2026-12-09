@@ -3623,6 +3623,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 int_findings,
                                 &pipeline_cfg,
                                 &file_str,
+                                &source,
                             );
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
@@ -3955,7 +3956,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
                                 let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
+                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source);
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -6115,15 +6116,21 @@ fn fit_decision_stacker(
         .cloned()
         .collect();
     rows.sort_by_key(|e| e.timestamp);
+    // At most half of each class, so the base model always keeps older
+    // verdicts of both kinds to train on (quorum CI on #751).
+    let total_real = rows.iter().filter(|e| label(e) == Some(true)).count();
+    let per_class = PER_CLASS
+        .min(total_real / 2)
+        .min((rows.len() - total_real) / 2);
 
     let (mut n_real, mut n_false, mut sample) = (0, 0, Vec::new());
     for i in (0..rows.len()).rev() {
         let take = match label(&rows[i]) {
-            Some(true) if n_real < PER_CLASS => {
+            Some(true) if n_real < per_class => {
                 n_real += 1;
                 true
             }
-            Some(false) if n_false < PER_CLASS => {
+            Some(false) if n_false < per_class => {
                 n_false += 1;
                 true
             }
@@ -6132,7 +6139,7 @@ fn fit_decision_stacker(
         if take {
             sample.push(i);
         }
-        if n_real == PER_CLASS && n_false == PER_CLASS {
+        if n_real == per_class && n_false == per_class {
             break;
         }
     }
@@ -6160,7 +6167,7 @@ fn fit_decision_stacker(
             let precedents = quorum::calibrator::top_precedents(
                 &finding,
                 &rows[..i],
-                quorum::decision_evidence::TOP_K,
+                quorum::decision_evidence::CANDIDATES,
             );
             let input = quorum::real_score::input_from_entry(e);
             (
@@ -6202,6 +6209,12 @@ fn fit_decision_stacker(
         .filter_map(|&(r, d, y)| d.map(|d| (r, d, y)))
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
+        if failed > 0 {
+            anyhow::bail!(
+                "{failed} of {} /decisions calls failed; check the endpoint and the model name",
+                failed + fit_rows.len()
+            );
+        }
         return Ok(None);
     };
     let auc_real = auc_of(&fit_rows.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>());

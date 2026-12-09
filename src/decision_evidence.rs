@@ -20,13 +20,30 @@ as a real issue (rather than reject it as a false positive)?";
 
 /// Precedents shown per finding.
 pub const TOP_K: usize = 5;
+/// Candidates callers fetch, so ineligible rows (partial, out-of-scope)
+/// cannot take all [`TOP_K`] slots.
+pub const CANDIDATES: usize = TOP_K * 4;
 
-fn is_real(v: &Verdict) -> Option<bool> {
-    match v {
+/// The label a verdict is evidence of, as training uses it: an out-of-scope
+/// fp is a real defect tracked elsewhere, so it is no evidence either way.
+fn is_real(e: &FeedbackEntry) -> Option<bool> {
+    match e.verdict {
         Verdict::Tp | Verdict::Wontfix => Some(true),
+        Verdict::Fp if matches!(e.fp_kind, Some(crate::feedback::FpKind::OutOfScope { .. })) => {
+            None
+        }
         Verdict::Fp => Some(false),
         _ => None,
     }
+}
+
+/// Redact, then fold to one line, then truncate: cutting first can split a
+/// secret so the redactor no longer recognises it.
+fn clean(s: &str, max: usize) -> String {
+    one_line(&crate::redact::redact_secrets(s))
+        .chars()
+        .take(max)
+        .collect()
 }
 
 /// The history key: the rule when there is one, else source + category.
@@ -81,7 +98,7 @@ pub fn evidence(i: &Input, earlier: &[&FeedbackEntry], precedents: &[&FeedbackEn
     let (key, what) = history_key(&f);
     let (mut n, mut k) = (0usize, 0usize);
     for e in earlier {
-        let Some(real) = is_real(&e.verdict) else {
+        let Some(real) = is_real(e) else {
             continue;
         };
         if history_key(&features(&input_from_entry(e))).0 == key {
@@ -101,13 +118,10 @@ pub fn evidence(i: &Input, earlier: &[&FeedbackEntry], precedents: &[&FeedbackEn
     let lines: Vec<String> = precedents
         .iter()
         .filter_map(|p| {
-            let real = is_real(&p.verdict)?;
+            let real = is_real(p)?;
             let mut l = format!(
                 "- \"{}\" in {} -> {}",
-                one_line(&p.finding_title)
-                    .chars()
-                    .take(140)
-                    .collect::<String>(),
+                clean(&p.finding_title, 140),
                 if p.file_path.is_empty() {
                     "?".to_string()
                 } else {
@@ -119,7 +133,7 @@ pub fn evidence(i: &Input, earlier: &[&FeedbackEntry], precedents: &[&FeedbackEn
                     "rejected as false positive"
                 }
             );
-            let reason: String = one_line(&p.reason).chars().take(160).collect();
+            let reason = clean(&p.reason, 160);
             if !reason.trim().is_empty() {
                 l += &format!(": {reason}");
             }
@@ -256,6 +270,50 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains('\r'), "{text:?}");
+    }
+
+    #[test]
+    fn out_of_scope_fp_is_neither_history_nor_precedent() {
+        let mut oos = entry("noisy-rule: a", Verdict::Fp, "pre-existing");
+        oos.fp_kind = Some(crate::feedback::FpKind::OutOfScope { tracked_in: None });
+        let rows = [oos, entry("noisy-rule: b", Verdict::Tp, "")];
+        let earlier: Vec<&FeedbackEntry> = rows.iter().collect();
+        let i = Input {
+            title: "noisy-rule: x".into(),
+            ..Default::default()
+        };
+        let text = evidence(&i, &earlier, &earlier);
+        assert!(text.contains("1 of 1 confirmed real"), "{text}");
+        assert!(!text.contains("pre-existing"), "{text}");
+    }
+
+    #[test]
+    fn secrets_are_redacted_before_truncation() {
+        // A long reason whose secret straddles the 160-character cut.
+        let pad = "x".repeat(130);
+        let reason = format!("{pad} password = \"hunter2-very-secret-value\"");
+        let p = entry("t", Verdict::Fp, &reason);
+        let i = Input {
+            title: "t".into(),
+            ..Default::default()
+        };
+        let text = evidence(&i, &[], &[&p]);
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    #[test]
+    fn ineligible_precedents_do_not_take_the_five_slots() {
+        let mut rows: Vec<FeedbackEntry> = (0..5)
+            .map(|k| entry(&format!("p{k}"), Verdict::Partial, ""))
+            .collect();
+        rows.push(entry("the eligible one", Verdict::Tp, ""));
+        let precedents: Vec<&FeedbackEntry> = rows.iter().collect();
+        let i = Input {
+            title: "t".into(),
+            ..Default::default()
+        };
+        let text = evidence(&i, &[], &precedents);
+        assert!(text.contains("the eligible one"), "{text}");
     }
 
     #[test]
