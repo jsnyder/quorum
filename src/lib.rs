@@ -99,6 +99,7 @@ pub mod threshold_config;
 pub mod calibrator_model;
 
 // L2-regularized logistic regression (pure Rust, no external deps).
+pub mod decision_evidence;
 pub mod logistic;
 pub mod real_score;
 

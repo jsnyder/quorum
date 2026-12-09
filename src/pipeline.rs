@@ -283,6 +283,9 @@ pub struct PipelineConfig {
     /// `judge_enabled` is true, an `OpenAiJudge` is constructed per file.
     /// When `None`, judge runs in cache-only mode (existing behavior).
     pub judge_client: Option<std::sync::Arc<crate::llm_client::OpenAiClient>>,
+    /// #748 slice 3: client for decision-model calls; used only when the
+    /// calibrator model carries a fitted decision stacker.
+    pub decision_client: Option<std::sync::Arc<crate::llm_client::OpenAiClient>>,
     /// Files the judge must not be sent, by path and source (#632: a file a
     /// repository scope keeps from the model is kept from the judge too).
     /// Checked here rather than at each caller so no path can forget it.
@@ -324,6 +327,7 @@ impl Default for PipelineConfig {
             judge_enabled: false,
             judge_model: "gpt-4.1-mini".into(),
             judge_client: None,
+            decision_client: None,
             judge_skip: None,
             user_rules_dir: None,
             judge_cache_path: None,
@@ -1047,8 +1051,13 @@ pub async fn review_file(
         classify_findings_for_file(&mut merged, file_path, diff_ranges);
     }
 
-    let (final_findings, suppressed_count) =
-        calibrate_findings(merged, pipeline_config, &file_str, local_index.as_mut());
+    let (final_findings, suppressed_count) = calibrate_findings(
+        merged,
+        pipeline_config,
+        &file_str,
+        source,
+        local_index.as_mut(),
+    );
 
     let mut final_findings = final_findings;
     for f in &mut final_findings {
@@ -1075,6 +1084,7 @@ pub fn calibrate_findings(
     merged: Vec<Finding>,
     pipeline_config: &PipelineConfig,
     file_str: &str,
+    source: &str,
     local_index: Option<&mut crate::feedback_index::FeedbackIndex>,
 ) -> (Vec<Finding>, usize) {
     // Calibrate using feedback precedent (prefer FeedbackIndex for semantic matching)
@@ -1083,7 +1093,8 @@ pub fn calibrate_findings(
     if pipeline_config.calibrate && has_feedback {
         let _span = tracing::info_span!("phase.calibrate", file = %file_str).entered();
         let cal_t0 = std::time::Instant::now();
-        let config = pipeline_config.calibrator_config.clone();
+        let mut config = pipeline_config.calibrator_config.clone();
+        config.decision_probs = decision_probabilities(&merged, pipeline_config, file_str, source);
 
         // Use shared FeedbackIndex (parallel mode) or local index for calibration
         let cal_result = if let Some(ref shared) = pipeline_config.feedback_index {
@@ -1128,6 +1139,99 @@ pub fn calibrate_findings(
     }
 }
 
+/// #748 slice 3: decision-model P(real) for each non-security finding,
+/// given the rule/category history and the most similar earlier verdicts.
+/// Empty unless the calibrator model has a fitted stacker and a client is
+/// configured, the calibrator is enabled, and the repository does not keep
+/// this file from the model (the same `judge_skip` predicate, #632). Calls
+/// share the review's `--parallel` semaphore (4 at a time without one). A
+/// failed call leaves that finding to P(real) alone.
+fn decision_probabilities(
+    findings: &[Finding],
+    pipeline_config: &PipelineConfig,
+    file_str: &str,
+    source: &str,
+) -> std::collections::HashMap<String, f64> {
+    let mut out = std::collections::HashMap::new();
+    let stacker = pipeline_config
+        .calibrator_config
+        .model
+        .as_ref()
+        .and_then(|m| m.real_score.as_ref())
+        .and_then(|r| r.decision.as_ref());
+    let (Some(stacker), Some(client)) = (stacker, pipeline_config.decision_client.as_ref()) else {
+        return out;
+    };
+    if calibrator::calibrator_disabled(&pipeline_config.calibrator_config)
+        || pipeline_config
+            .judge_skip
+            .as_ref()
+            .is_some_and(|skip| skip(Path::new(file_str), source))
+    {
+        return out;
+    }
+    let earlier: Vec<&crate::feedback::FeedbackEntry> = pipeline_config.feedback.iter().collect();
+    let jobs: Vec<(String, String)> = findings
+        .iter()
+        .filter(|f| f.category != crate::category::Category::Security)
+        .map(|f| {
+            let precedents = calibrator::top_precedents(
+                f,
+                &pipeline_config.feedback,
+                quorum::decision_evidence::CANDIDATES,
+            );
+            let input = quorum::real_score::input_from_finding(f, file_str);
+            (
+                f.id.clone(),
+                quorum::decision_evidence::evidence(&input, &earlier, &precedents),
+            )
+        })
+        .collect();
+    if jobs.is_empty() {
+        return out;
+    }
+    let model = stacker.model.clone();
+    let limit = pipeline_config
+        .semaphore
+        .clone()
+        .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)));
+    let (results, lost) = crate::llm_client::block_on_async(async {
+        let mut set = tokio::task::JoinSet::new();
+        for (id, input) in jobs {
+            let (client, model, limit) = (client.clone(), model.clone(), limit.clone());
+            set.spawn(async move {
+                let _permit = limit.acquire_owned().await;
+                let p = client
+                    .decide(&model, &input, quorum::decision_evidence::QUESTION)
+                    .await;
+                (id, p)
+            });
+        }
+        let (mut done, mut lost) = (Vec::new(), 0usize);
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok(r) => done.push(r),
+                Err(_) => lost += 1,
+            }
+        }
+        (done, lost)
+    });
+    let mut failed = lost;
+    for (id, p) in results {
+        match p {
+            Ok(p) => {
+                out.insert(id, p);
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    if failed > 0 {
+        // No error text: it can carry response bodies (see redact::for_log).
+        tracing::warn!(failed, file = %file_str, "decision model unavailable for some findings; using P(real) alone");
+    }
+    out
+}
+
 /// [`calibrate_findings`] for findings whose confidence is already final
 /// (the integrator's fused value on the axes route, #693): the calibrator's
 /// decision scales it instead of `compute_confidence` recomputing it.
@@ -1135,8 +1239,10 @@ pub fn calibrate_integrated_findings(
     findings: Vec<Finding>,
     pipeline_config: &PipelineConfig,
     file_str: &str,
+    source: &str,
 ) -> (Vec<Finding>, usize) {
-    let (mut kept, suppressed) = calibrate_findings(findings, pipeline_config, file_str, None);
+    let (mut kept, suppressed) =
+        calibrate_findings(findings, pipeline_config, file_str, source, None);
     for f in &mut kept {
         f.apply_calibration_to_confidence();
     }

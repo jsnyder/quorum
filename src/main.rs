@@ -3185,6 +3185,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             })
             .unwrap_or_else(|| crate::cli::DEFAULT_JUDGE_MODEL.to_string()),
         judge_client: llm_client.clone(),
+        decision_client: llm_client.clone(),
         // #716/#558: state paths come from the one resolved state dir, so
         // QUORUM_HOME relocates user rules and the judge cache along with
         // feedback and the review store.
@@ -3622,6 +3623,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 int_findings,
                                 &pipeline_cfg,
                                 &file_str,
+                                &source,
                             );
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
@@ -3954,7 +3956,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
                                 let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
+                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source);
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -6064,6 +6066,171 @@ fn prior_thresholds(
 }
 
 /// CLI entry point for `quorum calibrate`.
+/// Rows (p, is_real) -> AUC; 0.5 when one class is missing.
+fn auc_of(rows: &[(f64, bool)]) -> f64 {
+    let (pos, neg): (Vec<f64>, Vec<f64>) = (
+        rows.iter().filter(|r| r.1).map(|r| r.0).collect(),
+        rows.iter().filter(|r| !r.1).map(|r| r.0).collect(),
+    );
+    if pos.is_empty() || neg.is_empty() {
+        return 0.5;
+    }
+    let wins: f64 = pos
+        .iter()
+        .flat_map(|p| {
+            neg.iter().map(move |n| {
+                if p > n {
+                    1.0
+                } else if p == n {
+                    0.5
+                } else {
+                    0.0
+                }
+            })
+        })
+        .sum();
+    wins / (pos.len() * neg.len()) as f64
+}
+
+/// #748 slice 3. Sample the most recent 200 real and 200 false verdicts,
+/// score each with a P(real) model trained only on verdicts older than the
+/// sample, ask the decision model about each with evidence from verdicts
+/// before it, and fit the stacker. Returns (stacker, failed calls, AUC of
+/// P(real), AUC combined) on the fit sample.
+fn fit_decision_stacker(
+    entries: &[quorum::feedback::FeedbackEntry],
+    model: &str,
+) -> anyhow::Result<Option<(quorum::decision_evidence::DecisionStacker, usize, f64, f64)>> {
+    use quorum::feedback::Verdict;
+    const PER_CLASS: usize = 200;
+    let label = |e: &quorum::feedback::FeedbackEntry| match e.verdict {
+        Verdict::Tp | Verdict::Wontfix => Some(true),
+        Verdict::Fp if !matches!(e.fp_kind, Some(quorum::feedback::FpKind::OutOfScope { .. })) => {
+            Some(false)
+        }
+        _ => None,
+    };
+    let mut rows: Vec<quorum::feedback::FeedbackEntry> = entries
+        .iter()
+        .filter(|e| label(e).is_some())
+        .cloned()
+        .collect();
+    rows.sort_by_key(|e| e.timestamp);
+    // At most half of each class, so the base model always keeps older
+    // verdicts of both kinds to train on (quorum CI on #751).
+    let total_real = rows.iter().filter(|e| label(e) == Some(true)).count();
+    let per_class = PER_CLASS
+        .min(total_real / 2)
+        .min((rows.len() - total_real) / 2);
+
+    let (mut n_real, mut n_false, mut sample) = (0, 0, Vec::new());
+    for i in (0..rows.len()).rev() {
+        let take = match label(&rows[i]) {
+            Some(true) if n_real < per_class => {
+                n_real += 1;
+                true
+            }
+            Some(false) if n_false < per_class => {
+                n_false += 1;
+                true
+            }
+            _ => false,
+        };
+        if take {
+            sample.push(i);
+        }
+        if n_real == per_class && n_false == per_class {
+            break;
+        }
+    }
+    // Too small to fit: return before any paid call (codex on #751).
+    if sample.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
+        return Ok(None);
+    }
+    let Some(&cutoff) = sample.iter().min() else {
+        return Ok(None);
+    };
+    let Some(base) = quorum::real_score::train(&rows[..cutoff], "decision-fit") else {
+        return Ok(None);
+    };
+
+    let cfg = Config::load(&EnvConfigSource)?;
+    let client = std::sync::Arc::new(llm_client::OpenAiClient::new(
+        &cfg.base_url,
+        cfg.require_api_key()?,
+    )?);
+    let jobs: Vec<(String, f64, bool)> = sample
+        .iter()
+        .map(|&i| {
+            let e = &rows[i];
+            let finding = quorum::finding::FindingBuilder::new()
+                .title(&e.finding_title)
+                .category(e.finding_category.clone().into())
+                .build();
+            let earlier: Vec<&quorum::feedback::FeedbackEntry> = rows[..i].iter().collect();
+            let precedents = quorum::calibrator::top_precedents(
+                &finding,
+                &rows[..i],
+                quorum::decision_evidence::CANDIDATES,
+            );
+            let input = quorum::real_score::input_from_entry(e);
+            (
+                quorum::decision_evidence::evidence(&input, &earlier, &precedents),
+                base.score(&input),
+                label(e).unwrap_or(false),
+            )
+        })
+        .collect();
+
+    let model_name = model.to_string();
+    let answers: (Vec<(f64, Option<f64>, bool)>, usize) = llm_client::block_on_async(async move {
+        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+        let mut set = tokio::task::JoinSet::new();
+        for (input, p_real, y) in jobs {
+            let (client, model, limit) = (client.clone(), model_name.clone(), limit.clone());
+            set.spawn(async move {
+                let _permit = limit.acquire_owned().await;
+                let p = client
+                    .decide(&model, &input, quorum::decision_evidence::QUESTION)
+                    .await
+                    .ok();
+                (p_real, p, y)
+            });
+        }
+        let (mut out, mut lost) = (Vec::new(), 0usize);
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok(r) => out.push(r),
+                Err(_) => lost += 1,
+            }
+        }
+        (out, lost)
+    });
+    let (answers, lost) = answers;
+    let failed = lost + answers.iter().filter(|a| a.1.is_none()).count();
+    let fit_rows: Vec<(f64, f64, bool)> = answers
+        .iter()
+        .filter_map(|&(r, d, y)| d.map(|d| (r, d, y)))
+        .collect();
+    let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
+        if failed > 0 {
+            anyhow::bail!(
+                "{failed} of {} /decisions calls failed; check the endpoint and the model name",
+                failed + fit_rows.len()
+            );
+        }
+        return Ok(None);
+    };
+    let auc_real = auc_of(&fit_rows.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>());
+    let auc_combined = auc_of(
+        &fit_rows
+            .iter()
+            .map(|r| (st.combine(r.0, r.1), r.2))
+            .collect::<Vec<_>>(),
+    );
+    Ok(Some((st, failed, auc_real, auc_combined)))
+}
+
 fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     if let Err(e) = opts.validate() {
         eprintln!("error: {e}");
@@ -6204,6 +6371,26 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             .filter_map(|v| serde_json::from_value(v.clone()).ok())
             .collect();
         m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
+        if let (Some(dm), Some(rs)) = (opts.decision_model.as_deref(), m.real_score.as_mut()) {
+            match fit_decision_stacker(&entries, dm) {
+                Ok(Some((st, failed, auc_real, auc_combined))) => {
+                    eprintln!(
+                        "Decision stacker ({dm}): fitted on {} verdicts ({failed} calls failed); \
+                         fit-sample AUC {auc_real:.3} with P(real) alone, {auc_combined:.3} combined",
+                        st.n_samples
+                    );
+                    rs.decision = Some(st);
+                }
+                Ok(None) => eprintln!(
+                    "Decision stacker ({dm}): not fitted (needs {} older verdicts plus a recent sample)",
+                    quorum::real_score::MIN_SAMPLES
+                ),
+                Err(e) => {
+                    eprintln!("error: decision stacker: {e}");
+                    return 3;
+                }
+            }
+        }
         // Keep what is deployed when this run cannot replace it: the old
         // logistic stays in shadow, and a failed retrain (too few verdicts)
         // must not drop a working real_score.
@@ -6211,7 +6398,19 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             &qhome.join("calibrator_model.toml").to_string_lossy(),
         );
         if let Some(mut prior) = prior {
-            let real_score = m.real_score.take().or(prior.real_score.take());
+            let prior_stacker = prior.real_score.as_ref().and_then(|r| r.decision.clone());
+            let mut real_score = m.real_score.take().or(prior.real_score.take());
+            // Fitting a stacker costs paid calls: a run that fits none keeps
+            // the deployed one rather than switching the feature off.
+            if let (Some(rs), Some(st)) = (real_score.as_mut(), prior_stacker)
+                && rs.decision.is_none()
+            {
+                eprintln!(
+                    "Real score: kept the decision stacker for {} ({} verdicts); refit with --decision-model",
+                    st.model, st.n_samples
+                );
+                rs.decision = Some(st);
+            }
             // The deployed logistic reads the maps it was trained with
             // (word_lor, rates, global prior); keep that state whole rather
             // than pairing its coefficients with fresh maps (CodeRabbit on #749).
