@@ -150,3 +150,94 @@ fn replies_become_verdicts_once() {
     );
     assert_eq!(rows(home.path()).len(), 2);
 }
+
+/// One answered quorum comment, served by a fresh mock; returns the server.
+fn one_verdict_server(rt: &tokio::runtime::Runtime) -> MockServer {
+    let comments = serde_json::json!([
+        comment(
+            1,
+            None,
+            &inline("0000000000000001", "Off-by-one in window"),
+            "github-actions[bot]",
+            "NONE"
+        ),
+        comment(2, Some(1), "tp: fixed", "maintainer", "OWNER"),
+    ]);
+    rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widget/pulls/7/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/widget/collaborators/maintainer/permission",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"permission": "admin"})),
+            )
+            .mount(&server)
+            .await;
+        server
+    })
+}
+
+fn pull_with_base(home: &std::path::Path, base: &str) -> std::process::Output {
+    support::quorum(home)
+        .env("GITHUB_TOKEN", "ghp-not-a-real-token")
+        .env("QUORUM_GITHUB_API_BASE", base)
+        .args(["feedback", "--pull", "acme/widget#7"])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn torn_ledger_tail_does_not_swallow_the_next_entry() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = one_verdict_server(&rt);
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".quorum")).unwrap();
+    // A crash mid-append leaves a partial row with no newline.
+    std::fs::write(
+        home.path().join(".quorum/feedback_pulled.jsonl"),
+        "{\"repo\":\"acme/widget\",\"pr\":3,\"comm",
+    )
+    .unwrap();
+    assert!(pull_with_base(home.path(), &server.uri()).status.success());
+    assert!(pull_with_base(home.path(), &server.uri()).status.success());
+    assert_eq!(rows(home.path()).len(), 1, "verdict recorded twice");
+}
+
+#[test]
+fn rejected_api_base_does_not_echo_credentials() {
+    let home = tempfile::tempdir().unwrap();
+    let out = pull_with_base(home.path(), "https://user:s3cr3t-pw@example.com");
+    assert_eq!(out.status.code(), Some(3));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("s3cr3t-pw"), "{err}");
+}
+
+#[test]
+fn redirect_to_a_disallowed_base_is_not_followed() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let target = one_verdict_server(&rt);
+    // Loopback http is allowed, but not with credentials in the URL.
+    let bad = target.uri().replace("http://", "http://u:p@");
+    let front = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(301).insert_header(
+                "location",
+                format!("{bad}/repos/acme/widget/pulls/7/comments").as_str(),
+            ))
+            .mount(&s)
+            .await;
+        s
+    });
+    let home = tempfile::tempdir().unwrap();
+    let out = pull_with_base(home.path(), &front.uri());
+    assert_eq!(rows(home.path()).len(), 0, "followed the redirect");
+    assert_eq!(out.status.code(), Some(3));
+}

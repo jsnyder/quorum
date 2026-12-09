@@ -5284,16 +5284,26 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     // ponytail: read here only; `report` still uses the default base.
     let api_base = match std::env::var("QUORUM_GITHUB_API_BASE") {
         Ok(b) if feedback_pull::api_base_allowed(&b) => Some(b),
-        Ok(b) => {
+        Ok(_) => {
+            // Not echoed: a rejected URL may carry credentials.
             eprintln!(
-                "Error: QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials: {b:?}"
+                "Error: QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials"
             );
             return 3;
         }
         Err(_) => None,
     };
     let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(3))
+        // Every hop must pass the same policy as the base (CodeRabbit on #744).
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() >= 3 {
+                a.error("too many redirects")
+            } else if feedback_pull::api_base_allowed(a.url().as_str()) {
+                a.follow()
+            } else {
+                a.stop()
+            }
+        }))
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(60))
         .build()
@@ -5385,6 +5395,9 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     let already = comments.iter().filter(|c| ingested.contains(&c.id)).count();
     let feedback_path = home.join("feedback.jsonl");
     let mut recorded = 0;
+    // A crash mid-append leaves a row with no newline; start on a fresh line
+    // so the next entry is not glued to it and lost (CodeRabbit on #744).
+    let mut torn_tail = !ledger_text.is_empty() && !ledger_text.ends_with('\n');
     for p in &planned {
         // Ledger first: if recording then fails, the verdict is lost and can
         // be recorded by hand; the other order could record it twice, and
@@ -5394,7 +5407,14 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             .create(true)
             .append(true)
             .open(&ledger_path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()))
+            .and_then(|mut f| {
+                let lead = if std::mem::take(&mut torn_tail) {
+                    "\n"
+                } else {
+                    ""
+                };
+                std::io::Write::write_all(&mut f, format!("{lead}{line}\n").as_bytes())
+            })
         {
             eprintln!("Error: could not update {}: {e}", ledger_path.display());
             return 3;
