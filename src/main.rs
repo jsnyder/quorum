@@ -3251,6 +3251,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let mut all_review_findings: Vec<github_report::ReviewFinding> = Vec::new();
     let mut file_results: Vec<pipeline::FileReviewResult> = Vec::new();
     let mut had_errors = false;
+    // #753: `path: reason` for every file that failed, for _meta.incomplete
+    // and the PR review (fail fast: a partial review must say so).
+    let mut failed_files: Vec<String> = Vec::new();
     // Shared across the sequential and parallel review paths; folded into the
     // exit status so a review whose skill axes all failed cannot exit 0.
     let skill_cells_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3338,6 +3341,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             if !file_path.exists() {
                 eprintln!("Error: File not found: {}", file_path.display());
                 had_errors = true;
+                failed_files.push(format!("{}: file not found", file_path.display()));
                 continue;
             }
 
@@ -3348,6 +3352,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 Err(e) => {
                     eprintln!("Error: Could not read {}: {}", file_path.display(), e);
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                     continue;
                 }
             };
@@ -3619,12 +3628,30 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // pipeline gives its own findings (classified first: in_diff is a
                         // calibrator input).
                         let (int_findings, cal_suppressed) =
-                            pipeline::calibrate_integrated_findings(
+                            match pipeline::calibrate_integrated_findings(
                                 int_findings,
                                 &pipeline_cfg,
                                 &file_str,
                                 &source,
-                            );
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    // Fail fast (decision-model errors and the like): the file is
+                                    // reported as failed and the run exits 3.
+                                    progress.clear_line();
+                                    eprintln!(
+                                        "Error: Review failed for {}: {e}",
+                                        file_path.display()
+                                    );
+                                    had_errors = true;
+                                    failed_files.push(format!(
+                                        "{}: {}",
+                                        file_path.display(),
+                                        quorum::redact::for_log(&e.to_string(), 200)
+                                    ));
+                                    continue;
+                                }
+                            };
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -3670,6 +3697,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     progress.clear_line();
                     eprintln!("Error: Review failed for {}: {}", file_path.display(), e);
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                 }
             }
         }
@@ -3955,8 +3987,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // #693: axes findings get the same feedback calibration the
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
-                                let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source);
+                                let (int_findings, cal_suppressed) = match pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source) {
+                                    Ok(v) => v,
+                                    Err(e) => return (idx, Err(e)),
+                                };
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -3978,7 +4012,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     Err(e) => (idx, Err(e)),
                 }
             });
-            handles.push(handle);
+            handles.push((idx, handle));
         }
 
         // Collect results in file order
@@ -3987,7 +4021,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             Vec<(crate::finding::Finding, suppress::SuppressionRule)>,
         );
         let mut indexed_results: Vec<Option<ParResult>> = vec![None; opts.files.len()];
-        for handle in handles {
+        for (task_idx, handle) in handles {
             match handle.await {
                 Ok((idx, Ok(result))) => {
                     indexed_results[idx] = Some(result);
@@ -3999,10 +4033,19 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         e
                     );
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: {}",
+                        opts.files[idx].display(),
+                        quorum::redact::for_log(&e.to_string(), 200)
+                    ));
                 }
                 Err(e) => {
                     eprintln!("Error: Task panicked: {}", e);
                     had_errors = true;
+                    failed_files.push(format!(
+                        "{}: review task panicked: {e}",
+                        opts.files[task_idx].display()
+                    ));
                 }
             }
         }
@@ -4061,6 +4104,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             cells
         },
         scope_excluded: repo_scopes.excluded(),
+        files_failed: failed_files.clone(),
     };
 
     // Aggregated end-of-run summary (one line, always printed to stderr).
@@ -4424,23 +4468,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         }
     }
 
-    // If all files had errors and no findings, exit with tool error
-    if had_errors && all_findings.is_empty() {
-        if use_json {
-            // Still the meta-bearing payload: a hard error plus failed axes
-            // must not hand `quorum report` a bare `[]` that posts as clean.
-            match output::format_json_grouped_with_meta(
-                &file_results,
-                &enabled_linters,
-                &linter_hints,
-                Some(&review_incomplete),
-            ) {
-                Ok(json) => println!("{json}"),
-                Err(_) => println!("[]"),
-            }
-        }
-        return 3;
-    }
+    // A failed file exits 3 through `floor_incomplete` below, after the
+    // output and the PR post, so a run where every file failed still tells the
+    // PR (codex on #753); an early return here used to skip the post.
 
     if use_json {
         match output::format_json_grouped_with_meta(
@@ -4468,7 +4498,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // LLM failures to a tool error. Applied before the GitHub branch too,
     // which used to return the unfloored code.
     let floor_incomplete = |code: i32| {
-        if review_incomplete.axes_failed > 0 {
+        // #753, fail fast: a file that failed to review is a tool error,
+        // whatever the other files found.
+        if had_errors {
+            3
+        } else if review_incomplete.axes_failed > 0 {
             code.max(1)
         } else {
             code
@@ -4565,8 +4599,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             version,
             run_id,
             commit_sha,
-            incomplete: Some(review_incomplete.clone())
-                .filter(|i| i.axes_failed > 0 || !i.scope_excluded.is_empty()),
+            incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
             api_base_url: None,
             bot_login: ctx.bot_login,
         };
@@ -6183,7 +6216,9 @@ fn fit_decision_stacker(
         .collect();
 
     let model_name = model.to_string();
-    let answers: (Vec<(f64, Option<f64>, bool)>, usize) = llm_client::block_on_async(async move {
+    // (P(real), the decision or its error, label) per call; tasks lost.
+    type Answers = (Vec<(f64, Result<f64, String>, bool)>, usize);
+    let answers: Answers = llm_client::block_on_async(async move {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
         let mut set = tokio::task::JoinSet::new();
         for (input, p_real, y) in jobs {
@@ -6193,7 +6228,8 @@ fn fit_decision_stacker(
                 let p = client
                     .decide(&model, &input, quorum::decision_evidence::QUESTION)
                     .await
-                    .ok();
+                    // The error can carry a response body: redact::for_log only.
+                    .map_err(|e| quorum::redact::for_log(&e.to_string(), 300));
                 (p_real, p, y)
             });
         }
@@ -6207,16 +6243,18 @@ fn fit_decision_stacker(
         (out, lost)
     });
     let (answers, lost) = answers;
-    let failed = lost + answers.iter().filter(|a| a.1.is_none()).count();
+    let failed = lost + answers.iter().filter(|a| a.1.is_err()).count();
+    let first_error = answers.iter().find_map(|a| a.1.as_ref().err().cloned());
     let fit_rows: Vec<(f64, f64, bool)> = answers
         .iter()
-        .filter_map(|&(r, d, y)| d.map(|d| (r, d, y)))
+        .filter_map(|(r, d, y)| d.as_ref().ok().map(|d| (*r, *d, *y)))
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
         if failed > 0 {
             anyhow::bail!(
-                "{failed} of {} /decisions calls failed; check the endpoint and the model name",
-                failed + fit_rows.len()
+                "{failed} of {} /decisions calls failed; check the endpoint and the model name. First error: {}",
+                failed + fit_rows.len(),
+                first_error.as_deref().unwrap_or("task failed")
             );
         }
         return Ok(None);

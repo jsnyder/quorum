@@ -283,7 +283,7 @@ pub fn format_json_grouped_with_meta(
 ) -> anyhow::Result<String> {
     use serde_json::{Value, json};
     let mut out: Vec<Value> = Vec::new();
-    let incomplete = incomplete.filter(|i| i.axes_failed > 0 || !i.scope_excluded.is_empty());
+    let incomplete = incomplete.filter(|i| i.reportable());
     if !enabled.is_empty() || !hints.is_empty() || incomplete.is_some() {
         let enabled_names: Vec<&str> = enabled.iter().map(|k| k.name()).collect();
         let unconfigured: Vec<Value> = hints

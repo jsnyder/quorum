@@ -316,6 +316,26 @@ pub fn render_review_body(
         write_capped_list(&mut out, i.cells.iter().cloned());
     }
 
+    // #753: files whose review failed. The run exited 3; the review says so.
+    if let Some(i) = incomplete.filter(|i| !i.files_failed.is_empty()) {
+        writeln!(
+            out,
+            "**Review failed:** {} file(s) could not be reviewed; their findings are missing from this review.\n",
+            i.files_failed.len()
+        )
+        .unwrap();
+        write_capped_list(
+            &mut out,
+            i.files_failed.iter().map(|p| {
+                let literal: String = p
+                    .chars()
+                    .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
+                    .collect();
+                format!("`{literal}`")
+            }),
+        );
+    }
+
     // #632: files the repository's own `.quorum/review.toml` kept from the
     // model. On a fork PR that file is the contributor's, so the review
     // itself says which files it did not read, ahead of the counts.
@@ -359,7 +379,9 @@ pub fn render_review_body(
     };
 
     if total == 0 {
-        if incomplete.is_some_and(|i| i.axes_failed > 0) {
+        if incomplete.is_some_and(|i| !i.files_failed.is_empty()) {
+            writeln!(out, "No findings from the files that were reviewed.\n").unwrap();
+        } else if incomplete.is_some_and(|i| i.axes_failed > 0) {
             writeln!(out, "No findings from the axes that completed.\n").unwrap();
         } else if carried == 0 {
             writeln!(out, "No findings.\n").unwrap();
@@ -1410,6 +1432,30 @@ mod tests {
             "must not read as clean:\n{body}"
         );
         assert!(body.contains("No findings from the axes that completed."));
+    }
+
+    /// #753: a file whose review failed is named in the review itself, so a
+    /// partial review cannot read as a complete one.
+    #[test]
+    fn review_body_names_files_that_failed() {
+        let inc = crate::finding::ReviewIncomplete {
+            files_failed: vec!["src/a.rs: decision model luna: 3 of 3 calls failed".into()],
+            ..Default::default()
+        };
+        let body = render_review_body(
+            "<!-- quorum-review-marker:v1 -->",
+            &[],
+            &[],
+            "0.35.0",
+            Some(&inc),
+            0,
+        );
+        assert!(body.contains("**Review failed:** 1 file(s)"), "{body}");
+        assert!(body.contains("src/a.rs"), "{body}");
+        assert!(
+            !body.contains("No findings."),
+            "a failed review must not read as clean:\n{body}"
+        );
     }
 
     /// #632: files the repository's config kept from the model are named

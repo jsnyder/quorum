@@ -120,6 +120,18 @@ pub struct ReviewIncomplete {
     /// review did not do, which a reader of the JSON or the PR must see.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_excluded: Vec<String>,
+    /// Files whose review failed (#753, fail fast): `path: reason`. The run
+    /// exits 3, and the JSON and the PR review name them, so a partial
+    /// review cannot read as a complete one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_failed: Vec<String>,
+}
+
+impl ReviewIncomplete {
+    /// Anything a reader of the JSON or the PR must be told.
+    pub fn reportable(&self) -> bool {
+        self.axes_failed > 0 || !self.scope_excluded.is_empty() || !self.files_failed.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

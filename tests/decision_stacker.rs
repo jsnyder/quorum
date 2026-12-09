@@ -150,7 +150,7 @@ threshold = 0.5
 "#;
 
 /// Review time: the decision model's answer decides through the stacker,
-/// and when the endpoint fails the finding falls back to P(real) alone.
+/// and an endpoint failure fails the review (fail fast).
 fn axes_unwrap_findings(decision_status: u16) -> usize {
     let (n, calls) = review_with(decision_status, RUST_SUBJECT, &|_, cmd| {
         cmd.args(["--axes", "correctness"]);
@@ -227,16 +227,24 @@ fn review_with(
     let out = cmd.arg(&subject).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
-    // Files left with no findings are omitted from the JSON; the summary
-    // line proves the review ran.
-    assert!(stderr.contains("Reviewed 1 file(s)"), "{stderr}");
     let calls = rt
         .block_on(server.received_requests())
         .unwrap()
         .iter()
         .filter(|r| r.url.path() == "/decisions")
         .count();
+    if decision_status != 200 {
+        // Fail fast: a deployed stacker whose calls fail fails the review,
+        // with the provider's reason and the way out (no silent fallback).
+        assert_eq!(out.status.code(), Some(3), "{stderr}");
+        assert!(stderr.contains("Decision API Error (404)"), "{stderr}");
+        assert!(stderr.contains("[real_score.decision]"), "{stderr}");
+        return (0, calls);
+    }
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    // Files left with no findings are omitted from the JSON; the summary
+    // line proves the review ran.
+    assert!(stderr.contains("Reviewed 1 file(s)"), "{stderr}");
     let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     let n = v
         .as_array()
@@ -258,12 +266,12 @@ fn decision_model_answer_decides_at_review_time() {
 }
 
 #[test]
-fn failed_decision_call_falls_back_to_real_score() {
-    assert_eq!(
-        axes_unwrap_findings(404),
-        1,
-        "P(real) = sigmoid(3) keeps it"
-    );
+fn failed_decision_call_fails_the_review() {
+    // review_with asserts exit 3 and the error text for a non-200 status.
+    let (_, calls) = review_with(404, RUST_SUBJECT, &|_, cmd| {
+        cmd.args(["--axes", "correctness"]);
+    });
+    assert!(calls > 0, "the decision model was never asked");
 }
 
 /// A file the repository keeps from the model is not sent to the decision
@@ -313,7 +321,9 @@ fn calibrate_reports_failed_decision_calls() {
         let s = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/decisions"))
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!(
+                {"error": {"message": "The model `luna-test` does not exist or you do not have access to it."}}
+            )))
             .mount(&s)
             .await;
         s
@@ -329,6 +339,11 @@ fn calibrate_reports_failed_decision_calls() {
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(
         stderr.contains("400 of 400 /decisions calls failed"),
+        "{stderr}"
+    );
+    // The provider's reason reaches the operator (the model name or access).
+    assert!(
+        stderr.contains("404") && stderr.contains("does not exist"),
         "{stderr}"
     );
 }
