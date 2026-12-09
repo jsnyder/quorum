@@ -72,15 +72,18 @@ fn replies_become_verdicts_once() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
         let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/repos/acme/widget/pulls/7/comments"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(comments))
-            .mount(&server)
-            .await;
+        // GitHub names are case-insensitive: the same PR under two spellings.
+        for repo in ["acme/widget", "ACME/Widget"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/{repo}/pulls/7/comments")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(comments.clone()))
+                .mount(&server)
+                .await;
+        }
         for (login, perm) in [("maintainer", "admin"), ("reader", "read")] {
             Mock::given(method("GET"))
-                .and(path(format!(
-                    "/repos/acme/widget/collaborators/{login}/permission"
+                .and(wiremock::matchers::path_regex(format!(
+                    "(?i)^/repos/acme/widget/collaborators/{login}/permission$"
                 )))
                 .respond_with(
                     ResponseTemplate::new(200)
@@ -92,14 +95,15 @@ fn replies_become_verdicts_once() {
         server
     });
     let home = tempfile::tempdir().unwrap();
-    let pull = || {
+    let pull_as = |spec: &str| {
         support::quorum(home.path())
             .env("GITHUB_TOKEN", "ghp-not-a-real-token")
             .env("QUORUM_GITHUB_API_BASE", server.uri())
-            .args(["feedback", "--pull", "acme/widget#7"])
+            .args(["feedback", "--pull", spec])
             .output()
             .unwrap()
     };
+    let pull = || pull_as("acme/widget#7");
 
     let out = pull();
     assert!(
@@ -130,5 +134,13 @@ fn replies_become_verdicts_once() {
     // A second pull records nothing: rows cannot be retracted (#514).
     let out = pull();
     assert!(out.status.success());
+    assert_eq!(rows(home.path()).len(), 2);
+    // ...nor does the same repository spelled differently.
+    let out = pull_as("ACME/Widget#7");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(rows(home.path()).len(), 2);
 }

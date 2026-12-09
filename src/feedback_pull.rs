@@ -150,25 +150,59 @@ fn trusted(association: &str) -> bool {
     matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
 }
 
+/// Whether `QUORUM_GITHUB_API_BASE` may receive the GitHub token: https to
+/// any host, or plain http only to a loopback host, and never with
+/// credentials in the URL. Parsed, not prefix-matched:
+/// `http://localhost:80@evil.example` has host `evil.example`.
+pub fn api_base_allowed(base: &str) -> bool {
+    let Ok(u) = url::Url::parse(base) else {
+        return false;
+    };
+    if !u.username().is_empty() || u.password().is_some() {
+        return false;
+    }
+    match u.scheme() {
+        "https" => u.host().is_some(),
+        "http" => {
+            matches!(
+                u.host(),
+                Some(url::Host::Domain("localhost"))
+                    | Some(url::Host::Ipv4(_))
+                    | Some(url::Host::Ipv6(_))
+            ) && match u.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
 /// The inline marker is public, so a lookalike comment proves nothing. A
 /// finding comment counts only when CI's bot posted it, or someone who can
 /// push did (`quorum review --github-pr` run locally).
-fn posted_by_quorum(c: &ReviewComment) -> bool {
-    c.author_login == "github-actions[bot]" || trusted(&c.author_association)
+fn posted_by_quorum(c: &ReviewComment, writers: &HashSet<String>) -> bool {
+    c.author_login == "github-actions[bot]"
+        || (trusted(&c.author_association) && writers.contains(&c.author_login))
 }
 
-/// Logins whose push access must be confirmed before `plan` can use their
-/// replies: trusted-association repliers on comments that look like ours.
+/// Logins whose push access must be confirmed before `plan` can use them:
+/// trusted-association authors of comments that look like ours (other than
+/// the bot) and of replies to them. The association alone does not prove
+/// write access, for parents or replies (CodeRabbit on #744).
 pub fn candidate_repliers(comments: &[ReviewComment]) -> HashSet<String> {
+    let ours = |id: u64| {
+        comments
+            .iter()
+            .any(|q| q.id == id && parse_inline(&q.body).is_some())
+    };
     comments
         .iter()
-        .filter(|c| trusted(&c.author_association))
-        .filter(|c| {
-            c.in_reply_to_id.is_some_and(|p| {
-                comments
-                    .iter()
-                    .any(|q| q.id == p && parse_inline(&q.body).is_some())
-            })
+        .filter(|c| trusted(&c.author_association) && c.author_login != "github-actions[bot]")
+        .filter(|c| match c.in_reply_to_id {
+            Some(p) => ours(p),
+            None => parse_inline(&c.body).is_some(),
         })
         .map(|c| c.author_login.clone())
         .collect()
@@ -186,7 +220,7 @@ pub fn plan(
     for parent in comments {
         if parent.in_reply_to_id.is_some()
             || ingested.contains(&parent.id)
-            || !posted_by_quorum(parent)
+            || !posted_by_quorum(parent, writers)
         {
             continue;
         }
@@ -254,6 +288,30 @@ mod tests {
     }
 
     #[test]
+    fn api_base_must_be_https_or_loopback_http() {
+        for ok in [
+            "https://api.github.com",
+            "https://ghe.example/api/v3",
+            "http://127.0.0.1:8080",
+            "http://localhost:9000",
+            "http://[::1]:80",
+        ] {
+            assert!(api_base_allowed(ok), "{ok}");
+        }
+        for no in [
+            "http://localhost:80@evil.example",
+            "http://127.0.0.1:1@evil.example/",
+            "http://evil.example",
+            "http://10.0.0.5:80",
+            "https://user:pw@api.github.com",
+            "ftp://127.0.0.1",
+            "not a url",
+        ] {
+            assert!(!api_base_allowed(no), "{no}");
+        }
+    }
+
+    #[test]
     fn reply_grammar() {
         let v = parse_reply("tp").unwrap();
         assert_eq!((v.verdict, v.fp_kind), ("tp", None));
@@ -307,6 +365,12 @@ mod tests {
                 ..c(10, None, INLINE, "CONTRIBUTOR")
             },
             c(11, Some(10), "fp: planted", "OWNER"),
+            // A read-only MEMBER posting a lookalike: association is not push access.
+            ReviewComment {
+                author_login: "reader".into(),
+                ..c(12, None, INLINE, "MEMBER")
+            },
+            c(13, Some(12), "fp: planted too", "OWNER"),
         ];
         let writers = HashSet::from(["someone".to_string()]);
         let planned = plan(&comments, &HashSet::new(), &writers);
@@ -315,6 +379,8 @@ mod tests {
         assert_eq!(planned[0].verdict.verdict, "tp");
         // Already ingested: nothing.
         assert!(plan(&comments, &HashSet::from([1]), &writers).is_empty());
+        // The read-only member is a candidate to check, and stays out unless confirmed.
+        assert!(candidate_repliers(&comments).contains("reader"));
         // A MEMBER without confirmed push access is not a writer.
         assert!(plan(&comments, &HashSet::new(), &HashSet::new()).is_empty());
     }

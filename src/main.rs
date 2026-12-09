@@ -5282,11 +5282,16 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     // Tests point this at a local mock. Only https, or plain http to
     // loopback, since the request carries the GitHub token.
     // ponytail: read here only; `report` still uses the default base.
-    let api_base = std::env::var("QUORUM_GITHUB_API_BASE").ok().filter(|b| {
-        b.starts_with("https://")
-            || b.starts_with("http://127.0.0.1:")
-            || b.starts_with("http://localhost:")
-    });
+    let api_base = match std::env::var("QUORUM_GITHUB_API_BASE") {
+        Ok(b) if feedback_pull::api_base_allowed(&b) => Some(b),
+        Ok(b) => {
+            eprintln!(
+                "Error: QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials: {b:?}"
+            );
+            return 3;
+        }
+        Err(_) => None,
+    };
     let client = match reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::limited(3))
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -5340,7 +5345,8 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     }
 
     let home = quorum_dir();
-    let repo_key = format!("{}/{}", ctx.owner, ctx.repo);
+    // GitHub owner and repo names are case-insensitive (CodeRabbit on #744).
+    let repo_key = format!("{}/{}", ctx.owner, ctx.repo).to_ascii_lowercase();
     let ledger_path = home.join("feedback_pulled.jsonl");
     if let Err(e) = std::fs::create_dir_all(&home) {
         eprintln!("Error: {}: {e}", home.display());
@@ -5405,7 +5411,11 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             true,
             &feedback_path,
             None,
-            Some(&home),
+            // No local finding-id resolution: the review log spans repositories
+            // and matches on path+title only, so it could link this verdict to
+            // another repository's finding (CodeRabbit on #744). The comment
+            // already carries title, category and model.
+            None,
         );
         if code != 0 {
             eprintln!(
