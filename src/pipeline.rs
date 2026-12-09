@@ -1718,6 +1718,7 @@ mod tests {
 
     fn entry_for_few_shot(fp_kind: Option<FpKind>, reason: &str) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "src/foo.rs".into(),
             finding_title: "Unused variable".into(),
             finding_category: "style".into(),
@@ -1823,6 +1824,7 @@ mod tests {
     ) -> crate::feedback_index::SimilarEntry {
         crate::feedback_index::SimilarEntry {
             entry: FeedbackEntry {
+                found_by: None,
                 file_path: "src/foo.rs".into(),
                 finding_title: title.into(),
                 finding_category: "security".into(),
@@ -1851,6 +1853,7 @@ mod tests {
     ) -> crate::feedback_index::SimilarEntry {
         crate::feedback_index::SimilarEntry {
             entry: FeedbackEntry {
+                found_by: None,
                 file_path: file_path.into(),
                 finding_title: title.into(),
                 finding_category: "security".into(),
@@ -3294,6 +3297,7 @@ mod tests {
         let mut candidates = vec![
             crate::feedback_index::SimilarEntry {
                 entry: FeedbackEntry {
+                    found_by: None,
                     file_path: "src/a.rs".into(),
                     finding_title: "older".into(),
                     finding_category: "security".into(),
@@ -3314,6 +3318,7 @@ mod tests {
             },
             crate::feedback_index::SimilarEntry {
                 entry: FeedbackEntry {
+                    found_by: None,
                     file_path: "src/b.rs".into(),
                     finding_title: "newer".into(),
                     finding_category: "security".into(),

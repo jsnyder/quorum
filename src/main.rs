@@ -5127,6 +5127,8 @@ fn run_feedback_inner(
     // though each already passed an isolated `feedback_path` -- the hidden
     // second dependency was the one that actually shared state across tests.
     quorum_home: Option<&std::path::Path>,
+    // #736: the reviewer that raised the finding, when the caller judged it.
+    found_by: Option<&str>,
 ) -> (i32, String) {
     let mut verdict = match cli::parse_verdict(verdict_str) {
         Ok(v) => v,
@@ -5178,6 +5180,7 @@ fn run_feedback_inner(
     let rule_id = attribution.rule_id.clone();
 
     let entry = feedback::FeedbackEntry {
+        found_by: found_by.map(|a| a.trim().to_ascii_lowercase()),
         file_path: file.to_string(),
         finding_title: finding.to_string(),
         // Mirror record_external/MCP normalization: trim and treat blank as
@@ -5438,6 +5441,7 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             // another repository's finding (CodeRabbit on #744). The comment
             // already carries title, category and model.
             None,
+            None,
         );
         if code != 0 {
             eprintln!(
@@ -5593,6 +5597,7 @@ fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
             &feedback_path,
             opts.finding_id.clone(),
             Some(quorum_dir().as_path()),
+            opts.found_by.as_deref(),
         );
         if exit_code != 0 {
             eprintln!("{}", output);
@@ -6625,6 +6630,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6652,6 +6658,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 3);
         assert!(output.contains("Invalid verdict"));
@@ -6676,6 +6683,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6701,6 +6709,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6726,6 +6735,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6755,6 +6765,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert!(output.contains("tp"));
         assert!(output.contains("src/auth.rs"));
@@ -6780,6 +6791,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         // In test environment stdout is not a TTY, so output should be JSON
@@ -6811,6 +6823,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6836,6 +6849,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 0);
         let contents = std::fs::read_to_string(&path).unwrap();
@@ -6890,6 +6904,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(exit_code, 3, "expected tool error on malformed chunk list");
         assert!(
@@ -6920,6 +6935,7 @@ mod feedback_tests {
             &path,
             None, // finding_id_override
             Some(dir.path()),
+            None,
         );
         assert_eq!(
             exit_code, 0,

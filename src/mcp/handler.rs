@@ -255,6 +255,7 @@ impl QuorumHandler {
         };
         let attribution = attribution.unwrap_or_default();
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: params.file_path,
             finding_title: params.finding,
             // Honor caller-supplied category on the Human path too — keeps

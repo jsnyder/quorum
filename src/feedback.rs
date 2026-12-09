@@ -132,6 +132,11 @@ pub struct FeedbackEntry {
     /// SHA-256 of the skill manifest at review time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    /// Reviewer that raised the finding when someone else judged it (#736):
+    /// the owner's verdict on a CodeRabbit or codex finding. Distinct from
+    /// External provenance, where the agent is also the judge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_by: Option<String>,
 }
 
 /// Input for recording a verdict from an external review agent.
@@ -852,6 +857,7 @@ impl FeedbackStore {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: input.file_path,
             finding_title: input.finding_title,
             finding_category: category,
@@ -887,6 +893,7 @@ impl FeedbackStore {
         reason: impl Into<String>,
     ) -> anyhow::Result<()> {
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: file.into(),
             finding_title: finding_title.into(),
             finding_category: finding_category.into(),
@@ -988,6 +995,7 @@ mod tests {
     /// #123 Layer 1 (Task 10): adoption telemetry helper tests.
     fn make_entry(verdict: Verdict, fp_kind: Option<FpKind>) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -1168,6 +1176,7 @@ mod tests {
 
     fn sample_entry(verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "src/auth.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -1247,6 +1256,7 @@ mod tests {
     #[test]
     fn feedback_entry_has_provenance_field() {
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "security".into(),
@@ -1421,6 +1431,7 @@ mod tests {
     fn external_variant_roundtrips_through_jsonl() {
         let (store, _dir) = test_store();
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "src/auth.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2459,6 +2470,7 @@ mod tests {
         // injecting `"finding_id":null` on every legacy row would bloat the file
         // by ~30 KB. skip_serializing_if must omit the key entirely.
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -2489,6 +2501,7 @@ mod tests {
     #[test]
     fn entry_with_some_finding_id_round_trips_losslessly() {
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -2519,6 +2532,7 @@ mod tests {
         // Forward-only AST-rule scoring case: ast-grep rule fires, but the
         // finding wasn't given a stable identity yet (e.g. legacy review path).
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f.py".into(),
             finding_title: "t".into(),
             finding_category: "security".into(),
@@ -2585,6 +2599,7 @@ mod tests {
     #[test]
     fn feedback_in_diff_serde_round_trip() {
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "src/auth.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2642,6 +2657,7 @@ mod tests {
     #[test]
     fn feedback_entry_with_skill_identity_roundtrips() {
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "src/main.rs".into(),
             finding_title: "Unsafe block".into(),
             finding_category: "security".into(),

@@ -1600,6 +1600,7 @@ mod tests {
 
     fn fb(title: &str, category: &str, verdict: Verdict) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: title.into(),
             finding_category: category.into(),
@@ -1945,6 +1946,7 @@ mod tests {
         // 40d branch fired (kills "both arms collapsed" mutant).
         let now = pinned_now();
         let trust = FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -2006,6 +2008,7 @@ mod tests {
     fn fp_kind_hallucination_default_recency_120d() {
         let now = pinned_now();
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -2031,6 +2034,7 @@ mod tests {
     fn fp_kind_compensating_control_keeps_120d_recency() {
         let now = pinned_now();
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -2064,6 +2068,7 @@ mod tests {
         // 120d default arm, not coincidentally to the 40d trust-model arm.
         let now = pinned_now();
         let none_entry = FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -2112,6 +2117,7 @@ mod tests {
     fn fp_kind_ignored_on_tp_verdict() {
         let now = pinned_now();
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "f".into(),
             finding_title: "t".into(),
             finding_category: "".into(),
@@ -2148,6 +2154,7 @@ mod tests {
     #[test]
     fn fp_kind_out_of_scope_excluded_from_precedent_pool() {
         let make_oos = |idx: i64| FeedbackEntry {
+            found_by: None,
             file_path: "src/foo.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2190,6 +2197,7 @@ mod tests {
     #[test]
     fn fp_kind_hallucination_does_suppress_precedent_pool() {
         let make_halluc = |idx: i64| FeedbackEntry {
+            found_by: None,
             file_path: "src/foo.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2237,6 +2245,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::feedback::FeedbackStore::new(dir.path().join("fb.jsonl"));
         let make_oos = |idx: i64| FeedbackEntry {
+            found_by: None,
             file_path: "src/foo.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2712,6 +2721,7 @@ mod tests {
                 .build(),
         ];
         let auto_fb = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -2749,6 +2759,7 @@ mod tests {
                 .build(),
         ];
         let auto_fb = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -2808,6 +2819,7 @@ mod tests {
         ];
 
         let human_fp = FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2825,6 +2837,7 @@ mod tests {
             manifest_sha256: None,
         };
         let auto_fp = FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2869,6 +2882,7 @@ mod tests {
                 .build(),
         ];
         let old_fp = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -2886,6 +2900,7 @@ mod tests {
             manifest_sha256: None,
         };
         let recent_fp = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -2927,6 +2942,7 @@ mod tests {
                 .build(),
         ];
         let tp = FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -2956,6 +2972,7 @@ mod tests {
     #[test]
     fn recency_weight_90_day_old_still_meaningful() {
         let old_entry = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -2990,6 +3007,7 @@ mod tests {
                 .build(),
         ];
         let postfix_tp = FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -3027,6 +3045,7 @@ mod tests {
                 .build(),
         ];
         let auto_fb = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -3062,6 +3081,7 @@ mod tests {
                 .build(),
         ];
         let auto_fb = FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "Bug".into(),
             finding_category: "test".into(),
@@ -3278,6 +3298,7 @@ mod tests {
                 .build(),
         ];
         let postfix_fp = FeedbackEntry {
+            found_by: None,
             file_path: "test.py".into(),
             finding_title: "Unused import".into(),
             finding_category: "style".into(),
@@ -3950,6 +3971,7 @@ mod tests {
 
     fn misleading_entry(chunk_ids: &[&str]) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "foo.rs".into(),
             finding_title: "something that misled".into(),
             finding_category: "context".into(),
@@ -4063,6 +4085,7 @@ mod tests {
     fn external_provenance_weights_0_7() {
         use chrono::Utc;
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "a.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -4093,6 +4116,7 @@ mod tests {
         // Table-driven so one failure doesn't mask the others.
         use chrono::Utc;
         let mk = |conf: Option<f32>| FeedbackEntry {
+            found_by: None,
             file_path: "a.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -4135,6 +4159,7 @@ mod tests {
     fn unknown_weight_remains_0_3_regression_guard() {
         use chrono::Utc;
         let entry = FeedbackEntry {
+            found_by: None,
             file_path: "a.rs".into(),
             finding_title: "t".into(),
             finding_category: "c".into(),
@@ -4160,6 +4185,7 @@ mod tests {
     /// External FP FeedbackEntry with a given age (days).
     fn external_fp(age_days: i64) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "src/auth.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -4272,6 +4298,7 @@ mod tests {
 
     fn external_tp(age_days: i64) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),
@@ -4994,6 +5021,7 @@ mod tests {
     /// Helper: create a FeedbackEntry with a specific file_path.
     fn fb_in_file(title: &str, category: &str, verdict: Verdict, file: &str) -> FeedbackEntry {
         FeedbackEntry {
+            found_by: None,
             file_path: file.into(),
             finding_title: title.into(),
             finding_category: category.into(),
@@ -5638,6 +5666,7 @@ mod tests {
     #[test]
     fn verdict_weight_in_diff_none_is_full_weight() {
         let entry = crate::feedback::FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "test".into(),
             finding_category: "security".into(),
@@ -5661,6 +5690,7 @@ mod tests {
     #[test]
     fn verdict_weight_in_diff_true_is_full_weight() {
         let entry = crate::feedback::FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "test".into(),
             finding_category: "security".into(),
@@ -5684,6 +5714,7 @@ mod tests {
     #[test]
     fn verdict_weight_out_of_diff_applies_discount() {
         let entry = crate::feedback::FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "test".into(),
             finding_category: "security".into(),
@@ -5707,6 +5738,7 @@ mod tests {
     #[test]
     fn verdict_weight_external_out_of_diff_compounds() {
         let entry = crate::feedback::FeedbackEntry {
+            found_by: None,
             file_path: "test.rs".into(),
             finding_title: "test".into(),
             finding_category: "security".into(),

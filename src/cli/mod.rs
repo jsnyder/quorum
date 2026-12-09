@@ -780,7 +780,7 @@ pub struct FeedbackOpts {
     /// from someone with push access whose first line is `tp`, `tp: why`,
     /// `fp: why`, `fp <kind>: why`, `partial: why` or `wontfix: why` becomes
     /// a Human-path row; each comment is pulled once.
-    #[arg(long, conflicts_with_all = ["file", "finding", "verdict", "reason", "from_agent"])]
+    #[arg(long, conflicts_with_all = ["file", "finding", "verdict", "reason", "from_agent", "found_by"])]
     pub pull: Option<String>,
 
     /// Model that produced the finding (optional)
@@ -812,6 +812,13 @@ pub struct FeedbackOpts {
     /// Optional: the LLM model the external agent used (only meaningful with --from-agent).
     #[arg(long, requires = "from_agent")]
     pub agent_model: Option<String>,
+
+    /// The reviewer that raised the finding (coderabbit, codex, ...) when you
+    /// are judging it (#736). Records a Human row, so every verdict is
+    /// accepted, wontfix included. Use --from-agent only when the agent
+    /// itself made the call.
+    #[arg(long, conflicts_with = "from_agent")]
+    pub found_by: Option<String>,
 
     /// Optional: agent-reported confidence in [0,1]. Rejected at the CLI
     /// boundary if outside that range (clap `value_parser`); record_external

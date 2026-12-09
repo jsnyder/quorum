@@ -51,6 +51,7 @@ struct Scenario {
 
 fn human_fb(title: &str, category: &str, verdict: Verdict) -> FeedbackEntry {
     FeedbackEntry {
+        found_by: None,
         file_path: "test.rs".into(),
         finding_title: title.into(),
         finding_category: category.into(),
