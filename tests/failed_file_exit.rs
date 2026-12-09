@@ -37,3 +37,34 @@ fn a_failed_file_exits_3_and_is_recorded_even_with_findings_elsewhere() {
         "{stdout}"
     );
 }
+
+/// Every file failed: still exit 3 through the same path that writes the
+/// JSON (and posts to a PR), with the failure recorded.
+#[test]
+fn all_files_failed_exits_3_with_the_failure_recorded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing.py");
+    let home = tempfile::tempdir().unwrap();
+    let out = support::quorum(home.path())
+        .args(["review", "--json"])
+        .arg(&missing)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["_meta"]["incomplete"]["files_failed"][0]
+                .as_str()
+                .is_some_and(|f| f.contains("missing.py"))),
+        "{stdout}"
+    );
+}

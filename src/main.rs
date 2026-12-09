@@ -4465,23 +4465,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         }
     }
 
-    // If all files had errors and no findings, exit with tool error
-    if had_errors && all_findings.is_empty() {
-        if use_json {
-            // Still the meta-bearing payload: a hard error plus failed axes
-            // must not hand `quorum report` a bare `[]` that posts as clean.
-            match output::format_json_grouped_with_meta(
-                &file_results,
-                &enabled_linters,
-                &linter_hints,
-                Some(&review_incomplete),
-            ) {
-                Ok(json) => println!("{json}"),
-                Err(_) => println!("[]"),
-            }
-        }
-        return 3;
-    }
+    // A failed file exits 3 through `floor_incomplete` below, after the
+    // output and the PR post, so a run where every file failed still tells the
+    // PR (codex on #753); an early return here used to skip the post.
 
     if use_json {
         match output::format_json_grouped_with_meta(
