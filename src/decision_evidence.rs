@@ -203,6 +203,13 @@ pub fn parse_answers(json: &serde_json::Value) -> anyhow::Result<Option<Decision
     if real["type"] == "refusal" || act["type"] == "refusal" {
         return Ok(None);
     }
+    if real["type"] != "predicate" || act["type"] != "score" {
+        anyhow::bail!(
+            "decision response: `real` is {} and `act` is {}, expected predicate and score",
+            real["type"],
+            act["type"]
+        );
+    }
     let unit = |v: Option<f64>, what: &str| {
         v.filter(|p| p.is_finite() && (0.0..=1.0).contains(p))
             .ok_or_else(|| anyhow::anyhow!("decision response: `{what}` is not in [0, 1]"))
@@ -451,6 +458,12 @@ mod tests {
         let bad = serde_json::json!({"answers": [{"name": "real", "type": "predicate", "probability": 1.7}, {"name": "act", "type": "score", "score": 1.0}]});
         assert!(parse_answers(&bad).is_err());
         assert!(parse_answers(&serde_json::json!({"answers": []})).is_err());
+        // Each answer must have the type its question asked for.
+        let swapped = serde_json::json!({"answers": [
+            {"name": "real", "type": "score", "probability": 0.8, "score": 3.0},
+            {"name": "act", "type": "score", "score": 3.0},
+        ]});
+        assert!(parse_answers(&swapped).is_err());
     }
 
     #[test]
