@@ -393,13 +393,20 @@ async fn main() -> anyhow::Result<()> {
             // the chronologically-last N records.
             if opts.by_rule || opts.by_category || opts.by_quarter {
                 let fb_store = feedback::FeedbackStore::new(quorum_home.join("feedback.jsonl"));
-                let entries = match fb_store.load_all() {
+                let mut entries = match fb_store.load_all() {
                     Ok(e) => e,
                     Err(e) => {
                         eprintln!("error: cannot read feedback store: {e}");
                         std::process::exit(3);
                     }
                 };
+                // `--since` (validated YYYY-MM-DD by clap), inclusive, in UTC.
+                // ponytail: these three views only; the rest of stats ignores it (filed).
+                if let Some(d) = opts.since.as_deref()
+                    && let Ok(d) = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                {
+                    entries.retain(|e| e.timestamp.date_naive() >= d);
+                }
                 let (mode, label, slices) = if opts.by_category {
                     let mut s = dimensions::group_by_category(&entries);
                     s.truncate(opts.top.unwrap_or(usize::MAX));

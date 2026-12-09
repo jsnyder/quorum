@@ -86,3 +86,19 @@ fn by_quarter_groups_by_calendar_quarter() {
     // Oldest first: a quarter table reads as a time series.
     assert_eq!(v["rows"][0]["key"], "2026-Q2");
 }
+
+#[test]
+fn since_filters_before_grouping() {
+    let v = stats(&["--by-category", "--since", "2026-11-03"]);
+    let sec = find(&v, "security");
+    // The June and 2026-11-02 tps are before the cutoff; 11-03 is on it.
+    assert_eq!((sec["tp"].as_u64(), sec["fp"].as_u64()), (Some(1), Some(1)));
+    let v = stats(&["--by-quarter", "--since", "2026-11-03"]);
+    let keys: Vec<_> = v["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].clone())
+        .collect();
+    assert_eq!(keys, ["2026-Q4"]);
+}
