@@ -1182,9 +1182,14 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             && !yaml_value_has_safe_tag(&value, source)
         {
             let val_text = source[value.byte_range()].trim();
-            // #228: a whole-value `${{ ... }}` is resolved by the runner.
+            // #228: a whole-value `${{ ... }}` is resolved by the runner. One
+            // expression only, with no string literal inside: `${{ 'k' }}`
+            // and `${{ a }}k${{ b }}` still carry the credential in the file.
             let unquoted = val_text.trim_matches(|c| c == '"' || c == '\'').trim();
-            let is_expression = unquoted.starts_with("${{") && unquoted.ends_with("}}");
+            let is_expression = unquoted
+                .strip_prefix("${{")
+                .and_then(|s| s.strip_suffix("}}"))
+                .is_some_and(|inner| !inner.contains(['{', '}', '\'', '"']));
             if !val_text.is_empty() && !is_expression {
                 findings.push(
                     FindingBuilder::new()
@@ -3094,13 +3099,18 @@ def process(items=None):
             "${{{{ }}}} expressions should NOT be flagged. Got: {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
         );
-        let source = "env:\n  API_KEY: sk-live-${{ github.run_id }}\n";
-        let tree = parse(source, Language::Yaml).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
-        assert!(
-            findings.iter().any(|f| f.category == "security"),
-            "a literal prefix on an expression is still hardcoded"
-        );
+        for source in [
+            "env:\n  API_KEY: sk-live-${{ github.run_id }}\n",
+            "env:\n  API_KEY: \"${{ 'sk-live-abc123' }}\"\n",
+            "env:\n  API_KEY: ${{ a }}sk-live-abc123${{ b }}\n",
+        ] {
+            let tree = parse(source, Language::Yaml).unwrap();
+            let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+            assert!(
+                findings.iter().any(|f| f.category == "security"),
+                "a literal in or around an expression is still hardcoded: {source}"
+            );
+        }
     }
 
     #[test]

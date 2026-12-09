@@ -3252,6 +3252,12 @@ mod tests {
             !rules.contains(&"ast-grep:rust/string-byte-slice"),
             "speculative rule must not reach output unjudged: {rules:?}"
         );
+        // Positive control: the rule did match, and was withheld rather than
+        // silently failing to load or match.
+        assert_eq!(
+            result.judge_metrics.withheld_no_judge, 1,
+            "string-byte-slice should match the #197 shape and be withheld"
+        );
     }
 
     /// Code mode still produces local AST findings (control for the prose test).
