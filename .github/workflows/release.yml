@@ -115,6 +115,13 @@ jobs:
     needs: checksums
     if: always() && needs.checksums.result == 'success' && github.event_name == 'push'
     runs-on: ubuntu-latest
+    # One publish at a time across tags, queued not cancelled, so two tag
+    # runs cannot both read the release list before either is published.
+    # ponytail: GitHub keeps one pending run per group; a third tag pushed
+    # while two wait replaces the older pending one. Rerun it if that happens.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
     permissions:
       contents: write
     env:
@@ -135,9 +142,15 @@ jobs:
           if [ "$is_draft" = true ]; then
             # A rerun of an older tag must not take `latest` from a newer
             # release: releases/latest/download would serve old binaries.
-            published=$(gh release list --exclude-drafts --json tagName --jq '.[].tagName')
+            # Every published stable release (`gh release list` stops at 30).
+            # A prerelease tag (has a `-`) is never latest, and sort -V never
+            # has to order an rc against its stable version.
+            published=$(gh api --paginate "repos/$GH_REPO/releases" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
             newest=$(printf '%s\n%s\n' "$GITHUB_REF_NAME" "$published" | sort -V | tail -1)
             latest=false
-            if [ "$newest" = "$GITHUB_REF_NAME" ]; then latest=true; fi
+            case "$GITHUB_REF_NAME" in *-*) ;; *)
+              if [ "$newest" = "$GITHUB_REF_NAME" ]; then latest=true; fi ;;
+            esac
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$latest"
           fi

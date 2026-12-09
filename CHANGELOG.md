@@ -2,9 +2,15 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-08
+
+### Security
+
+- serde_json 1.0.154 -> 1.0.157 for RUSTSEC-2026-0650 (stack overflow parsing a `Value` from untrusted input; quorum parses model responses), RUSTSEC-2026-0649 and RUSTSEC-2026-0659.
+
 ### Added
 
-- **Prebuilt release binaries** (#715, #564). Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds `quorum-linux-x86_64`, `quorum-linux-arm64` (both glibc 2.35+, without embeddings, so no ONNX or openssl) and `quorum-darwin-arm64` (full features). Each binary must run `quorum version` before it is uploaded, and the workflow attaches a `SHA256SUMS` file. A tag that disagrees with `Cargo.toml` fails before anything is built. If no release exists for the tag, one is created as a draft and published only after the binaries and checksums are up, so `releases/latest/download` never serves a release without its binaries. A rerun after a failed build still publishes the draft. The jobs that compile run with a read-only token; only the final job, which runs no repository code, can write to the release. A pull request that edits the workflow runs the builds without publishing. The README has documented a macOS download since before any release had one; it now matches what is published.
+- **Prebuilt release binaries** (#715, #564). Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`, which builds `quorum-linux-x86_64`, `quorum-linux-arm64` (both glibc 2.35+, without embeddings, so no ONNX or openssl) and `quorum-darwin-arm64` (full features). Each binary must run `quorum version` before it is uploaded, and the workflow attaches a `SHA256SUMS` file. A tag that disagrees with `Cargo.toml` fails before anything is built. If no release exists for the tag, one is created as a draft and published only after the binaries and checksums are up, so `releases/latest/download` never serves a release without its binaries. A rerun after a failed build still publishes the draft. A draft is marked latest only when its tag is the newest published one, so rerunning an older tag cannot move `latest` back (found by quorum's own CI review). The jobs that compile run with a read-only token; only the final job, which runs no repository code, can write to the release. A pull request that edits the workflow runs the builds without publishing. The README has documented a macOS download since before any release had one; it now matches what is published.
 
 - **Bundled Python rule `unreachable-except-clause`** (#713). Flags an exception name in an `except` clause that an earlier clause of the same `try` already catches through a builtin superclass, so the handler can never run: `except LookupError:` followed by `except (ValueError, KeyError):` flags the `KeyError`. Covers a fixed table of builtin pairs (`BaseException` and `Exception` over the builtins they contain, `LookupError`, `OSError` and its aliases, `ConnectionError`, `ArithmeticError`, `ValueError`, `UnicodeError`, `ImportError`, `NameError`, `RuntimeError`, `SyntaxError`). A parenthesised type, with or without `as`, is read as the type. Names are matched by spelling: a dotted name such as `errors.LookupError` is never flagged, but a user-defined class that reuses a builtin name is flagged like the builtin. A `try` nested in a later clause is its own statement. Severity warning, precision high.
 
