@@ -782,9 +782,12 @@ fn is_github_expression_reference(value: &str) -> bool {
     if !reads_context {
         return false;
     }
+    // Grouping parentheses don't change a literal's role: drop them (a paren
+    // after an identifier is a call and stays).
+    let flat = drop_grouping_parens(inner);
     // Odd-indexed pieces of a split on `'` are the single-quoted literals
     // (GitHub expressions only have single-quoted strings).
-    let pieces: Vec<&str> = inner.split('\'').collect();
+    let pieces: Vec<&str> = flat.split('\'').collect();
     let value_position = |i: usize| {
         let before = pieces[i - 1].trim_end();
         let after = pieces.get(i + 1).map_or("", |s| s.trim_start());
@@ -792,9 +795,79 @@ fn is_github_expression_reference(value: &str) -> bool {
         let joined = |s: &str| s.is_empty() || s.starts_with("||") || s.starts_with("&&");
         joins(before) && joined(after)
     };
+    // `format`/`join` copy their arguments into the result; predicates
+    // (`startsWith`, `contains`, ...) do not. A format template's `{N}`
+    // placeholders are not credential text (`'Bearer {0}'`).
+    let copied_into_result = |i: usize| {
+        let prefix = pieces[..i].join("'");
+        let Some(name) = enclosing_call(&prefix) else {
+            return false;
+        };
+        let text = (0..10).fold(pieces[i].to_string(), |t, n| {
+            t.replace(&format!("{{{n}}}"), "")
+        });
+        (name.eq_ignore_ascii_case("format") || name.eq_ignore_ascii_case("join"))
+            && text.trim().len() >= 8
+    };
     !(1..pieces.len())
         .step_by(2)
-        .any(|i| !pieces[i].is_empty() && value_position(i))
+        .any(|i| !pieces[i].is_empty() && (value_position(i) || copied_into_result(i)))
+}
+
+/// Replace grouping parentheses (not call parentheses) outside string
+/// literals with spaces.
+fn drop_grouping_parens(expr: &str) -> String {
+    let mut out = String::with_capacity(expr.len());
+    let mut stack = Vec::new();
+    let mut in_literal = false;
+    for c in expr.chars() {
+        match c {
+            '\'' => {
+                in_literal = !in_literal;
+                out.push(c);
+            }
+            '(' if !in_literal => {
+                let call = out
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .is_some_and(|p| p.is_alphanumeric() || p == '_');
+                stack.push(call);
+                out.push(if call { '(' } else { ' ' });
+            }
+            ')' if !in_literal => out.push(if stack.pop().unwrap_or(true) {
+                ')'
+            } else {
+                ' '
+            }),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Name of the innermost function call still open at the end of `prefix`.
+fn enclosing_call(prefix: &str) -> Option<&str> {
+    let mut depth = 0i32;
+    let mut in_literal = false;
+    for (idx, c) in prefix.char_indices().rev() {
+        match c {
+            '\'' => in_literal = !in_literal,
+            ')' if !in_literal => depth += 1,
+            '(' if !in_literal => {
+                if depth == 0 {
+                    let head = prefix[..idx].trim_end();
+                    let start = head
+                        .rfind(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                        .map_or(0, |p| p + 1);
+                    return Some(&head[start..]).filter(|n| !n.is_empty());
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Check whether the value side of a block_mapping_pair uses a safe tag
@@ -3137,6 +3210,24 @@ def process(items=None):
         );
     }
 
+    /// End to end through the YAML scanner, not just the helper: a block
+    /// scalar and a differently cased context are references.
+    #[test]
+    fn yaml_github_expression_shapes_through_scanner() {
+        for source in [
+            "env:\n  API_KEY: >-\n    ${{ secrets.API_KEY }}\n",
+            "env:\n  API_KEY: ${{ Secrets.API_KEY }}\n",
+        ] {
+            let tree = parse(source, Language::Yaml).unwrap();
+            let findings = analyze_insecure_patterns(&tree, source, Language::Yaml);
+            assert!(
+                !findings.iter().any(|f| f.category == "security"),
+                "{source:?} flagged: {:?}",
+                findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn github_expression_reference_edges() {
         for ok in [
@@ -3152,6 +3243,8 @@ def process(items=None):
             "${{ secrets['API_KEY'] }}",
             "${{ job.container.id }}",
             "${{ Secrets.X }}",
+            "${{ (github.ref == 'refs/heads/main') && secrets.A || secrets.B }}",
+            "${{ format('Bearer {0}', secrets.X) }}",
             ">-\n  ${{ secrets.API_KEY }}",
             "${{ github.ref == 'refs/heads/main' && secrets.X || secrets.Y }}",
             "${{ startsWith(github.ref, 'release-2024') && secrets.X || secrets.Y }}",
@@ -3170,6 +3263,10 @@ def process(items=None):
             "${{ 'hunter2' }}",
             "${{ secrets.X || 'hunter2' }}",
             "${{ github.ref == 'x' && 'hunter2hunter2' || secrets.Y }}",
+            // CodeRabbit + quorum CI on #738, round 5.
+            "${{ secrets.X || ('hunter2hunter2') }}",
+            "${{ secrets.TOKEN || ((('hunter2'))) }}",
+            "${{ format('{0}{1}', 'sk-live-abc123', secrets.X) }}",
         ] {
             assert!(!is_github_expression_reference(bad), "{bad}");
         }
