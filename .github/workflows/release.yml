@@ -133,5 +133,11 @@ jobs:
           # would report success and leave the release a draft.
           is_draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)
           if [ "$is_draft" = true ]; then
-            gh release edit "$GITHUB_REF_NAME" --draft=false --latest
+            # A rerun of an older tag must not take `latest` from a newer
+            # release: releases/latest/download would serve old binaries.
+            published=$(gh release list --exclude-drafts --json tagName --jq '.[].tagName')
+            newest=$(printf '%s\n%s\n' "$GITHUB_REF_NAME" "$published" | sort -V | tail -1)
+            latest=false
+            if [ "$newest" = "$GITHUB_REF_NAME" ]; then latest=true; fi
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$latest"
           fi
