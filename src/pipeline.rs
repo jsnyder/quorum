@@ -1047,30 +1047,60 @@ pub async fn review_file(
         classify_findings_for_file(&mut merged, file_path, diff_ranges);
     }
 
+    let (final_findings, suppressed_count) =
+        calibrate_findings(merged, pipeline_config, &file_str, local_index.as_mut());
+
+    let mut final_findings = final_findings;
+    for f in &mut final_findings {
+        f.compute_confidence();
+    }
+
+    Ok(FileReviewResult {
+        file_path: file_str,
+        findings: final_findings,
+        usage: total_usage,
+        suppressed: suppressed_count,
+        hidden_out_of_diff: Vec::new(),
+        context_telemetry,
+        enrichment_metrics,
+        judge_metrics,
+    })
+}
+
+/// Feedback calibration for one file's findings: pipeline findings in
+/// [`review_file`], and axes findings after integration (#693). Uses the
+/// shared index (parallel mode), else `local_index`, else plain precedents.
+/// Writes calibrator traces. Returns the kept findings and the suppressed count.
+pub fn calibrate_findings(
+    merged: Vec<Finding>,
+    pipeline_config: &PipelineConfig,
+    file_str: &str,
+    local_index: Option<&mut crate::feedback_index::FeedbackIndex>,
+) -> (Vec<Finding>, usize) {
     // Calibrate using feedback precedent (prefer FeedbackIndex for semantic matching)
     let has_feedback =
         !pipeline_config.feedback.is_empty() || pipeline_config.feedback_store.is_some();
-    let (final_findings, suppressed_count) = if pipeline_config.calibrate && has_feedback {
+    if pipeline_config.calibrate && has_feedback {
         let _span = tracing::info_span!("phase.calibrate", file = %file_str).entered();
         let cal_t0 = std::time::Instant::now();
         let config = pipeline_config.calibrator_config.clone();
 
         // Use shared FeedbackIndex (parallel mode) or local index for calibration
-        let cal_result = if let Some(ref shared) = shared_index {
+        let cal_result = if let Some(ref shared) = pipeline_config.feedback_index {
             let mut idx = shared.lock().unwrap();
             if !idx.is_empty() {
-                calibrator::calibrate_with_index(merged, &mut idx, &config, &file_str)
+                calibrator::calibrate_with_index(merged, &mut idx, &config, file_str)
             } else {
-                calibrator::calibrate(merged, &pipeline_config.feedback, &config, &file_str)
+                calibrator::calibrate(merged, &pipeline_config.feedback, &config, file_str)
             }
-        } else if let Some(ref mut index) = local_index {
+        } else if let Some(index) = local_index {
             if !index.is_empty() {
-                calibrator::calibrate_with_index(merged, index, &config, &file_str)
+                calibrator::calibrate_with_index(merged, index, &config, file_str)
             } else {
-                calibrator::calibrate(merged, &pipeline_config.feedback, &config, &file_str)
+                calibrator::calibrate(merged, &pipeline_config.feedback, &config, file_str)
             }
         } else {
-            calibrator::calibrate(merged, &pipeline_config.feedback, &config, &file_str)
+            calibrator::calibrate(merged, &pipeline_config.feedback, &config, file_str)
         };
 
         if cal_result.suppressed > 0 || cal_result.boosted > 0 {
@@ -1095,23 +1125,7 @@ pub async fn review_file(
         (cal_result.findings, cal_result.suppressed)
     } else {
         (merged, 0)
-    };
-
-    let mut final_findings = final_findings;
-    for f in &mut final_findings {
-        f.compute_confidence();
     }
-
-    Ok(FileReviewResult {
-        file_path: file_str,
-        findings: final_findings,
-        usage: total_usage,
-        suppressed: suppressed_count,
-        hidden_out_of_diff: Vec::new(),
-        context_telemetry,
-        enrichment_metrics,
-        judge_metrics,
-    })
 }
 
 fn render_hydration_for_grounding(ctx: &crate::hydration::HydrationContext) -> String {
