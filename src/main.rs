@@ -6143,6 +6143,10 @@ fn fit_decision_stacker(
             break;
         }
     }
+    // Too small to fit: return before any paid call (codex on #751).
+    if sample.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
+        return Ok(None);
+    }
     let Some(&cutoff) = sample.iter().min() else {
         return Ok(None);
     };

@@ -23,6 +23,8 @@ pub const TOP_K: usize = 5;
 /// Candidates callers fetch, so ineligible rows (partial, out-of-scope)
 /// cannot take all [`TOP_K`] slots.
 pub const CANDIDATES: usize = TOP_K * 4;
+/// Fewest rows a stacker is fitted on.
+pub const MIN_STACKER_ROWS: usize = 50;
 
 /// The label a verdict is evidence of, as training uses it: an out-of-scope
 /// fp is a real defect tracked elsewhere, so it is no evidence either way.
@@ -181,7 +183,7 @@ impl DecisionStacker {
 /// one class. The threshold keeps [`crate::real_score::KEEP_REAL`] of real rows.
 pub fn fit_stacker(model: &str, rows: &[(f64, f64, bool)]) -> Option<DecisionStacker> {
     let n_real = rows.iter().filter(|r| r.2).count();
-    if rows.len() < 50 || n_real == 0 || n_real == rows.len() {
+    if rows.len() < MIN_STACKER_ROWS || n_real == 0 || n_real == rows.len() {
         return None;
     }
     let x: Vec<Vec<f64>> = rows.iter().map(|r| vec![logit(r.0), logit(r.1)]).collect();

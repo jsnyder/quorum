@@ -326,3 +326,86 @@ fn calibrate_reports_failed_decision_calls() {
         "{stderr}"
     );
 }
+
+/// A sample too small to fit makes no paid calls (codex on #751).
+#[test]
+fn undersized_sample_makes_no_decision_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rows = String::new();
+    for k in 0..300 {
+        let ts = format!("2026-10-{:02}T00:00:00Z", k % 28 + 1);
+        rows += &row(
+            "Unchecked index",
+            "src/b.rs",
+            "correctness",
+            "tp",
+            Some("m"),
+            &ts,
+        );
+    }
+    // codex's example: 300 older tp, 10 fp, then 30 alternating tp/fp pairs.
+    // A valid base corpus remains, but the half-class cap leaves a 40-row sample.
+    for k in 0..10 {
+        let ts = format!("2026-10-29T{k:02}:00:00Z");
+        rows += &row(
+            "noisy-rule: x",
+            "src/a.py",
+            "maintainability",
+            "fp",
+            None,
+            &ts,
+        );
+    }
+    for k in 0..30 {
+        let ts = format!("2026-11-{:02}T00:00:00Z", k % 28 + 1);
+        rows += &row(
+            "Unchecked index",
+            "src/b.rs",
+            "correctness",
+            "tp",
+            Some("m"),
+            &ts,
+        );
+        rows += &row(
+            "noisy-rule: x",
+            "src/a.py",
+            "maintainability",
+            "fp",
+            None,
+            &ts,
+        );
+    }
+    std::fs::write(dir.path().join("feedback.jsonl"), rows).unwrap();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(async {
+        let s = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/decisions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"answers": [{"probability": 0.5}]})),
+            )
+            .mount(&s)
+            .await;
+        s
+    });
+    let out = support::quorum_with_quorum_home(dir.path())
+        .env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-mock-not-a-real-key")
+        .args(["calibrate", "--decision-model", "luna-test"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("Decision stacker (luna-test): not fitted"),
+        "{stderr}"
+    );
+    assert_eq!(
+        rt.block_on(server.received_requests()).unwrap().len(),
+        0,
+        "paid for a fit that cannot succeed"
+    );
+}
