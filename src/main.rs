@@ -6125,19 +6125,33 @@ fn auc_of(rows: &[(f64, bool)]) -> f64 {
     wins / (pos.len() * neg.len()) as f64
 }
 
-/// #748 slice 3. Sample the most recent 200 real and 200 false verdicts,
-/// score each with a P(real) model trained only on verdicts older than the
-/// sample, ask the decision model about each with evidence from verdicts
-/// before it, and fit the stacker. Returns (stacker, failed calls, AUC of
-/// P(real), AUC combined) on the fit sample.
+/// Fitting outcome: the stacker, failed calls, refusals, AUC of P(real)
+/// and of the combined score on the fit sample.
+type StackerFit = (
+    quorum::decision_evidence::DecisionStacker,
+    usize,
+    usize,
+    f64,
+    f64,
+);
+
+/// #748. Sample the most recent 200 fixed and 200 rejected verdicts (wontfix
+/// is excluded until it is reclassified, #754), score each with a P(real)
+/// model trained only on verdicts older than the sample, ask the decision
+/// model both questions with evidence from every verdict before it
+/// (declined ones included), and fit the stacker.
 fn fit_decision_stacker(
     entries: &[quorum::feedback::FeedbackEntry],
     model: &str,
-) -> anyhow::Result<Option<(quorum::decision_evidence::DecisionStacker, usize, f64, f64)>> {
+) -> anyhow::Result<Option<StackerFit>> {
     use quorum::feedback::Verdict;
     const PER_CLASS: usize = 200;
+    // All verdicts in time order: the evidence and the base model see
+    // declined (wontfix) findings even though the stacker's labels do not.
+    let mut all: Vec<quorum::feedback::FeedbackEntry> = entries.to_vec();
+    all.sort_by_key(|e| e.timestamp);
     let label = |e: &quorum::feedback::FeedbackEntry| match e.verdict {
-        Verdict::Tp | Verdict::Wontfix => Some(true),
+        Verdict::Tp => Some(true),
         Verdict::Fp if !matches!(e.fp_kind, Some(quorum::feedback::FpKind::OutOfScope { .. })) => {
             Some(false)
         }
@@ -6183,7 +6197,13 @@ fn fit_decision_stacker(
     let Some(&cutoff) = sample.iter().min() else {
         return Ok(None);
     };
-    let Some(base) = quorum::real_score::train(&rows[..cutoff], "decision-fit") else {
+    let cutoff_ts = rows[cutoff].timestamp;
+    let older: Vec<quorum::feedback::FeedbackEntry> = all
+        .iter()
+        .filter(|e| e.timestamp < cutoff_ts)
+        .cloned()
+        .collect();
+    let Some(base) = quorum::real_score::train(&older, "decision-fit") else {
         return Ok(None);
     };
 
@@ -6200,10 +6220,11 @@ fn fit_decision_stacker(
                 .title(&e.finding_title)
                 .category(e.finding_category.clone().into())
                 .build();
-            let earlier: Vec<&quorum::feedback::FeedbackEntry> = rows[..i].iter().collect();
+            let before = all.partition_point(|x| x.timestamp < e.timestamp);
+            let earlier: Vec<&quorum::feedback::FeedbackEntry> = all[..before].iter().collect();
             let precedents = quorum::calibrator::top_precedents(
                 &finding,
-                &rows[..i],
+                &all[..before],
                 quorum::decision_evidence::CANDIDATES,
             );
             let input = quorum::real_score::input_from_entry(e);
@@ -6216,8 +6237,16 @@ fn fit_decision_stacker(
         .collect();
 
     let model_name = model.to_string();
-    // (P(real), the decision or its error, label) per call; tasks lost.
-    type Answers = (Vec<(f64, Result<f64, String>, bool)>, usize);
+    // (P(real), the decision (None: refused) or its error, label) per call;
+    // tasks lost.
+    type Answers = (
+        Vec<(
+            f64,
+            Result<Option<quorum::decision_evidence::Decision>, String>,
+            bool,
+        )>,
+        usize,
+    );
     let answers: Answers = llm_client::block_on_async(async move {
         let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
         let mut set = tokio::task::JoinSet::new();
@@ -6226,8 +6255,9 @@ fn fit_decision_stacker(
             set.spawn(async move {
                 let _permit = limit.acquire_owned().await;
                 let p = client
-                    .decide(&model, &input, quorum::decision_evidence::QUESTION)
+                    .decide(&model, &input, quorum::decision_evidence::questions())
                     .await
+                    .and_then(|json| quorum::decision_evidence::parse_answers(&json))
                     // The error can carry a response body: redact::for_log only.
                     .map_err(|e| quorum::redact::for_log(&e.to_string(), 300));
                 (p_real, p, y)
@@ -6245,15 +6275,19 @@ fn fit_decision_stacker(
     let (answers, lost) = answers;
     let failed = lost + answers.iter().filter(|a| a.1.is_err()).count();
     let first_error = answers.iter().find_map(|a| a.1.as_ref().err().cloned());
-    let fit_rows: Vec<(f64, f64, bool)> = answers
+    let refused = answers.iter().filter(|a| matches!(a.1, Ok(None))).count();
+    let fit_rows: Vec<(f64, quorum::decision_evidence::Decision, bool)> = answers
         .iter()
-        .filter_map(|(r, d, y)| d.as_ref().ok().map(|d| (*r, *d, *y)))
+        .filter_map(|(r, d, y)| match d {
+            Ok(Some(d)) => Some((*r, *d, *y)),
+            _ => None,
+        })
         .collect();
     let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
         if failed > 0 {
             anyhow::bail!(
                 "{failed} of {} /decisions calls failed; check the endpoint and the model name. First error: {}",
-                failed + fit_rows.len(),
+                failed + fit_rows.len() + refused,
                 first_error.as_deref().unwrap_or("task failed")
             );
         }
@@ -6263,10 +6297,10 @@ fn fit_decision_stacker(
     let auc_combined = auc_of(
         &fit_rows
             .iter()
-            .map(|r| (st.combine(r.0, r.1), r.2))
+            .map(|r| (st.combine(r.0, &r.1), r.2))
             .collect::<Vec<_>>(),
     );
-    Ok(Some((st, failed, auc_real, auc_combined)))
+    Ok(Some((st, failed, refused, auc_real, auc_combined)))
 }
 
 fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
@@ -6411,11 +6445,12 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
         if let (Some(dm), Some(rs)) = (opts.decision_model.as_deref(), m.real_score.as_mut()) {
             match fit_decision_stacker(&entries, dm) {
-                Ok(Some((st, failed, auc_real, auc_combined))) => {
+                Ok(Some((st, failed, refused, auc_real, auc_combined))) => {
                     eprintln!(
-                        "Decision stacker ({dm}): fitted on {} verdicts ({failed} calls failed); \
-                         fit-sample AUC {auc_real:.3} with P(real) alone, {auc_combined:.3} combined",
-                        st.n_samples
+                        "Decision stacker ({dm}, prompt v{}): fitted on {} fixed/rejected verdicts \
+                         ({failed} calls failed, {refused} refused); fit-sample AUC {auc_real:.3} \
+                         with P(real) alone, {auc_combined:.3} combined",
+                        st.prompt_version, st.n_samples
                     );
                     rs.decision = Some(st);
                 }
