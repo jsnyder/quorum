@@ -6125,11 +6125,12 @@ fn auc_of(rows: &[(f64, bool)]) -> f64 {
     wins / (pos.len() * neg.len()) as f64
 }
 
-/// Fitting outcome: the stacker, failed calls, refusals, AUC of P(real)
-/// and of the combined score on the fit sample.
+/// Fitting outcome: the stacker, failed calls and the first failure,
+/// refusals, AUC of P(real) and of the combined score on the fit sample.
 type StackerFit = (
     quorum::decision_evidence::DecisionStacker,
     usize,
+    Option<String>,
     usize,
     f64,
     f64,
@@ -6300,7 +6301,14 @@ fn fit_decision_stacker(
             .map(|r| (st.combine(r.0, &r.1), r.2))
             .collect::<Vec<_>>(),
     );
-    Ok(Some((st, failed, refused, auc_real, auc_combined)))
+    Ok(Some((
+        st,
+        failed,
+        first_error,
+        refused,
+        auc_real,
+        auc_combined,
+    )))
 }
 
 fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
@@ -6445,13 +6453,17 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
         if let (Some(dm), Some(rs)) = (opts.decision_model.as_deref(), m.real_score.as_mut()) {
             match fit_decision_stacker(&entries, dm) {
-                Ok(Some((st, failed, refused, auc_real, auc_combined))) => {
+                Ok(Some((st, failed, first_error, refused, auc_real, auc_combined))) => {
                     eprintln!(
                         "Decision stacker ({dm}, prompt v{}): fitted on {} fixed/rejected verdicts \
                          ({failed} calls failed, {refused} refused); fit-sample AUC {auc_real:.3} \
                          with P(real) alone, {auc_combined:.3} combined",
                         st.prompt_version, st.n_samples
                     );
+                    // No hidden errors: a fit that tolerated failures says why.
+                    if let Some(e) = first_error {
+                        eprintln!("  first failed call: {e}");
+                    }
                     rs.decision = Some(st);
                 }
                 Ok(None) => eprintln!(
