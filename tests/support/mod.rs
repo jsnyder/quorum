@@ -67,6 +67,8 @@ const NETWORK_ENV_VARS: &[&str] = &[
     "CONTEXT7_API_KEY",
     "GITHUB_TOKEN",
     "GITHUB_REPOSITORY",
+    // #734: where `feedback --pull` sends the GitHub token.
+    "QUORUM_GITHUB_API_BASE",
 ];
 
 /// Env vars that change review behaviour without costing money.

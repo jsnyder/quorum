@@ -38,6 +38,7 @@ cargo run -- review file.rs --diff-file d.patch --show-out-of-diff  # also show 
 cargo run -- review src/*.rs --parallel 4        # parallel LLM calls (default: 4)
 cargo run -- review src/*.rs --complexity-threshold 10  # also report cyclomatic complexity >= 10 (off by default)
 cargo run -- feedback --file src/main.rs --finding "SQL injection" --verdict tp --reason "Fixed"
+cargo run -- feedback --pull owner/repo#42     # record verdicts from replies to quorum's PR comments
 cargo run -- report findings.json --pr 42     # post findings to GitHub PR
 cargo run -- review src/*.rs --github-pr 42   # review + post to PR in one step
 cargo run -- serve                           # MCP server (stdio)
@@ -208,6 +209,8 @@ Precision drifts quietly: rule findings fell from 62% to 20% real between Q2 and
 **Every finding from a quorum review gets a verdict, recorded once, after triage is settled and before the branch merges.** This is non-negotiable — the calibrator learns from feedback, and unrecorded findings are wasted signal. Do not record at first sight: rows cannot be retracted (#514), and re-recording appends a second precedent at full weight rather than replacing the first. Seven wrong rows entered the corpus in one day from verdicts recorded before the discussion that changed the call. Triage each finding into the appropriate verdict with `--reason` explaining the call and an explicit `--category`; when `--category`, `--model` or `--in-diff` is omitted on the Human path, the verdict inherits what the review recorded for the resolved finding (model and category only for model findings; a rule finding inherits neither); the External path (`--from-agent`) records what the agent supplied and inherits nothing. Batch recordings in parallel where possible. Use `--provenance post_fix` (1.5x weight) for true positives that were fixed in the same branch.
 
 The same applies to findings from other reviewers on a PR (CodeRabbit, codex): record them with `--from-agent`, or the precision comparison between reviewers is skewed toward whatever got acted on.
+
+**Verdicts from PR replies (#734).** `quorum feedback --pull owner/repo#N` (or `N` for the current repository) reads replies to quorum's inline review comments and records them on the Human path. It uses the title, category and model shown in the comment. The first line of a reply is the verdict: `tp`, `tp: <reason>`, `fp: <reason>`, `fp <kind>: <reason>` (`hallucination`, `trust-model`, `pattern-overgeneralization`, `out-of-scope [#N]`, `compensating-control <ref>`), `partial: <reason>` or `wontfix: <reason>`. Other replies are ordinary discussion. Only replies from people with push access (OWNER/MEMBER/COLLABORATOR) count, and only on comments posted by `github-actions[bot]` or by someone with push access, because the inline marker is public. Each comment is pulled once: `~/.quorum/feedback_pulled.jsonl` is the ledger, since rows cannot be retracted.
 
 Feedback is stored at `~/.quorum/feedback.jsonl` and loaded automatically for calibration.
 Record feedback via CLI (`quorum feedback`), MCP `feedback` tool, or programmatically via the FeedbackStore API.

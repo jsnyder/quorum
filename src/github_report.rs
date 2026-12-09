@@ -1015,6 +1015,106 @@ pub async fn fetch_pr_diff(
     Ok(resp.text().await?)
 }
 
+/// Every review comment on a PR, for `feedback --pull` (#734). Unlike the
+/// posting path, a failed page is an error: recording verdicts from a
+/// partial listing would make "no reply" indistinguishable from "unread".
+pub async fn fetch_review_comments(
+    client: &reqwest::Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    token: &str,
+    api_base_url: Option<&str>,
+) -> Result<Vec<crate::feedback_pull::ReviewComment>, GitHubReportError> {
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        id: u64,
+        in_reply_to_id: Option<u64>,
+        path: String,
+        body: Option<String>,
+        user: Option<User>,
+        author_association: Option<String>,
+    }
+    let base = api_base_url.unwrap_or(GITHUB_API_BASE);
+    let headers = github_client_headers(token)?;
+    let mut out = Vec::new();
+    // ponytail: 30 pages of 100; a PR with more review comments is cut off
+    // with an error rather than read partially (page 31 only checks that).
+    for page in 1..=31u32 {
+        let url = format!(
+            "{base}/repos/{owner}/{repo}/pulls/{pr_number}/comments?per_page=100&page={page}"
+        );
+        let resp = client.get(&url).headers(headers.clone()).send().await?;
+        if !resp.status().is_success() {
+            return Err(GitHubReportError::Api {
+                status: resp.status().as_u16(),
+                message: resp.text().await.unwrap_or_default(),
+            });
+        }
+        let entries: Vec<Entry> = resp.json().await?;
+        let n = entries.len();
+        if page == 31 && n > 0 {
+            break;
+        }
+        out.extend(
+            entries
+                .into_iter()
+                .map(|e| crate::feedback_pull::ReviewComment {
+                    id: e.id,
+                    in_reply_to_id: e.in_reply_to_id,
+                    path: e.path,
+                    body: e.body.unwrap_or_default(),
+                    author_login: e.user.map(|u| u.login).unwrap_or_default(),
+                    author_association: e.author_association.unwrap_or_default(),
+                }),
+        );
+        if n < 100 {
+            return Ok(out);
+        }
+    }
+    Err(GitHubReportError::Api {
+        status: 200,
+        message: "more than 3000 review comments; refusing a partial read".into(),
+    })
+}
+
+/// Whether `login` can push to the repository (write, maintain or admin).
+/// A 404 means not a collaborator at all.
+pub async fn has_push_access(
+    client: &reqwest::Client,
+    owner: &str,
+    repo: &str,
+    login: &str,
+    token: &str,
+    api_base_url: Option<&str>,
+) -> Result<bool, GitHubReportError> {
+    let base = api_base_url.unwrap_or(GITHUB_API_BASE);
+    let url = format!("{base}/repos/{owner}/{repo}/collaborators/{login}/permission");
+    let resp = client
+        .get(&url)
+        .headers(github_client_headers(token)?)
+        .send()
+        .await?;
+    if resp.status().as_u16() == 404 {
+        return Ok(false);
+    }
+    if !resp.status().is_success() {
+        return Err(GitHubReportError::Api {
+            status: resp.status().as_u16(),
+            message: resp.text().await.unwrap_or_default(),
+        });
+    }
+    let body: serde_json::Value = resp.json().await?;
+    Ok(matches!(
+        body["permission"].as_str(),
+        Some("admin" | "maintain" | "write")
+    ))
+}
+
 pub async fn fetch_pr_head_sha(
     client: &reqwest::Client,
     owner: &str,
