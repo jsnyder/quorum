@@ -26,7 +26,7 @@ fn calibrate_writes_real_score() {
     // recalibration, or the week-end comparison loses its shadow.
     std::fs::write(
         dir.path().join("calibrator_model.toml"),
-        r#"word_lor = {}
+        r#"word_lor = { sentinel = 1.5 }
 family_fp_rate = {}
 language_fp_rate = {}
 [meta]
@@ -86,6 +86,11 @@ baseline_ap = 0.15
         model["logistic_model"]["computed_at"].as_str(),
         Some("2026-06-10"),
         "deployed logistic not carried over: {text}"
+    );
+    assert_eq!(
+        model["word_lor"]["sentinel"].as_float(),
+        Some(1.5),
+        "the logistic's feature state was not carried with it: {text}"
     );
 }
 

@@ -6193,13 +6193,15 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         let prior = quorum::calibrator_model::CalibratorModel::load_from(
             &qhome.join("calibrator_model.toml").to_string_lossy(),
         );
-        if let Some(prior) = prior {
-            if m.logistic_model.is_none() {
-                m.logistic_model = prior.logistic_model;
+        if let Some(mut prior) = prior {
+            let real_score = m.real_score.take().or(prior.real_score.take());
+            // The deployed logistic reads the maps it was trained with
+            // (word_lor, rates, global prior); keep that state whole rather
+            // than pairing its coefficients with fresh maps (CodeRabbit on #749).
+            if m.logistic_model.is_none() && prior.logistic_model.is_some() {
+                *m = prior;
             }
-            if m.real_score.is_none() {
-                m.real_score = prior.real_score;
-            }
+            m.real_score = real_score;
         }
         match &m.real_score {
             Some(rs) => eprintln!(

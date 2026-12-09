@@ -917,6 +917,63 @@ fn verdict_weight(entry: &FeedbackEntry, now: chrono::DateTime<chrono::Utc>) -> 
     provenance_weight * recency_weight * in_diff_factor
 }
 
+/// A finding no precedent matched. Without real_score it passes through with
+/// a NoMatch trace; with real_score the score still decides (#748: it needs
+/// no precedents, and skipping it here left unmatched findings unjudged).
+fn no_match_outcome(
+    finding: &mut Finding,
+    config: &CalibratorConfig,
+    file_path: &str,
+) -> (bool, crate::calibrator_trace::CalibratorTraceEntry) {
+    if config
+        .model
+        .as_ref()
+        .is_some_and(|m| m.real_score.is_some())
+    {
+        let severity = finding.severity.clone();
+        let mut d = calibrate_core_decision(
+            finding,
+            config,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            vec![],
+            severity,
+            file_path,
+        );
+        d.trace.provenance = config.trace_provenance.clone();
+        return (d.suppressed, d.trace);
+    }
+    let mut t = make_no_match_trace(finding, file_path);
+    t.provenance = config.trace_provenance.clone();
+    (false, t)
+}
+
+/// [`no_match_outcome`] for every finding (empty corpus or index).
+fn no_match_all(
+    findings: Vec<Finding>,
+    config: &CalibratorConfig,
+    file_path: &str,
+) -> CalibrationResult {
+    let (mut kept, mut traces, mut suppressed) = (Vec::new(), Vec::new(), 0);
+    for mut f in findings {
+        let (disputed, t) = no_match_outcome(&mut f, config, file_path);
+        traces.push(t);
+        if disputed {
+            suppressed += 1;
+        } else {
+            kept.push(f);
+        }
+    }
+    CalibrationResult {
+        findings: kept,
+        suppressed,
+        boosted: 0,
+        traces,
+    }
+}
+
 /// Calibrate findings using feedback precedent.
 pub fn calibrate(
     findings: Vec<Finding>,
@@ -970,20 +1027,7 @@ pub fn calibrate(
     if filtered.is_empty() {
         // Track B: emit NoMatch traces so the eval harness sees per-finding
         // calibration outcomes even when the corpus is empty / fully filtered.
-        let traces = findings
-            .iter()
-            .map(|f| {
-                let mut t = make_no_match_trace(f, file_path);
-                t.provenance = config.trace_provenance.clone();
-                t
-            })
-            .collect();
-        return CalibrationResult {
-            findings,
-            suppressed: 0,
-            boosted: 0,
-            traces,
-        };
+        return no_match_all(findings, config, file_path);
     }
 
     let mut output = Vec::new();
@@ -1004,10 +1048,13 @@ pub fn calibrate(
             .collect();
 
         if similar.is_empty() {
-            let mut trace = make_no_match_trace(&finding, file_path);
-            trace.provenance = config.trace_provenance.clone();
+            let (disputed, trace) = no_match_outcome(&mut finding, config, file_path);
             traces.push(trace);
-            output.push(finding);
+            if disputed {
+                suppressed += 1;
+            } else {
+                output.push(finding);
+            }
             continue;
         }
 
@@ -1162,20 +1209,7 @@ pub fn calibrate_with_index(
     if index.is_empty() {
         // Track B: emit NoMatch traces so the eval harness sees per-finding
         // calibration outcomes even when the index is empty.
-        let traces = findings
-            .iter()
-            .map(|f| {
-                let mut t = make_no_match_trace(f, file_path);
-                t.provenance = config.trace_provenance.clone();
-                t
-            })
-            .collect();
-        return CalibrationResult {
-            findings,
-            suppressed: 0,
-            boosted: 0,
-            traces,
-        };
+        return no_match_all(findings, config, file_path);
     }
 
     // Capture `now` once so every verdict_weight invocation in this calibration
@@ -1248,10 +1282,13 @@ pub fn calibrate_with_index(
             .collect();
 
         if similar.is_empty() {
-            let mut trace = make_no_match_trace(&finding, file_path);
-            trace.provenance = config.trace_provenance.clone();
+            let (disputed, trace) = no_match_outcome(&mut finding, config, file_path);
             traces.push(trace);
-            output.push(finding);
+            if disputed {
+                suppressed += 1;
+            } else {
+                output.push(finding);
+            }
             continue;
         }
 
@@ -6183,6 +6220,50 @@ mod tests {
         assert!(!decide(&config, "noisy-rule: flagged", "maintainability").suppressed);
         config.force_threshold = Some(0.9);
         assert!(decide(&config, "noisy-rule: flagged", "maintainability").suppressed);
+    }
+
+    /// CodeRabbit on #749: findings with no matching precedent left before
+    /// the decision, so real_score only judged findings that had precedents.
+    #[test]
+    fn real_score_decides_findings_without_precedents() {
+        let config = real_score_config();
+        let noisy = || {
+            finding_at(
+                "noisy-rule: flagged",
+                "maintainability",
+                Severity::High,
+                "x",
+            )
+        };
+        // Empty corpus, and a corpus with nothing similar.
+        for feedback in [
+            vec![],
+            vec![fb("Totally unrelated thing", "performance", Verdict::Tp)],
+        ] {
+            let r = calibrate(vec![noisy()], &feedback, &config, "src/a.rs");
+            assert!(
+                r.findings.is_empty(),
+                "not disputed with {} rows",
+                feedback.len()
+            );
+            assert_eq!(r.suppressed, 1);
+            assert!(r.traces[0].real_p.is_some());
+        }
+        // The index path, empty and with nothing similar.
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::feedback::FeedbackStore::new(dir.path().join("f.jsonl"));
+        let mut idx = crate::feedback_index::FeedbackIndex::build_bm25(&store).unwrap();
+        let r = calibrate_with_index(vec![noisy()], &mut idx, &config, "src/a.rs");
+        assert!(r.findings.is_empty(), "index path, empty index");
+        store
+            .record(&fb("Totally unrelated thing", "performance", Verdict::Tp))
+            .unwrap();
+        let mut idx = crate::feedback_index::FeedbackIndex::build_bm25(&store).unwrap();
+        let r = calibrate_with_index(vec![noisy()], &mut idx, &config, "src/a.rs");
+        assert!(r.findings.is_empty(), "index path, nothing similar");
+        // Without real_score the no-match path still passes findings through.
+        let r = calibrate(vec![noisy()], &[], &CalibratorConfig::default(), "src/a.rs");
+        assert_eq!(r.findings.len(), 1);
     }
 
     #[test]

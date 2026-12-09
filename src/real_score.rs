@@ -63,9 +63,10 @@ fn rule_key(i: &Input) -> Option<String> {
     if let Some(r) = i.rule_id.as_deref().filter(|r| !r.is_empty()) {
         return Some(r.rsplit('/').next().unwrap_or(r).to_string());
     }
-    // A model or agent produced it: a hyphenated title ("use-after-free in
-    // parser") is prose, not a rule id.
-    if i.model.as_deref().is_some_and(|m| !m.is_empty()) || i.agent.is_some() {
+    // A model produced it: a hyphenated title ("use-after-free in parser")
+    // is prose, not a rule id. An external agent's verdict does not block
+    // this: the agent is the judge, not necessarily the finding's source.
+    if i.model.as_deref().is_some_and(|m| !m.is_empty()) {
         return None;
     }
     let head = i.title.trim().split([':', ' ']).next()?;
@@ -83,7 +84,6 @@ fn is_test_path(p: &str) -> bool {
     let p = p.to_ascii_lowercase();
     p.contains("_test.")
         || p.contains(".test.")
-        || p.contains("test_")
         || p.split('/').any(|seg| {
             ["test", "tests", "spec", "fixture", "fixtures"]
                 .iter()
@@ -106,7 +106,12 @@ pub fn features(i: &Input) -> Vec<String> {
         .unwrap_or_default();
     let mut f = vec![
         format!("src={src}"),
-        format!("cat={}", i.category.trim().to_lowercase()),
+        // Folded like a live Finding's category, so "style" or "error
+        // handling" in feedback trains the key live scoring looks up.
+        format!(
+            "cat={}",
+            crate::category::Category::stated(&i.category).map_or("unknown", |c| c.as_str())
+        ),
         format!("ext={ext}"),
         format!("srcxext={src}{ext}"),
     ];
@@ -141,6 +146,12 @@ pub fn train(entries: &[FeedbackEntry], now: &str) -> Option<RealScoreModel> {
         .filter_map(|e| {
             let y = match e.verdict {
                 Verdict::Tp | Verdict::Wontfix => true,
+                // An out-of-scope fp is a real defect tracked elsewhere.
+                Verdict::Fp
+                    if matches!(e.fp_kind, Some(crate::feedback::FpKind::OutOfScope { .. })) =>
+                {
+                    return None;
+                }
                 Verdict::Fp => false,
                 _ => return None,
             };
@@ -246,18 +257,63 @@ mod tests {
     }
 
     #[test]
-    fn hyphenated_llm_or_agent_titles_are_not_rules() {
-        for (model, agent) in [(Some("gpt-6.1-terra"), None), (None, Some("coderabbit"))] {
-            let i = Input {
-                title: "use-after-free in parser".into(),
-                model: model.map(String::from),
-                agent: agent.map(String::from),
+    fn hyphenated_llm_titles_are_not_rules_but_agent_verdicts_keep_the_rule() {
+        let llm = Input {
+            title: "use-after-free in parser".into(),
+            model: Some("gpt-6.1-terra".into()),
+            ..Default::default()
+        };
+        let f = features(&llm);
+        assert!(f.iter().all(|k| !k.starts_with("rule=")), "{f:?}");
+        assert!(f.contains(&"src=llm".into()), "{f:?}");
+        // An external agent's verdict on a rule finding: the judge is not the
+        // finding's source (CodeRabbit on #749).
+        let ext = Input {
+            title: "ignored-io-result: flagged".into(),
+            agent: Some("pal".into()),
+            ..Default::default()
+        };
+        let f = features(&ext);
+        assert!(
+            f.contains(&"rule=ignored-io-result".into()) && f.contains(&"src=rule".into()),
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn categories_fold_like_live_findings() {
+        let cat = |c: &str| {
+            features(&Input {
+                title: "x".into(),
+                category: c.into(),
                 ..Default::default()
-            };
-            let f = features(&i);
-            assert!(f.iter().all(|k| !k.starts_with("rule=")), "{f:?}");
-            assert!(!f.contains(&"src=rule".into()), "{f:?}");
-        }
+            })
+            .into_iter()
+            .find(|k| k.starts_with("cat="))
+            .unwrap()
+        };
+        assert_eq!(cat("Error Handling"), "cat=error-handling");
+        assert_eq!(cat("style"), "cat=maintainability");
+        assert_eq!(cat("bug"), "cat=correctness");
+        assert_eq!(cat(""), "cat=unknown");
+    }
+
+    #[test]
+    fn out_of_scope_fp_is_not_a_false_label() {
+        let mut rows: Vec<_> = (0..MIN_SAMPLES)
+            .map(|k| {
+                entry(
+                    "t",
+                    "c",
+                    "a.rs",
+                    if k % 2 == 0 { Verdict::Tp } else { Verdict::Fp },
+                )
+            })
+            .collect();
+        let mut oos = entry("t", "c", "a.rs", Verdict::Fp);
+        oos.fp_kind = Some(crate::feedback::FpKind::OutOfScope { tracked_in: None });
+        rows.push(oos);
+        assert_eq!(train(&rows, "now").unwrap().n_samples, MIN_SAMPLES);
     }
 
     #[test]
@@ -278,6 +334,14 @@ mod tests {
             ..Default::default()
         };
         assert!(!features(&i).contains(&"test".into()));
+        // `test_` counts only at the start of a path segment.
+        for (p, want) in [
+            ("src/latest_version.rs", false),
+            ("src/test_parser.py", true),
+            ("pkg/foo_test.go", true),
+        ] {
+            assert_eq!(is_test_path(p), want, "{p}");
+        }
     }
 
     #[test]
