@@ -250,6 +250,12 @@ pub struct JudgeMetrics {
     pub cache_hits: u32,
     pub calls: u32,
     pub latency_ms: u64,
+    /// The judge model, set when the judge ran, so a failed call can be
+    /// labelled `judge/<model>` like an axis cell's `axis/<model>`.
+    pub model: Option<String>,
+    /// Judge calls that failed (#801). Non-empty makes the run exit 3 and
+    /// lands in `_meta.incomplete.judge_failed`.
+    pub failed_calls: Vec<crate::judge::JudgeCallFailure>,
 }
 
 /// Borrowed AST state threaded through the review pipeline for a single file.
@@ -973,6 +979,10 @@ pub async fn review_file(
                 judge_metrics.cache_hits += result.cache_hits;
                 judge_metrics.calls += result.calls;
                 judge_metrics.latency_ms += result.latency_ms;
+                judge_metrics.failed_calls.extend(result.failed_calls);
+            }
+            if judge.is_some() {
+                judge_metrics.model = Some(pipeline_config.judge_model.clone());
             }
         }
         tracing::info!(

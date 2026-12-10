@@ -191,8 +191,26 @@ pub fn parse_verdict(s: &str) -> JudgeVerdict {
     }
 }
 
+/// A judge call. The error is returned, not logged: a failed call is a
+/// failed part of the review (#801), which the caller names in
+/// `_meta.incomplete.judge_failed` and turns into exit 3.
 pub trait JudgeLlm: Send + Sync {
-    async fn call(&self, prompt: &str) -> Option<String>;
+    async fn call(&self, prompt: &str) -> anyhow::Result<String>;
+}
+
+/// How much of an unparseable judge answer's report line stderr shows, after
+/// redaction. 300, as `skill_executor::failure_detail` allows a failed
+/// cell's line: room for the reason ahead of a 200-character excerpt.
+const JUDGE_FAILURE_DETAIL_CHARS: usize = 300;
+
+/// One judge call that produced no usable answer (#801): the failure kind,
+/// named like a failed axis cell's (`provider_budget`, `not_json`,
+/// `incomplete`, ...), and the detail, redacted and capped, for the one
+/// stderr line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeCallFailure {
+    pub what: String,
+    pub detail: String,
 }
 
 const JUDGE_SYSTEM_PROMPT: &str =
@@ -210,18 +228,11 @@ impl OpenAiJudge {
 }
 
 impl JudgeLlm for OpenAiJudge {
-    async fn call(&self, prompt: &str) -> Option<String> {
-        match self
-            .client
+    async fn call(&self, prompt: &str) -> anyhow::Result<String> {
+        self.client
             .judge_completion(&self.model, prompt, JUDGE_SYSTEM_PROMPT)
             .await
-        {
-            Ok(response) => Some(response.content),
-            Err(e) => {
-                tracing::warn!(model = %self.model, error = %e, "judge LLM call failed");
-                None
-            }
-        }
+            .map(|response| response.content)
     }
 }
 
@@ -368,6 +379,10 @@ pub struct JudgeResult {
     pub cache_hits: u32,
     pub calls: u32,
     pub latency_ms: u64,
+    /// Calls that failed (#801), one per failed batch. Their findings keep
+    /// their pre-judge disposition (an optional rule's finding is shown, a
+    /// required rule's is withheld), and the run exits 3.
+    pub failed_calls: Vec<JudgeCallFailure>,
 }
 
 /// Judge AST findings against their rule metadata.
@@ -557,33 +572,53 @@ async fn judge_one_batch<J: JudgeLlm>(
     );
     result.calls += 1;
 
-    let Some(response) = llm.call(&prompt).await else {
-        tracing::warn!(
-            batch_size = batch.len(),
-            "judge LLM returned no response for this batch"
-        );
-        return;
+    // #801: a failed call is recorded for the caller to name and exit 3 on,
+    // not logged at a level nobody sees. The batch's verdicts stay `None`.
+    let response = match llm.call(&prompt).await {
+        Ok(response) => response,
+        Err(e) => {
+            let (what, detail) = quorum::skill_executor::describe_call_failure(&e);
+            result.failed_calls.push(JudgeCallFailure { what, detail });
+            return;
+        }
     };
 
+    // #801: an answer the parser cannot read is a failed call too, labelled
+    // with the class a failed axis cell gets (#761). The answer is untrusted
+    // and may echo the reviewed file (#574), and so is serde's error, which
+    // quotes the offending value: the whole line goes through
+    // `redact::for_log` (redact, then cap), not only the excerpt.
+    let unparseable =
+        |class: quorum::skill_output::ParseErrorClass, text: &str, why: String| JudgeCallFailure {
+            what: class.to_string(),
+            detail: crate::redact::for_log(
+                &format!("judge answer {why}: {text}"),
+                JUDGE_FAILURE_DETAIL_CHARS,
+            ),
+        };
+
     let Some(json_str) = extract_json_array(&response) else {
-        tracing::warn!(
-            response_len = response.len(),
-            // #574: the response is untrusted and may echo the reviewed file.
-            response_prefix = %crate::redact::for_log(&response, 200),
-            "judge: no JSON array found in LLM response"
-        );
+        let class = if response.trim().is_empty() {
+            quorum::skill_output::ParseErrorClass::Empty
+        } else {
+            quorum::skill_output::ParseErrorClass::NotJson
+        };
+        result.failed_calls.push(unparseable(
+            class,
+            &response,
+            "has no JSON array".to_owned(),
+        ));
         return;
     };
 
     let verdicts = match serde_json::from_str::<Vec<JudgeResponseItem>>(json_str) {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                // #574: same sink, same untrusted text.
-            json_prefix = %crate::redact::for_log(json_str, 200),
-                "judge: failed to parse JSON response"
-            );
+            result.failed_calls.push(unparseable(
+                quorum::skill_output::ParseErrorClass::WrongSchema,
+                json_str,
+                format!("does not match the verdict schema ({e})"),
+            ));
             return;
         }
     };
@@ -669,6 +704,22 @@ async fn judge_one_batch<J: JudgeLlm>(
             _ => result.uncertain += 1,
         }
     }
+
+    // #801: an answer that parses but leaves findings without a verdict (an
+    // empty array, an omitted item, an item with no usable index) is a
+    // failed call too. Those findings keep their pre-judge disposition, which
+    // is not the review `--judge` asked for, so the run must say so.
+    let ruled = used.iter().filter(|&&u| u).count();
+    if ruled < batch.len() {
+        result.failed_calls.push(JudgeCallFailure {
+            what: "incomplete".to_owned(),
+            detail: format!(
+                "judge answer ruled on {ruled} of {} finding(s); {} left unjudged",
+                batch.len(),
+                batch.len() - ruled
+            ),
+        });
+    }
 }
 
 /// Enforce `judge: required`, dropping findings from rules that declare they
@@ -729,8 +780,10 @@ mod tests {
     }
 
     impl JudgeLlm for MockJudge {
-        async fn call(&self, _prompt: &str) -> Option<String> {
-            self.response.clone()
+        async fn call(&self, _prompt: &str) -> anyhow::Result<String> {
+            self.response
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("mock judge: call failed"))
         }
     }
 
@@ -743,7 +796,14 @@ mod tests {
     }
 
     impl JudgeLlm for EchoJudge {
-        async fn call(&self, prompt: &str) -> Option<String> {
+        async fn call(&self, prompt: &str) -> anyhow::Result<String> {
+            self.echo(prompt)
+                .ok_or_else(|| anyhow::anyhow!("echo judge: no findings in prompt"))
+        }
+    }
+
+    impl EchoJudge {
+        fn echo(&self, prompt: &str) -> Option<String> {
             let start = prompt.find("<findings_to_judge>\n")? + "<findings_to_judge>\n".len();
             let arr = &prompt[start..];
             let end = arr.rfind(']')?;
@@ -1658,6 +1718,54 @@ mod tests {
         assert_eq!(result.uncertain, 0, "a failed call yields no verdict");
         assert_eq!(result.withheld_judge_failed, 1);
         assert!(findings.is_empty(), "required findings must not survive");
+        // #801: the failure is returned for the caller to report, not logged.
+        assert_eq!(
+            result.failed_calls,
+            vec![JudgeCallFailure {
+                what: "other".into(),
+                detail: "mock judge: call failed".into(),
+            }]
+        );
+    }
+
+    /// #801: a typed provider failure keeps its kind, named as a failed axis
+    /// cell's is, so `_meta.incomplete.judge_failed` says what to fix.
+    #[tokio::test]
+    async fn a_typed_call_failure_keeps_its_kind() {
+        struct BudgetJudge;
+        impl JudgeLlm for BudgetJudge {
+            async fn call(&self, _prompt: &str) -> anyhow::Result<String> {
+                Err(quorum::llm_error::LlmCallError {
+                    kind: quorum::llm_error::LlmErrorKind::ProviderBudget,
+                    status: Some(400),
+                    message: "Budget has been exceeded!".into(),
+                    context: "Judge API Error",
+                }
+                .into())
+            }
+        }
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule)];
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&BudgetJudge),
+        )
+        .await;
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "provider_budget");
+        assert!(
+            result.failed_calls[0]
+                .detail
+                .contains("Judge API Error (400): Budget has been exceeded!"),
+            "{:?}",
+            result.failed_calls
+        );
     }
 
     #[tokio::test]
@@ -1777,6 +1885,86 @@ mod tests {
         assert_eq!(result.uncertain, 0);
         assert_eq!(result.withheld_judge_failed, 1);
         assert!(findings.is_empty());
+        // #801: an unparseable answer is a failed call, classed like an
+        // axis cell's parse failure.
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "not_json");
+        assert!(
+            result.failed_calls[0]
+                .detail
+                .contains("not valid json at all"),
+            "{:?}",
+            result.failed_calls
+        );
+    }
+
+    /// #801: a JSON array that is not the verdict schema is `wrong_schema`,
+    /// and its excerpt is redacted before anything can print it.
+    #[tokio::test]
+    async fn wrong_schema_judge_answer_is_a_failed_call() {
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule)];
+        let judge = MockJudge {
+            response: Some(r#"[{"verdict": 1, "key": "AKIAIOSFODNN7EXAMPLE"}]"#.into()),
+        };
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&judge),
+        )
+        .await;
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "wrong_schema");
+        assert!(
+            !result.failed_calls[0]
+                .detail
+                .contains("AKIAIOSFODNN7EXAMPLE"),
+            "{:?}",
+            result.failed_calls
+        );
+    }
+
+    /// #801: an answer that omits a requested finding is a failed call,
+    /// `incomplete`, naming how many were missing; the one it did rule on
+    /// keeps its verdict.
+    #[tokio::test]
+    async fn an_answer_that_omits_a_finding_is_incomplete() {
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule), {
+            let mut f = speculative_finding(rule);
+            f.evidence = vec!["other evidence".into()];
+            f
+        }];
+        let judge = MockJudge {
+            response: Some(format!(
+                r#"[{{"index":0,"rule_id":"{rule}","verdict":"tp","confidence":0.9,"reason":"ok"}}]"#
+            )),
+        };
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&judge),
+        )
+        .await;
+        assert_eq!(result.approved, 1);
+        assert_eq!(result.withheld_judge_failed, 1);
+        assert_eq!(
+            result.failed_calls,
+            vec![JudgeCallFailure {
+                what: "incomplete".into(),
+                detail: "judge answer ruled on 1 of 2 finding(s); 1 left unjudged".into(),
+            }]
+        );
     }
 
     fn speculative_finding(rule: &str) -> Finding {
@@ -1842,49 +2030,24 @@ mod tests {
 
     /// The second half of the enforcement, found by quorum reviewing the first
     /// half. When a judge IS configured but its call fails or omits an item,
-    /// #574: a secret in a malformed response must not reach the log sink.
+    /// #574: a secret in a malformed response must not reach stderr.
     ///
-    /// The judge logs a prefix of the raw response when it will not parse.
-    /// That response is untrusted, and #546 established a model can be talked
-    /// into echoing text straight out of the file it was shown -- so the
-    /// prefix can carry a credential out of the reviewed source. Redaction was
-    /// a chokepoint on the outbound path only (#530); logs are a different
-    /// sink and had nothing.
+    /// A judge answer that will not parse is reported with an excerpt (#801;
+    /// before, a prefix went to the log). That response is untrusted, and #546
+    /// established a model can be talked into echoing text straight out of
+    /// the file it was shown -- so the excerpt can carry a credential out of
+    /// the reviewed source. Redaction was a chokepoint on the outbound path
+    /// only (#530); stderr and logs are different sinks.
     ///
     /// The second assertion is the one that keeps this honest. Without it the
-    /// test passes when nothing is logged at all, which is exactly how a
+    /// test passes when nothing is reported at all, which is exactly how a
     /// "secret never appears" check quietly stops checking.
     #[tokio::test]
-    async fn a_secret_in_a_malformed_response_never_reaches_the_log() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
+    async fn a_secret_in_a_malformed_response_never_reaches_the_report() {
         const SECRET: &str = "ghp_cccccccccccccccccccccccccccccccccccc";
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let sink = Capture(buf.clone());
-        let _sub = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(move || sink.clone())
-                .finish(),
-        );
-
         let rule = "ast-grep:python/some-speculative";
         let mut findings = vec![speculative_finding(rule)];
-        // Not a JSON array, so the "no JSON array found" path logs the prefix.
+        // Not a JSON array, so the `not_json` failure carries an excerpt.
         let judge = MockJudge {
             response: Some(format!(
                 "I could not comply. Here is the config: token={SECRET}"
@@ -1892,7 +2055,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        let _ = judge_findings(
+        let result = judge_findings(
             &mut findings,
             "src",
             "a.rs",
@@ -1904,15 +2067,15 @@ mod tests {
         )
         .await;
 
-        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let reported = format!("{:?}", result.failed_calls);
         assert!(
-            !logged.contains(SECRET),
-            "the secret reached the log sink:\n{logged}"
+            !reported.contains(SECRET),
+            "the secret reached the report:\n{reported}"
         );
         assert!(
-            logged.contains("REDACTED"),
-            "nothing was redacted, so nothing was logged and this test proved \
-             nothing:\n{logged}"
+            reported.contains("REDACTED"),
+            "nothing was redacted, so nothing was reported and this test proved \
+             nothing:\n{reported}"
         );
     }
 
@@ -2095,7 +2258,7 @@ mod tests {
             seen: std::sync::Mutex<usize>,
         }
         impl JudgeLlm for FlakyJudge {
-            async fn call(&self, prompt: &str) -> Option<String> {
+            async fn call(&self, prompt: &str) -> anyhow::Result<String> {
                 // Scoped so the guard is not live across the await below.
                 let first = {
                     let mut seen = self.seen.lock().unwrap();
@@ -2103,7 +2266,7 @@ mod tests {
                     *seen == 1
                 };
                 if !first {
-                    return None;
+                    anyhow::bail!("flaky judge: went quiet");
                 }
                 EchoJudge::default().call(prompt).await
             }
@@ -2143,6 +2306,11 @@ mod tests {
             "only the findings in the failed batch are withheld"
         );
         assert_eq!(findings.len(), JUDGE_BATCH_SIZE);
+        assert_eq!(
+            result.failed_calls.len(),
+            1,
+            "one failed batch, one failure"
+        );
     }
 
     /// #533: "no judge ran" and "the judge ran and failed" are different

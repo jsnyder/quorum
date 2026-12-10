@@ -138,12 +138,20 @@ pub struct ReviewIncomplete {
     /// review cannot read as a complete one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files_failed: Vec<String>,
+    /// Judge calls that failed (#801): `file: judge/model (kind)`, labelled
+    /// like `cells`. The findings they were to rule on keep their pre-judge
+    /// disposition, so the review is not what `--judge` asked for: exit 3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judge_failed: Vec<String>,
 }
 
 impl ReviewIncomplete {
     /// Anything a reader of the JSON or the PR must be told.
     pub fn reportable(&self) -> bool {
-        self.axes_failed > 0 || !self.scope_excluded.is_empty() || !self.files_failed.is_empty()
+        self.axes_failed > 0
+            || !self.scope_excluded.is_empty()
+            || !self.files_failed.is_empty()
+            || !self.judge_failed.is_empty()
     }
 }
 

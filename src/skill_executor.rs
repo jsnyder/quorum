@@ -407,19 +407,18 @@ fn failure_detail(e: &anyhow::Error) -> String {
     crate::redact::for_log(&format!("{e:#}"), 300)
 }
 
-/// What a failed reviewer call was, for a path outside the skill cells
-/// (#809: the single-prompt and ensemble review, `--deep`): the kind the
-/// axes would label it with (`provider_budget`, `truncated`, `other`, ...)
-/// and the provider's message, redacted and capped as a cell's
-/// `failure_detail` is. One classification for every path, so the same
-/// failure reads the same wherever it happened.
+/// A failed model call made outside a skill cell (the judge, #801), described
+/// as a cell's is: the label (`provider_budget`, `truncated`, `other`, ...)
+/// and the redacted, capped detail line for stderr. Same classifier, same
+/// redaction, so a judge failure reads like an axis failure.
+#[must_use]
 pub fn describe_call_failure(e: &anyhow::Error) -> (String, String) {
-    let kind = match classify_reviewer_error(e) {
-        (_, Some(class)) => class.to_string(),
-        (Some(reason), None) => reason.as_str().to_owned(),
+    let what = match classify_reviewer_error(e) {
+        (Some(reason), _) => reason.as_str().to_owned(),
+        (None, Some(class)) => class.to_string(),
         (None, None) => FailureReason::Other.as_str().to_owned(),
     };
-    (kind, failure_detail(e))
+    (what, failure_detail(e))
 }
 
 /// The one stderr line for a cell a fallback model recovered: the review is
