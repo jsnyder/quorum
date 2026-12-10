@@ -117,7 +117,9 @@ pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
     } else {
         error_text(prefix).to_ascii_lowercase()
     };
-    if says_budget_spent(&body) {
+    // HTTP 402 Payment Required is a spent budget whatever its body says
+    // (#777): a depleted account must not send every fallback after it.
+    if status == 402 || says_budget_spent(&body) {
         return LlmErrorKind::ProviderBudget;
     }
     // A timeout is only read from the body of a non-4xx answer: a 4xx that
@@ -223,15 +225,32 @@ fn says_budget_spent(body: &str) -> bool {
     if rate_window {
         return false;
     }
-    let money = ["budget", "spend", "billing", "credit", "insufficient_quota"]
-        .iter()
-        .any(|w| body.contains(w));
+    let money = [
+        "budget",
+        "spend",
+        "billing",
+        "credit",
+        "funds",
+        "balance",
+        "insufficient_quota",
+    ]
+    .iter()
+    .any(|w| body.contains(w));
     let limit = money || (body.contains("quota") && body.contains("plan"));
-    let spent = body.contains("exceed")
-        || body.contains("over budget")
-        || body.contains("over the budget")
-        || body.contains("over your budget")
-        || body.contains("insufficient_quota");
+    let spent = [
+        "exceed",
+        "over budget",
+        "over the budget",
+        "over your budget",
+        "insufficient_quota",
+        "insufficient credit",
+        "insufficient funds",
+        "insufficient balance",
+        "balance is too low",
+        "exhausted",
+    ]
+    .iter()
+    .any(|w| body.contains(w));
     limit && spent
 }
 
@@ -385,5 +404,38 @@ mod tests {
         let credits = "Insufficient credits: your credit balance has been exceeded";
         assert_eq!(classify_http(429, openai_billing), K::ProviderBudget);
         assert_eq!(classify_http(402, credits), K::ProviderBudget);
+    }
+
+    /// #777: a depleted account must not read as a refused request, or
+    /// every fallback model spends another call on it. HTTP 402 is a spent
+    /// budget whatever it says; "insufficient credits" is one under any
+    /// status.
+    #[test]
+    fn payment_required_and_depleted_credit_are_a_spent_budget() {
+        let plain = r#"{"error":{"message":"Insufficient credits"}}"#;
+        assert_eq!(classify_http(402, plain), K::ProviderBudget);
+        assert_eq!(classify_http(402, "{}"), K::ProviderBudget);
+        assert_eq!(classify_http(400, plain), K::ProviderBudget);
+        assert_eq!(classify_http(429, plain), K::ProviderBudget);
+        assert_eq!(
+            classify_http(400, "Your credit balance is too low to access the API"),
+            K::ProviderBudget
+        );
+        assert_eq!(
+            classify_http(400, "Insufficient funds on this account"),
+            K::ProviderBudget
+        );
+        assert_eq!(
+            classify_http(429, "Monthly spend exhausted for this key"),
+            K::ProviderBudget
+        );
+        // A rate window is still a rate limit, even next to money words.
+        assert_eq!(
+            classify_http(
+                429,
+                "Credit quota exhausted: requests per minute limit reached"
+            ),
+            K::ModelRateLimit
+        );
     }
 }
