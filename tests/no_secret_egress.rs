@@ -399,3 +399,58 @@ fn a_zero_context_deletion_inside_a_key_does_not_leave_the_process() {
         "the hunk must be sent, or this proves nothing"
     );
 }
+
+/// #786: a daemon review under `--diff-file` is sent the diff over local
+/// HTTP; it reaches the model only through `change_view` and `post_json`
+/// in the daemon. Both the key in the file and the old key on the hunk's
+/// removed line must stay in.
+#[test]
+fn daemon_diff_review_sends_no_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let subject = write_leaky_source(tmp.path());
+    let diff_path = tmp.path().join("change.patch");
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/leaky.rs b/leaky.rs\n--- a/leaky.rs\n+++ b/leaky.rs\n@@ -1,4 +1,3 @@\n fn main() {{\n-    let api_key = \"sk-OLD{}\";\n-    let removed_hunk_marker_qz = 0;\n+    let api_key = \"{CANARY}\";\n     let s = String::from(\"hi\");\n",
+            &CANARY[3..]
+        ),
+    )
+    .unwrap();
+    let (_out, sent) = support::daemon::review_on_cassette(
+        tmp.path(),
+        "rust_unwrap_finding",
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject.as_os_str(),
+        ],
+    );
+    let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+    // `assert_no_canary` checks this too; stated here because the two
+    // `.all()` checks below would pass on no bodies at all.
+    assert!(
+        !bodies.is_empty(),
+        "the daemon sent the model nothing, so this proves nothing"
+    );
+    assert_no_canary("--daemon --diff-file", &bodies);
+    assert!(
+        bodies.iter().all(|b| !b.contains(&CANARY[3..])),
+        "the old key on the removed line reached the endpoint"
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("unified diff for this file")),
+        "the hunk must be sent, or this proves nothing"
+    );
+    // A removed line beside the old key, in no file the daemon was sent:
+    // present only if the hunk's removed side reached the model.
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("-    let removed_hunk_marker_qz = 0;")),
+        "the hunk's removed lines must be sent, or the old key's redaction is not exercised"
+    );
+}

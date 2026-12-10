@@ -29,6 +29,8 @@
 use assert_cmd::Command;
 use std::path::Path;
 
+pub mod daemon;
+
 /// Every env var that can send a request off this machine.
 ///
 /// Stripped on every spawn. `QUORUM_API_KEY` alone would stop the spending,
@@ -347,6 +349,23 @@ pub fn with_cassette_on<T>(
     cassette: &str,
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
+    with_cassette_env(status, cassette, |env| {
+        let mut cmd = base;
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        f(cmd)
+    })
+}
+
+/// The cassette server behind [`with_cassette_on`], handing `f` the env vars
+/// that point a `quorum` process at it rather than a command: for a process
+/// spawned as a `std::process::Command`, or more than once, such as a daemon
+/// ([`daemon::start`]). Apply them only to a command built by a helper here,
+/// after it has sanitised the env.
+pub fn with_cassette_env<T>(
+    status: u16,
+    cassette: &str,
+    f: impl FnOnce(&[(&'static str, String)]) -> T,
+) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -379,12 +398,13 @@ pub fn with_cassette_on<T>(
         server
     });
 
-    let mut cmd = base;
-    cmd.env("QUORUM_BASE_URL", server.uri())
-        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
-        .env("QUORUM_API_KEY", "sk-cassette-not-a-real-key");
+    let env = [
+        ("QUORUM_BASE_URL", server.uri()),
+        ("QUORUM_ALLOW_PRIVATE_BASE_URL", "1".to_owned()),
+        ("QUORUM_API_KEY", "sk-cassette-not-a-real-key".to_owned()),
+    ];
 
-    let out = f(cmd);
+    let out = f(&env);
 
     let sent = rt.block_on(async {
         server

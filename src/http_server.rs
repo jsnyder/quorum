@@ -40,12 +40,30 @@ pub struct ReviewRequest {
     /// off, the same default as the local path.
     #[serde(default)]
     pub complexity_threshold: u32,
+    /// `--diff-file`: the whole unified diff as the user gave it (#786).
+    /// Parsed here by the one strict parser, and the file's view built by
+    /// `pipeline::change_view`, as on the CLI paths. Malformed, or not
+    /// matching `code`, is an error response, never a plain-file review.
+    #[serde(default)]
+    pub diff: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct ReviewResponse {
     pub findings: Vec<Finding>,
     pub cache_hit: bool,
+    /// True when the review used the request's `diff` (#786). A daemon
+    /// older than the field ignores an unknown `diff` and omits this, so it
+    /// reads as false and the CLI refuses the review instead of showing a
+    /// whole-file one as diff-scoped.
+    #[serde(default)]
+    pub diff_applied: bool,
+    /// True when the daemon matched this file to a section of the diff
+    /// (`pipeline::diff_names_file`). The daemon resolves the path itself;
+    /// in another mount namespace it can fail to, and would stamp every
+    /// finding outside the diff. The CLI compares this with its own match.
+    #[serde(default)]
+    pub diff_names_file: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -55,7 +73,22 @@ pub struct HealthResponse {
     pub cache_size: usize,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// `/review` takes a `diff` (#786). The CLI checks this before sending
+    /// one, so a daemon older than the field (absent reads as false) is
+    /// refused before any review is paid for.
+    #[serde(default)]
+    pub diff: bool,
+    /// The largest `/review` body this daemon accepts, in bytes (#786). The
+    /// CLI checks each request against it before sending; absent (an older
+    /// daemon), it uses its own `MAX_REQUEST_BYTES`.
+    #[serde(default)]
+    pub max_request_bytes: Option<usize>,
 }
+
+/// The largest `/review` body the daemon accepts: axum's default for
+/// `Json`, stated here because the CLI names it when a request (the file
+/// and the whole diff) is over it (#786).
+pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct StatsResponse {
@@ -78,6 +111,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/health", get(health))
         .route("/stats", get(stats))
         .route("/review", post(review))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state)
 }
 
@@ -89,6 +123,8 @@ async fn health(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
         cache_size: cs.size,
         cache_hits: cs.hits,
         cache_misses: cs.misses,
+        diff: true,
+        max_request_bytes: Some(MAX_REQUEST_BYTES),
     })
 }
 
@@ -177,10 +213,20 @@ async fn review(
             out
         }
     };
+    // #786: parsed and ranged as `run_review` does, by the same function.
+    let (parsed_diff, diff_ranges) = match req.diff.as_deref().map(pipeline::parse_diff) {
+        Some(Ok((parsed, ranges))) => (Some(Arc::new(parsed)), ranges),
+        Some(Err(e)) => {
+            return Err((StatusCode::BAD_REQUEST, format!("malformed diff: {e}")));
+        }
+        None => (None, None),
+    };
     let pipeline_cfg = PipelineConfig {
         models,
         feedback,
         complexity_threshold: req.complexity_threshold,
+        diff_ranges,
+        parsed_diff,
         // User rules live beside the feedback log in the state dir (#716).
         user_rules_dir: state
             .feedback_store
@@ -190,8 +236,16 @@ async fn review(
         ..Default::default()
     };
 
+    // #787: a diff that does not match the file cannot be redacted against
+    // it. Checked before any review, as `run_review` does, since the view
+    // is otherwise built only when a model is configured.
+    let file_path = std::path::Path::new(&req.file_path);
+    pipeline::check_diff_matches(file_path, &req.code, &pipeline_cfg)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("{e}")))?;
+    let diff_names_file = pipeline::diff_names_file(file_path, &pipeline_cfg);
+
     let result = pipeline::review_source(
-        std::path::Path::new(&req.file_path),
+        file_path,
         &req.code,
         lang,
         state.llm_reviewer.as_deref(),
@@ -211,6 +265,8 @@ async fn review(
     Ok(Json(ReviewResponse {
         findings: result.findings,
         cache_hit,
+        diff_applied: req.diff.is_some(),
+        diff_names_file,
     }))
 }
 
@@ -331,6 +387,11 @@ mod tests {
             .unwrap();
         let health: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(health.status, "ok");
+        assert!(
+            health.diff,
+            "the daemon advertises that /review takes a diff (#786)"
+        );
+        assert_eq!(health.max_request_bytes, Some(MAX_REQUEST_BYTES));
     }
 
     #[tokio::test]
@@ -456,6 +517,152 @@ mod tests {
             !review.findings.is_empty(),
             "Should find issues in vulnerable Python"
         );
+    }
+
+    /// A git repository holding `a.rs` with `src`, so the diff's paths
+    /// resolve against its root. Returns the absolute path the CLI sends.
+    fn repo_with(src: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let path = dir.path().join("a.rs");
+        std::fs::write(&path, src).unwrap();
+        (dir, path.to_string_lossy().into_owned())
+    }
+
+    async fn post_review(
+        state: &Arc<DaemonState>,
+        body: serde_json::Value,
+    ) -> (StatusCode, Vec<u8>) {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/review")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_string(&body).unwrap()))
+            .unwrap();
+        let resp = build_router(state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, body.to_vec())
+    }
+
+    const DIFF_SRC: &str = "fn a(x: Option<u8>) -> u8 {\n    x.unwrap_or(1)\n}\n\nfn b(y: Option<u8>) -> u8 {\n    y.unwrap()\n}\n";
+    const DIFF_A: &str = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n fn a(x: Option<u8>) -> u8 {\n-    x.unwrap_or(0)\n+    x.unwrap_or(1)\n }\n";
+
+    /// #786: the daemon reviews against the diff it is sent and says so.
+    /// Findings are stamped against it: the `unwrap` in the untouched
+    /// function is outside the change (unstamped without a diff, below).
+    #[tokio::test]
+    async fn review_endpoint_applies_the_diff_and_confirms_it() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC, "diff": DIFF_A }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let review: ReviewResponse = serde_json::from_slice(&body).unwrap();
+        assert!(
+            review.diff_applied,
+            "the daemon must confirm it used the diff"
+        );
+        assert!(
+            review.diff_names_file,
+            "the daemon must say it matched the file to the diff"
+        );
+        let unwrap = review
+            .findings
+            .iter()
+            .find(|f| f.line_start == 6)
+            .unwrap_or_else(|| panic!("no finding on line 6: {:?}", review.findings));
+        assert_eq!(unwrap.in_diff, Some(false));
+    }
+
+    /// A path the daemon cannot resolve to the diff's (another mount
+    /// namespace, a relative path from another cwd) is reviewed as a file
+    /// the diff does not name, and the response says so, so the CLI can
+    /// tell that from the file it matched itself.
+    #[tokio::test]
+    async fn review_endpoint_reports_a_file_it_could_not_match_to_the_diff() {
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({
+                "file_path": "not/on/this/machine/a.rs",
+                "code": DIFF_SRC,
+                "diff": DIFF_A,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let review: ReviewResponse = serde_json::from_slice(&body).unwrap();
+        assert!(review.diff_applied);
+        assert!(!review.diff_names_file);
+    }
+
+    /// Without a diff there is nothing to confirm.
+    #[tokio::test]
+    async fn review_endpoint_without_a_diff_does_not_claim_one() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let review: ReviewResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!review.diff_applied);
+        assert!(review.findings.iter().all(|f| f.in_diff.is_none()));
+    }
+
+    /// A diff the strict parser rejects is a 400 with the parser's reason,
+    /// never a plain-file review.
+    #[tokio::test]
+    async fn review_endpoint_rejects_a_malformed_diff_with_the_reason() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let bad = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,9 +1,9 @@\n fn a(x: Option<u8>) -> u8 {\n";
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC, "diff": bad }),
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("malformed diff"), "{body}");
+    }
+
+    /// A `git diff --no-prefix` patch names no file the parser keeps; the
+    /// daemon refuses it rather than review the file unscoped.
+    #[tokio::test]
+    async fn review_endpoint_rejects_an_unprefixed_diff() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let unprefixed = DIFF_A
+            .replace(" a/a.rs", " a.rs")
+            .replace(" b/a.rs", " a.rs");
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC, "diff": unprefixed }),
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("--dst-prefix=b/"), "{body}");
+    }
+
+    /// A diff that does not match the file (stale) cannot be redacted
+    /// against it, so nothing is reviewed (#787): 422 with the reason.
+    #[tokio::test]
+    async fn review_endpoint_rejects_a_diff_that_does_not_match_the_file() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let stale = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n fn a(x: Option<u8>) -> u8 {\n-    old()\n+    not_in_the_file()\n";
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC, "diff": stale }),
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(body.contains("a.rs"), "the reason names the file: {body}");
     }
 
     #[tokio::test]

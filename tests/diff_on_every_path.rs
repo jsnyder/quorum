@@ -548,26 +548,570 @@ fn deep_says_so_when_the_diff_itself_is_cut() {
     );
 }
 
-/// The daemon has no diff path: it reviews whole files and never sees the
-/// patch. `--daemon --diff-file` used to accept the flag and ignore it.
+/// #786: the daemon is sent the diff and builds the same view, so its
+/// request to the model carries the hunks. It used to be sent no diff,
+/// then (#767) `--daemon --diff-file` was refused.
 #[test]
-fn daemon_with_a_diff_file_is_exit_3_before_any_request() {
+fn daemon_prompt_carries_the_diff() {
     let (_dir, subject_path, diff_path) = project();
     let home = tempfile::tempdir().unwrap();
-    let out = support::quorum(home.path())
+    let (out, sent) = support::daemon::review_on_cassette(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "a daemon diff review completes; stderr:\n{stderr}"
+    );
+    assert_eq!(sent.len(), 1, "one model call; stderr:\n{stderr}");
+    let prompt = prompt_of(&sent[0]);
+    assert_diff_shown("--daemon", &prompt);
+    assert!(
+        !prompt.contains("SENTINEL_FAR_AWAY_BODY"),
+        "the view is the focused one, not the whole file:\n{prompt}"
+    );
+}
+
+/// `review --daemon` with the given args against a fresh AST-only daemon.
+fn review_on_ast_daemon(home: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let daemon_home = tempfile::tempdir().unwrap();
+    let daemon = support::daemon::start(
+        || support::quorum_std_with_quorum_home(daemon_home.path()),
+        daemon_home.path(),
+    );
+    support::quorum(home)
         .arg("review")
         .arg("--daemon")
+        .arg("--json")
         .arg("--daemon-port")
-        .arg("9")
+        .arg(daemon.port.to_string())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A daemon diff review hides findings outside the change, as the CLI
+/// does, and `--show-out-of-diff` shows them. The subject's only `unwrap`
+/// is in `far_away_untouched`, which the diff does not touch.
+#[test]
+fn daemon_diff_review_hides_findings_outside_the_diff() {
+    let (dir, subject_path, diff_path) = project();
+    let src = subject().replace(
+        "\"SENTINEL_FAR_AWAY_BODY\"",
+        "Some(\"SENTINEL_FAR_AWAY_BODY\").unwrap()",
+    );
+    let src = src.replace(
+        "    let n: i32 = text.parse().unwrap();\n",
+        "    let n: i32 = text.parse().unwrap_or(1);\n",
+    );
+    std::fs::write(&subject_path, &src).unwrap();
+    std::fs::write(
+        &diff_path,
+        SUBJECT_DIFF.replace(
+            "+    let n: i32 = text.parse().unwrap();",
+            "+    let n: i32 = text.parse().unwrap_or(1);",
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let args = [
+        "--diff-file".as_ref(),
+        diff_path.as_os_str(),
+        subject_path.as_os_str(),
+    ];
+
+    let hidden = review_on_ast_daemon(home.path(), &args);
+    let stderr = String::from_utf8_lossy(&hidden.stderr);
+    let stdout = String::from_utf8_lossy(&hidden.stdout);
+    assert_eq!(
+        hidden.status.code(),
+        Some(0),
+        "stderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert!(!stdout.contains("unwrap"), "{stdout}");
+    assert!(
+        stderr.contains("outside the diff hidden"),
+        "the hiding is announced; stderr:\n{stderr}"
+    );
+
+    let mut shown_args = args.to_vec();
+    shown_args.push("--show-out-of-diff".as_ref());
+    let shown = review_on_ast_daemon(home.path(), &shown_args);
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        stdout.contains("unwrap") && stdout.contains("\"in_diff\": false"),
+        "{stdout}"
+    );
+    drop(dir);
+}
+
+/// A malformed diff fails before the daemon is asked, with the parser's
+/// reason: never a plain-file review.
+#[test]
+fn daemon_with_a_malformed_diff_is_exit_3() {
+    let (_dir, subject_path, diff_path) = project();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/subject.rs b/src/subject.rs\n--- a/src/subject.rs\n+++ b/src/subject.rs\n@@ -1,9 +1,9 @@\n fn changed(text: &str) -> i32 {\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("Regenerate it with `git diff`"), "{stderr}");
+}
+
+/// A diff that does not match the file (stale) fails before the daemon is
+/// asked, naming the file, as on the local paths (#787).
+#[test]
+fn daemon_with_a_diff_that_does_not_match_is_exit_3() {
+    let (_dir, subject_path, diff_path) = project();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/subject.rs b/src/subject.rs\n--- a/src/subject.rs\n+++ b/src/subject.rs\n@@ -1,2 +1,2 @@\n fn changed(text: &str) -> i32 {\n-    old();\n+    not_in_the_file();\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("subject.rs"), "{stderr}");
+}
+
+/// A stand-in daemon on a loopback port. `/health` answers `health_reply`
+/// and `/review` answers `review_reply`, both with 200. Every request is
+/// recorded until [`FakeDaemon::stop`].
+struct FakeDaemon {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<Vec<String>>,
+}
+
+/// What a daemon older than #786 answers: no findings, and nothing about
+/// the `diff` field it ignored.
+const UNCONFIRMED_REVIEW: &str = r#"{"findings":[],"cache_hit":false}"#;
+
+/// `/health` of a daemon older than #786: no `diff` capability.
+const HEALTH_OLD: &str =
+    r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0}"#;
+/// `/health` of a daemon that takes a diff.
+const HEALTH_DIFF: &str = r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0,"diff":true}"#;
+
+impl FakeDaemon {
+    fn start(health_reply: &'static str, review_reply: &'static str) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let reply = if head.starts_with("GET /health") {
+                    health_reply
+                } else {
+                    review_reply
+                };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                seen.push(head + &String::from_utf8_lossy(&body));
+            }
+            seen
+        });
+        Self { port, stop, handle }
+    }
+
+    /// Stop serving and return every request received.
+    fn stop(self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag.
+        drop(std::net::TcpStream::connect(("127.0.0.1", self.port)));
+        self.handle.join().unwrap()
+    }
+}
+
+fn review_on_fake_daemon(daemon: &FakeDaemon) -> std::process::Output {
+    let (_dir, subject_path, diff_path) = project();
+    let home = tempfile::tempdir().unwrap();
+    support::quorum(home.path())
+        .arg("review")
+        .arg("--daemon")
+        .arg("--json")
+        .arg("--daemon-port")
+        .arg(daemon.port.to_string())
         .arg("--diff-file")
         .arg(&diff_path)
         .arg(&subject_path)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// Version skew, caught before any paid call: a daemon whose `/health`
+/// does not advertise the `diff` capability (older than #786) is never
+/// sent `/review`, the request that would run the model.
+#[test]
+fn a_daemon_without_the_diff_capability_is_exit_3_before_any_review() {
+    let daemon = FakeDaemon::start(HEALTH_OLD, UNCONFIRMED_REVIEW);
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(
-        stderr.contains("--diff-file is not supported with --daemon"),
+        stderr.contains("does not support --diff-file") && stderr.contains("drop --daemon"),
         "{stderr}"
+    );
+    assert!(
+        !seen.iter().any(|r| r.starts_with("POST /review")),
+        "no review may be requested of a daemon that cannot take the diff: {seen:?}"
+    );
+}
+
+/// Belt and braces: a daemon that claims the capability but does not
+/// confirm it used the diff reviewed the whole file. That answer is
+/// refused (exit 3), not shown as a diff-scoped review.
+#[test]
+fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
+    let daemon = FakeDaemon::start(HEALTH_DIFF, UNCONFIRMED_REVIEW);
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("did not confirm"), "{stderr}");
+    let review = seen
+        .iter()
+        .find(|r| r.starts_with("POST /review"))
+        .unwrap_or_else(|| panic!("no review request: {seen:?}"));
+    assert!(
+        review.contains("\"diff\":") && review.contains("unwrap_or(0)"),
+        "the request carries the diff: {review}"
+    );
+}
+
+/// A daemon that applied the diff but could not match the file to it (it
+/// resolves the path in another mount namespace, say) stamped every finding
+/// outside the diff, and the CLI would hide them all. This client matched
+/// the file, so the disagreement is exit 3, not an empty review.
+#[test]
+fn a_daemon_that_did_not_match_the_file_to_the_diff_is_exit_3() {
+    let daemon = FakeDaemon::start(
+        HEALTH_DIFF,
+        r#"{"findings":[],"cache_hit":false,"diff_applied":true,"diff_names_file":false}"#,
+    );
+    let out = review_on_fake_daemon(&daemon);
+    daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("did not match") && stderr.contains("subject.rs"),
+        "{stderr}"
+    );
+}
+
+/// The daemon takes request bodies up to axum's default limit (2 MiB),
+/// and every request carries the file and the whole diff. One over it is
+/// exit 3 saying so, not an opaque failure.
+#[test]
+fn a_daemon_request_over_the_body_limit_is_exit_3_saying_so() {
+    let (dir, _subject, diff_path) = project();
+    let big = dir.path().join("src").join("big.rs");
+    let src: String = (0..40_000)
+        .map(|i| format!("// padding line {i:05} for the request body limit\n"))
+        .collect();
+    std::fs::write(&big, &src).unwrap();
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/big.rs b/src/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.rs\n@@ -0,0 +1,40000 @@\n{added}"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            big.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit"),
+        "{stderr}"
+    );
+}
+
+/// CodeRabbit on #794: a `/health` body that does not decode is reported
+/// as what it is, not as a daemon that needs upgrading.
+#[test]
+fn an_undecodable_daemon_health_response_is_exit_3_with_the_reason() {
+    let daemon = FakeDaemon::start("not json at all", UNCONFIRMED_REVIEW);
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("/health response") && !stderr.contains("does not support"),
+        "{stderr}"
+    );
+    assert!(
+        !seen.iter().any(|r| r.starts_with("POST /review")),
+        "{seen:?}"
+    );
+}
+
+/// A `git diff --no-prefix` patch (`+++ src/subject.rs`) named no file the
+/// parser kept, so the review ran unscoped. It is exit 3 on the local path
+/// and through the daemon, saying how to regenerate it.
+#[test]
+fn an_unprefixed_diff_is_exit_3_on_the_local_and_daemon_paths() {
+    let (_dir, subject_path, diff_path) = project();
+    std::fs::write(
+        &diff_path,
+        SUBJECT_DIFF
+            .replace("--- a/src/subject.rs", "--- src/subject.rs")
+            .replace("+++ b/src/subject.rs", "+++ src/subject.rs"),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let args = [
+        "--diff-file".as_ref(),
+        diff_path.as_os_str(),
+        subject_path.as_os_str(),
+    ];
+    let local = support::quorum(home.path())
+        .arg("review")
+        .arg("--json")
+        .args(args)
+        .output()
+        .unwrap();
+    let daemon = review_on_ast_daemon(home.path(), &args);
+    for (path, out) in [("local", local), ("--daemon", daemon)] {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{path}: {stderr}");
+        assert!(stderr.contains("--dst-prefix=b/"), "{path}: {stderr}");
+    }
+}
+
+/// CodeRabbit on #794: the daemon picks the language from the path it is
+/// sent. A symlink `link.rs` to an extensionless file was sent resolved,
+/// and the daemon refused the target as an unsupported file type.
+#[cfg(unix)]
+#[test]
+fn a_daemon_diff_review_of_a_symlink_keeps_its_file_name() {
+    let (dir, _subject, diff_path) = project();
+    let src = "fn a(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
+    std::fs::write(dir.path().join("real_source"), src).unwrap();
+    let link = dir.path().join("link.rs");
+    std::os::unix::fs::symlink(dir.path().join("real_source"), &link).unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/real_source b/real_source\n--- a/real_source\n+++ b/real_source\n@@ -1,3 +1,3 @@\n fn a(x: Option<u8>) -> u8 {\n-    x.unwrap_or(0)\n+    x.unwrap()\n }\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            link.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "stderr:\n{stderr}"
+    );
+    assert!(stdout.contains("unwrap"), "{stdout}");
+}
+
+/// `first.rs`'s one finding is an `unwrap` on line 3; `last.rs`'s is on
+/// line 2. The daemon's findings carry no file name, so the line tells
+/// whose result was written.
+const FIRST_RS: &str = "fn a(x: Option<u8>) -> u8 {\n    let y = 1;\n    x.unwrap() + y\n}\n";
+const LAST_RS: &str = "fn a(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
+const UNWRAP_RULE: &str = "\"rule_id\": \"local-ast:rust/unwrap-in-non-test\"";
+
+/// Two small files with one `unwrap` finding each around one over the
+/// daemon's 2 MiB body limit, in a git repository. The diff changes one
+/// line of the big file, so it is small.
+fn files_around_an_oversized_one() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
+    let (dir, _subject, diff_path) = project();
+    let first = dir.path().join("src").join("first.rs");
+    let last = dir.path().join("src").join("last.rs");
+    std::fs::write(&first, FIRST_RS).unwrap();
+    std::fs::write(&last, LAST_RS).unwrap();
+    let big = dir.path().join("src").join("big.rs");
+    let body: String = (0..60_000)
+        .map(|i| format!("// padding line {i:05} for the request body limit\n"))
+        .collect();
+    std::fs::write(&big, &body).unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1 +1 @@\n-// old first line\n+// padding line 00000 for the request body limit\n",
+    )
+    .unwrap();
+    (dir, vec![first, big, last], diff_path)
+}
+
+/// CodeRabbit on #794: an oversized file under `--diff-file` is exit 3
+/// with the size diagnostic, and the files reviewed before it are still
+/// written, not discarded.
+#[test]
+fn an_oversized_daemon_request_under_a_diff_keeps_the_completed_results() {
+    let (_dir, files, diff_path) = files_around_an_oversized_one();
+    let home = tempfile::tempdir().unwrap();
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        "--show-out-of-diff".as_ref(),
+        "--diff-file".as_ref(),
+        diff_path.as_os_str(),
+    ];
+    args.extend(files.iter().map(|f| f.as_os_str()));
+    let out = review_on_ast_daemon(home.path(), &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stdout.matches(UNWRAP_RULE).count(),
+        1,
+        "only the first file was reviewed: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"line_start\": 3"),
+        "the finding written is first.rs's: {stdout}"
+    );
+}
+
+/// Under `--diff-file` any daemon failure for a file is exit 3, after the
+/// files completed before it are written: here a 400 for a file type the
+/// daemon does not review, after `first.rs` produced a finding.
+#[test]
+fn a_daemon_error_under_a_diff_is_exit_3_with_completed_results() {
+    let (dir, _subject, diff_path) = project();
+    let first = dir.path().join("src").join("first.rs");
+    std::fs::write(&first, FIRST_RS).unwrap();
+    let notes = dir.path().join("notes.xyz");
+    std::fs::write(&notes, "not code\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--show-out-of-diff".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            first.as_os_str(),
+            notes.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("Unsupported file type"), "{stderr}");
+    assert!(
+        stdout.contains(UNWRAP_RULE) && stdout.contains("\"line_start\": 3"),
+        "first.rs's finding is written: {stdout}"
+    );
+}
+
+/// Without a diff an oversized file is one failed file, as before #786:
+/// its error is reported, the next file is still reviewed, every completed
+/// result is written, and the run is not reported clean.
+#[test]
+fn an_oversized_daemon_request_without_a_diff_fails_that_file_only() {
+    let (_dir, files, _diff) = files_around_an_oversized_one();
+    let home = tempfile::tempdir().unwrap();
+    let args: Vec<&std::ffi::OsStr> = files.iter().map(|f| f.as_os_str()).collect();
+    let out = review_on_ast_daemon(home.path(), &args);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a partial daemon failure with findings, as partial_daemon_failure_is_never_reported_clean pins; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("over the daemon's request size limit"),
+        "the pre-check, not a 413 or a transport error: {stderr}"
+    );
+    assert_eq!(
+        stdout.matches(UNWRAP_RULE).count(),
+        2,
+        "both small files are reviewed and written: {stdout}"
+    );
+}
+
+/// The CLI checks each request against the limit the daemon's `/health`
+/// advertises, before sending it: a request over it never reaches
+/// `/review`.
+#[test]
+fn a_request_over_the_advertised_limit_is_never_sent() {
+    let daemon = FakeDaemon::start(
+        r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0,"diff":true,"max_request_bytes":100}"#,
+        UNCONFIRMED_REVIEW,
+    );
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit (0 KiB)"),
+        "{stderr}"
+    );
+    assert!(
+        !seen.iter().any(|r| r.starts_with("POST /review")),
+        "{seen:?}"
     );
 }

@@ -1960,9 +1960,36 @@ pub fn change_view(
     })
 }
 
+/// `--diff-file` text through the one strict parser, with the ranges read
+/// off that parse (#769). A diff that names no changed file has no ranges
+/// (`None`), so it scopes nothing. The local review and the daemon (#786)
+/// both come through here.
+pub fn parse_diff(
+    text: &str,
+) -> Result<(crate::diff::ParsedDiff, Option<hydration::DiffRanges>), crate::diff::MalformedDiff> {
+    let parsed = crate::diff::ParsedDiff::parse(text)?;
+    let ranges = Some(parsed.ranges()).filter(|r| !r.is_empty());
+    Ok((parsed, ranges))
+}
+
+/// #787: every hunk shown is taken from the whole file, and the old file
+/// rebuilt from it, both redacted first. A diff that does not match the
+/// file (a stale `--diff-file`) cannot be mapped onto it, so its hunks
+/// cannot be redacted: `Err` naming the file, checked before any model
+/// call. The local review and the daemon (#786) both come through here.
+pub fn check_diff_matches(
+    file_path: &Path,
+    source: &str,
+    cfg: &PipelineConfig,
+) -> anyhow::Result<()> {
+    change_view(file_path, source, None, cfg, ViewScope::WholeFile).map(drop)
+}
+
 /// Whether the run's diff names this file at all (changed lines, or only
-/// deletions): what a path that withholds the diff states it left out.
-fn diff_names_file(file_path: &Path, cfg: &PipelineConfig) -> bool {
+/// deletions): what a path that withholds the diff states it left out, and
+/// what the daemon reports so the CLI can tell a file it could not match
+/// from one the diff leaves out (#786).
+pub fn diff_names_file(file_path: &Path, cfg: &PipelineConfig) -> bool {
     cfg.diff_ranges
         .as_ref()
         .is_some_and(|r| diff_lines_for_file(file_path, r).is_some())
