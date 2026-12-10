@@ -5635,7 +5635,10 @@ fn github_api_base_from_env() -> Result<Option<String>, String> {
                 .map_err(|e| format!("QUORUM_GITHUB_API_BASE rejected: {e}"))?;
             Ok(Some(b))
         }
-        Err(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("QUORUM_GITHUB_API_BASE rejected: not valid Unicode".to_string())
+        }
     }
 }
 

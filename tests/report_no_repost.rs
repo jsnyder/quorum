@@ -388,3 +388,25 @@ fn a_failed_access_check_for_one_replier_does_not_block_the_others() {
         std::fs::read_to_string(home.path().join(".quorum/feedback_pulled.jsonl")).unwrap();
     assert!(!ledger.contains("\"comment_id\":3"), "{ledger}");
 }
+
+/// A `QUORUM_GITHUB_API_BASE` that is not valid Unicode is a configuration
+/// error, not "unset": treating it as unset would send the token to the
+/// default host while the user believes it goes elsewhere.
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_github_api_base_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir().unwrap();
+    let out = support::quorum(home.path())
+        .env("GITHUB_TOKEN", "ghp-not-a-real-token")
+        .env(
+            "QUORUM_GITHUB_API_BASE",
+            std::ffi::OsStr::from_bytes(b"https://ghes.\xff/api/v3"),
+        )
+        .args(["feedback", "--pull", "acme/widget#7"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("QUORUM_GITHUB_API_BASE"), "{err}");
+}
