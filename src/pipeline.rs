@@ -3763,15 +3763,22 @@ mod tests {
         // mid-loop when the next `+++ b/` header appears, and once after the
         // loop for the last file. A single-file diff exercises only the second,
         // which is how the first version of this test stayed green while the
-        // mid-loop path still dropped empty files.
+        // mid-loop path still dropped empty files. Hunk bodies match their
+        // counts (#769): without a `diff --git` line, the counts are what end
+        // the first hunk before `--- a/src/last.rs`.
         let diff = "--- a/src/first.rs\n\
                     +++ b/src/first.rs\n\
                     @@ -10,5 +9,0 @@\n\
                     -removed one\n\
+                    -r2\n\
+                    -r3\n\
+                    -r4\n\
+                    -r5\n\
                     --- a/src/last.rs\n\
                     +++ b/src/last.rs\n\
                     @@ -3,2 +2,0 @@\n\
-                    -removed two\n";
+                    -removed two\n\
+                    -r7\n";
         let ranges = crate::hydration::parse_unified_diff(diff);
 
         for name in ["src/first.rs", "src/last.rs"] {

@@ -668,53 +668,20 @@ pub fn function_spans(tree: &tree_sitter::Tree, lang: Language) -> Vec<(u32, u32
 
 /// Parse a unified diff to extract changed line ranges per file.
 /// Returns Vec<(file_path, Vec<(start_line, end_line)>)>
+///
+/// Read off [`crate::focus::diff_sections`], the same parse the hunk text
+/// comes from, so the ranges and the hunks agree on every file (#769).
+///
+/// #562: a file is recorded even when it has no ranges. A deletion-only
+/// file legitimately contributes none, and dropping it made it
+/// indistinguishable from a file the diff never mentioned -- which is what
+/// let `classify_in_diff` stamp `Some(false)` on findings it could not
+/// possibly attribute.
 pub fn parse_unified_diff(diff: &str) -> DiffRanges {
-    let mut results = Vec::new();
-    let mut current_file: Option<String> = None;
-    let mut current_ranges: Vec<(u32, u32)> = Vec::new();
-
-    for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            // Save previous file.
-            //
-            // #562: recorded even when it has no ranges. A deletion-only file
-            // legitimately contributes none, and dropping it here made it
-            // indistinguishable from a file the diff never mentioned --
-            // which is what let `classify_in_diff` stamp `Some(false)` on
-            // findings it could not possibly attribute.
-            if let Some(file) = current_file.take() {
-                results.push((file, std::mem::take(&mut current_ranges)));
-            }
-            current_file = Some(path.to_string());
-        } else if line.starts_with("@@ ") {
-            // Parse @@ -old,count +new,count @@ format
-            if let Some(plus_part) = line.split('+').nth(1) {
-                let nums: Vec<&str> = plus_part
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if let Some(start_str) = nums.first()
-                    && let Ok(s) = start_str.parse::<u32>()
-                {
-                    // Count is optional in unified diff format (defaults to 1).
-                    // "@@ -10 +10 @@" means a single-line change at line 10.
-                    let count = nums.get(1).and_then(|c| c.parse::<u32>().ok()).unwrap_or(1);
-                    // Pure-deletion hunks (+N,0) have count==0 and contribute no
-                    // changed lines on the new side — skip rather than emit a
-                    // garbage (N, N-1) range from saturating_sub underflow.
-                    if count > 0 {
-                        current_ranges.push((s, s + count - 1));
-                    }
-                }
-            }
-        }
-    }
-    // Save last file (see above: kept even with no ranges).
-    if let Some(file) = current_file {
-        results.push((file, current_ranges));
-    }
-
-    results
+    crate::focus::diff_sections(diff)
+        .into_iter()
+        .map(|s| (s.path.to_string(), s.changed_ranges()))
+        .collect()
 }
 
 fn find_callers_of(
@@ -1133,17 +1100,29 @@ fn another_unrelated() -> i32 { 99 }
 
     #[test]
     fn parse_diff_extracts_ranges() {
+        // Hunk bodies match their headers' counts (#769): with no
+        // `diff --git` line between files, the counts are what say the
+        // first hunk is over, so a short body would swallow the next header.
         let diff = "\
 --- a/src/auth.py
 +++ b/src/auth.py
 @@ -10,5 +10,8 @@ def login():
+ c1
+ c2
+ c3
+ c4
+ c5
 +    validate(user)
 +    check_token(token)
 +    return True
 --- a/src/db.py
 +++ b/src/db.py
 @@ -20,3 +20,5 @@ def query():
+ d1
+ d2
+ d3
 +    cursor.execute(sql)
++    return cursor
 ";
         let parsed = parse_unified_diff(diff);
         assert_eq!(parsed.len(), 2);

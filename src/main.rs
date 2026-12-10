@@ -1775,10 +1775,10 @@ fn build_review_file(
     // told what changed on every path (#762).
     match quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref()) {
         Some(view) => {
-            // The range parser and the hunk reader disagree about this file
-            // (e.g. an added `++ b/x` line, which renders as a `+++ b/x`
-            // header to the former only). Said, not hidden: the model gets
-            // the line numbers but not the edit.
+            // The ranges and the hunks come from one parse (#769), so this
+            // is a file whose hunk text did not fit the cap at all (a hunk
+            // header longer than `MAX_HUNK_BYTES`). Said, not hidden: the
+            // model gets the line numbers but not the edit.
             if view.kind.hunks_missing() {
                 eprintln!("{}", hunks_missing_warning(file_str));
             }
@@ -1809,7 +1809,7 @@ fn build_review_file(
 }
 
 /// The stderr warning for a file whose changed lines have no hunk text
-/// (#762; the parser disagreement is #769). The path is repository content,
+/// (#762). The path is repository content,
 /// so it goes through `redact::for_log`, which neutralises control
 /// characters before they reach a terminal.
 fn hunks_missing_warning(file_str: &str) -> String {

@@ -362,12 +362,87 @@ fn new_file_is_announced_not_repeated_as_a_diff() {
     }
 }
 
-/// The two diff readers disagree: an added line `++ b/src/small.rs` renders
-/// as `+++ b/src/small.rs`, which the range parser takes for a file header
-/// and the hunk reader (which counts hunk lengths) does not. The ranges
-/// then name a changed line in small.rs that has no hunk text. The run must
-/// say so on stderr, and the model must still get the changed line numbers
-/// rather than a view that passes for one without a change.
+/// #769: an added line whose content is `++ b/src/other.rs` renders as
+/// `+++ b/src/other.rs`. The range parser used to take it for a file header
+/// and the hunk reader (which counts hunk lengths) did not, so subject.rs's
+/// second hunk became other.rs's changed lines: other.rs was announced as
+/// having changed lines and no hunk text, and subject.rs's focused view
+/// left out the function its own diff changed. One parser now feeds both.
+#[test]
+fn a_body_line_that_looks_like_a_header_is_not_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (subject_path, diff_path) = write_fixture(tmp.path());
+    // subject() with a raw string whose second line is `++ b/src/other.rs`,
+    // so the source matches the diff's post-image.
+    let source = subject().replacen(
+        "fn changed(text: &str) -> i32 {\n",
+        "fn changed(text: &str) -> i32 {\n    let _doc = r\"\n++ b/src/other.rs\n\";\n",
+        1,
+    );
+    std::fs::write(&subject_path, &source).unwrap();
+    let other = tmp.path().join("src").join("other.rs");
+    std::fs::write(&other, "fn other() -> u8 {\n    1\n}\n").unwrap();
+    let far = source
+        .lines()
+        .position(|l| l.starts_with("fn far_away_untouched"))
+        .unwrap()
+        + 1;
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/subject.rs b/src/subject.rs\n--- a/src/subject.rs\n+++ b/src/subject.rs\n\
+             @@ -1,5 +1,6 @@\n fn changed(text: &str) -> i32 {{\n     let _doc = r\"\n+++ b/src/other.rs\n \";\n\
+             -    text.parse::<i32>().unwrap_or(0)\n+    text.parse::<i32>().unwrap()\n }}\n\
+             @@ -{far},3 +{far},3 @@\n fn far_away_untouched() -> &'static str {{\n\
+             -    \"OLD_BODY\"\n+    \"SENTINEL_FAR_AWAY_BODY\"\n }}\n"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(&subject_path)
+            .arg(&other)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("no hunk text"),
+        "no file may have changed lines without hunk text:\n{stderr}"
+    );
+    let bodies = user_message_per_request(&sent);
+    let subject_bodies: Vec<&String> = bodies
+        .iter()
+        .filter(|b| filename_of(b).ends_with("subject.rs"))
+        .collect();
+    assert!(!subject_bodies.is_empty(), "subject.rs was never sent");
+    for body in subject_bodies {
+        assert_eq!(view_of(body), view("focused", true, false), "{body}");
+        assert!(
+            body.contains("===== unified diff for this file"),
+            "the diff section must be present:\n{body}"
+        );
+        assert!(
+            body.contains("\n+++ b/src/other.rs\n"),
+            "the added line stays in the hunk:\n{body}"
+        );
+        assert!(
+            body.contains(&format!("{}|     \"SENTINEL_FAR_AWAY_BODY\"", far + 1)),
+            "the second hunk's function is in the view:\n{body}"
+        );
+    }
+}
+
+/// The diff names a changed line in small.rs, but no hunk text can be cut
+/// out for it: its only hunk header is longer than the hunk byte cap, so
+/// nothing of it fits. The run must say so on stderr, and the model must
+/// still get the changed line numbers rather than a view that passes for
+/// one without a change.
 #[test]
 fn changed_lines_without_hunk_text_are_announced_and_listed() {
     let tmp = tempfile::tempdir().unwrap();
@@ -378,9 +453,12 @@ fn changed_lines_without_hunk_text_are_announced_and_listed() {
         "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
     )
     .unwrap();
+    let oversized_context = "x".repeat(70 * 1024);
     std::fs::write(
         &diff_path,
-        "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,1 +1,2 @@\n fn x() {}\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@\n-a\n+b\n",
+        format!(
+            "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@ {oversized_context}\n-a\n+b\n"
+        ),
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
