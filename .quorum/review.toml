@@ -8,6 +8,7 @@ notes = [
   "quorum is a binary crate with a lib target consumed only by its own bin and tests, all in this tree and updated in the same change. Adding a required field or argument to a pub item breaks nothing downstream.",
   "Tests must not mutate process environment (no set_var) or spawn the binary except through tests/support; both are enforced by guard tests.",
   "Findings on redaction code see [REDACTED] in place of credential-shaped fixtures; do not report the placeholder itself as a defect.",
+  "Principles (docs/PRINCIPLES.md): report any change that breaks one, even in surrounding code. (1) Fail fast with useful output: a configured input that fails exits non-zero naming what failed and the way out. Flag a parse error read as a default, an unreadable file or manifest skipped, an Err turned into None/unwrap_or_default()/let _ with no message, an unannounced fallback to a weaker path, and a failure reported only through tracing::warn (hidden by default). (2) A partial result names what it left out, in the output and the exit code. (3) Config is resolved in one place; secrets never reach argv, logs or output. (4) The binary carries its rules, skills and prompts; nothing is read from the source or build tree at run time. (5) stdout is data, stderr is for people. (6) State files written by older versions still load; one that cannot is an error naming it.",
 ]
 
 # Deliberately defective or vulnerable fixture code: planted so reviewers can

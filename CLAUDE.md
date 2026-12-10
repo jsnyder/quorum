@@ -136,7 +136,7 @@ Test fixtures in `rules/<language>/tests/`. Gap analysis in `docs/feedback-patte
 
 ## Constraints
 
-- **Fail fast; no hidden errors** (maintainer decision, 2026-12-09). When something the user configured fails, the run says so and exits non-zero with the reason and the way out; it does not quietly degrade. A fallback is acceptable only when it is the documented default for a missing optional input (no API key means AST-only) and it is announced on stderr. A `tracing::warn!` alone is not "announced": it is hidden at the default log level. New code follows this; existing silent fallbacks are bugs to fix when found.
+- **Fail fast; no hidden errors** (maintainer decision, 2026-12-09). When something the user configured fails, the run says so and exits non-zero with the reason and the way out; it does not quietly degrade. A fallback is acceptable only when it is the documented default for a missing optional input (no API key means AST-only) and it is announced on stderr. A `tracing::warn!` alone is not "announced": it is hidden at the default log level. New code follows this; existing silent fallbacks are bugs to fix when found. The full list reviewers check, fail fast first, is `docs/PRINCIPLES.md`; `.quorum/review.toml` puts a short form of it in every quorum review.
 
 - All secrets redacted before LLM calls (always-on), at a single chokepoint:
   `OpenAiClient::post_json` (`src/llm_client.rs`) redacts every string in the
