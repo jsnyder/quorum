@@ -1,0 +1,64 @@
+// Fixture: err-arm-swallowed
+// Every `ruleid` line must match and no `ok` line may (checked by
+// rust_silent_failure_rules_match_exactly_their_annotated_lines).
+use std::fs;
+
+fn load_rules(roots: &[PathBuf]) -> Vec<Rule> {
+    for dir in roots {
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(m) => m,
+            Err(_) => continue, // ruleid: err-arm-swallowed
+        };
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => String::new(), // ruleid: err-arm-swallowed
+    };
+    let parsed = match serde_json::from_str::<Model>(&text) {
+        Ok(m) => Some(m),
+        Err(_) => None, // ruleid: err-arm-swallowed
+    };
+    match save(&model) {
+        Ok(()) => {}
+        Err(_) => {} // ruleid: err-arm-swallowed
+    }
+    match load_all() {
+        Ok(v) => v,
+        Err(e) => return Vec::new(), // ruleid: err-arm-swallowed
+    }
+}
+
+fn benign() {
+    // Missing file is the documented "no rules" case.
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), // ok: err-arm-swallowed
+        Err(e) => return Err(e.into()),
+    };
+    // An unset environment variable is not an error.
+    let base = match std::env::var("QUORUM_GITHUB_API_BASE") {
+        Ok(b) => Some(b),
+        Err(_) => None, // ok: err-arm-swallowed
+    };
+    // The error is reported.
+    match save(&model) {
+        Ok(()) => {}
+        Err(e) => eprintln!("save failed: {e}"), // ok: err-arm-swallowed
+    }
+    // Option, not Result.
+    match map.get("k") {
+        Some(v) => v,
+        None => continue, // ok: err-arm-swallowed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn t() {
+        match fs::read_to_string("x") {
+            Ok(t) => t,
+            Err(_) => String::new(), // ok: err-arm-swallowed
+        };
+    }
+}

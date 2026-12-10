@@ -1,0 +1,48 @@
+id: err-arm-swallowed
+language: Rust
+severity: hint
+message: "This `Err` arm does nothing, or returns an empty default (`None`, `{}`, `continue`, an empty collection), so the error is discarded. Check whether a caller needs to know: a permission error or a corrupt file that reads as \"absent\" makes the run look clean when it is not. Handle the cases you expect (e.g. `ErrorKind::NotFound`) and report or propagate the rest. Noise is expected here; the judge decides."
+note: "#760 (umbrella #759). Arms guarded on `NotFound` are excluded (the missing-file case is usually the documented default), and so are matches on `std::env::var` (unset is not an error). An optional `return` before the default counts. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+rule:
+  kind: match_arm
+  not:
+    any:
+      - matches: in-test-code
+      - has:
+          field: pattern
+          regex: 'NotFound'
+      - inside:
+          kind: match_block
+          inside:
+            kind: match_expression
+            has:
+              field: value
+              regex: '^(std::)?env::var(_os)?\('
+  all:
+    - has:
+        field: pattern
+        regex: '^Err\b'
+    - has:
+        field: value
+        regex: '^(return\s+)?(\{\s*\}|\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))$'

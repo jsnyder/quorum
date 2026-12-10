@@ -1,0 +1,126 @@
+id: unwrap-or-default-on-fallible
+language: Rust
+severity: hint
+message: "A `Result` from a fallible call (serialize, parse, file system, load, HTTP body) is replaced by a default, so the error is discarded. Check whether a caller needs to know: an empty TOML or JSON string written to disk, or an empty store treated as \"no data\", hides a real failure. Propagate with `?` or say on stderr what failed. Noise is expected here; the judge decides."
+note: "#760 (umbrella #759). Narrowed from `$X.unwrap_or_default()`, which matched every `Option` default and was the noisiest of the silent-failure prototypes (76 production hits on quorum's src/). Only receivers that return `Result` count: serde_json/toml to_*/from_*, std::fs::* (not canonicalize, whose fallback is the path as given), load_*, and an HTTP `.text()`/`.json()` body. Shapes silent-error-conversion already reports (`.unwrap_or_default()` or `.ok()` on fs::read*, from_str, env::var, parse) are left to it. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  fallible-call:
+    any:
+      - kind: call_expression
+        has:
+          field: function
+          any:
+            - regex: '^(std::)?fs::\w+$'
+            - regex: '^(serde_json|toml)::(to|from)_\w+(::<.*>)?$'
+            - regex: '(^|::|\.)load_\w*$'
+          not:
+            regex: '::canonicalize$'
+      # An HTTP body: blocking `resp.text()`, `resp.text().await`, or
+      # `block_on(resp.text())`.
+      - kind: call_expression
+        all:
+          - has: { field: function, regex: '\.(text|json)(::<.*>)?$' }
+          - has: { field: arguments, regex: '^\(\s*\)$' }
+      - kind: await_expression
+        has:
+          kind: call_expression
+          has:
+            field: function
+            regex: '\.(text|json)(::<.*>)?$'
+      - kind: call_expression
+        has:
+          field: function
+          regex: '(^|\.)block_on$'
+        all:
+          - has:
+              field: arguments
+              has:
+                kind: call_expression
+                has:
+                  field: function
+                  regex: '\.(text|json)(::<.*>)?$'
+  # A verbatim copy of silent-error-conversion's `rule:`, so a shape it
+  # already reports is not reported twice. Pinned equal by
+  # silent_failure_rules_dedupe_against_silent_error_conversion_verbatim.
+  covered-by-silent-error-conversion:
+    kind: call_expression
+    has:
+      field: function
+      kind: field_expression
+      all:
+        - has:
+            field: field
+            regex: "^(ok|unwrap_or_default)$"
+        - has:
+            field: value
+            kind: call_expression
+            has:
+              field: function
+              regex: "(fs::(read_to_string|read|read_dir|metadata)|serde_json::from_str|std::env::var|\\.parse|::from_str)"
+              stopBy: end
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+rule:
+  kind: call_expression
+  not:
+    any:
+      - matches: in-test-code
+      - matches: covered-by-silent-error-conversion
+  any:
+    # $X.unwrap_or_default()
+    - has:
+        field: function
+        kind: field_expression
+        all:
+          - has: { field: field, regex: '^unwrap_or_default$' }
+          - has: { field: value, matches: fallible-call }
+    # $X.unwrap_or_else(|_| ...)
+    - all:
+        - has:
+            field: function
+            kind: field_expression
+            all:
+              - has: { field: field, regex: '^unwrap_or_else$' }
+              - has: { field: value, matches: fallible-call }
+        - has:
+            field: arguments
+            has:
+              kind: closure_expression
+              has:
+                field: parameters
+                regex: '^\|\s*_\s*\|$'
+    # $X.ok().unwrap_or(...)
+    - has:
+        field: function
+        kind: field_expression
+        all:
+          - has: { field: field, regex: '^unwrap_or$' }
+          - has:
+              field: value
+              kind: call_expression
+              not:
+                matches: covered-by-silent-error-conversion
+              has:
+                field: function
+                kind: field_expression
+                all:
+                  - has: { field: field, regex: '^ok$' }
+                  - has: { field: value, matches: fallible-call }

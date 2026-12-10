@@ -1,0 +1,36 @@
+id: filter-map-ok
+language: Rust
+severity: hint
+message: "Items whose `Result` is `Err` are dropped from the iterator (`filter_map(.. .ok())`, `filter_map(Result::ok)`, `lines().flatten()`, `lines().map_while(Result::ok)`), so a malformed record or a read error disappears without a trace. Check whether a caller needs to know: a corrupt ledger or store line that silently vanishes changes what the program believes it has. Count the failures and report them, or collect into `Result<Vec<_>, _>`. Noise is expected here; the judge decides."
+note: "#760 (umbrella #759). `.metadata().ok()` inside filter_map is excluded (a file that vanished between listing and stat is not an error). `flatten()` counts only directly after `.lines()`, so flattening Options does not match. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+rule:
+  not:
+    matches: in-test-code
+  any:
+    - pattern: $X.filter_map(|$A| $B.ok())
+      not:
+        pattern: $X.filter_map(|$A| $C.metadata().ok())
+    - pattern: $X.filter_map(Result::ok)
+    - pattern: $Y.lines().flatten()
+    - pattern: $Y.lines().map_while(Result::ok)

@@ -419,6 +419,17 @@ mod tests {
 
     use super::*;
 
+    /// The silent-failure candidates of #759/#760. Recall rules: the judge
+    /// decides whether a discarded error matters, so each is speculative.
+    const SILENT_FAILURE_RUST_RULES: [&str; 6] = [
+        "err-arm-swallowed",
+        "err-arm-warn-only",
+        "filter-map-ok",
+        "if-let-ok-no-else",
+        "let-underscore-result",
+        "unwrap-or-default-on-fallible",
+    ];
+
     /// Prod-only rules must not fire in test files. `assert-in-prod-code`
     /// produced 26 of 26 surfaced findings on one real Python diff, every one
     /// against `tests/test_*.py`. Precision that bad trains skimming and feeds
@@ -1187,6 +1198,101 @@ rule:
             assert_eq!(
                 actual, expected,
                 "{stem}: matches (left) differ from `# ruleid:` annotations (right)"
+            );
+        }
+    }
+
+    /// The silent-failure rules of #760, measured over quorum's own `src/`,
+    /// and narrowed because the broad prototypes were about 10 real in 108.
+    /// The narrowing lives in the `// ok:` cases (best-effort flush, a
+    /// NotFound-only arm, an `Option` default, code under `#[cfg(test)]`), so
+    /// they are assertions here and not documentation: every match must start
+    /// on a `// ruleid: <id>` line and every such line must be matched. A
+    /// benign shape that starts matching goes red, and so does a positive
+    /// that stops.
+    #[test]
+    fn rust_silent_failure_rules_match_exactly_their_annotated_lines() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let rust: SupportLang = "rust".parse().unwrap();
+
+        for stem in SILENT_FAILURE_RUST_RULES {
+            let rule_path = project_dir.join(format!("rules/rust/{stem}.yml"));
+            let yaml = std::fs::read_to_string(&rule_path)
+                .unwrap_or_else(|e| panic!("{}: {e}", rule_path.display()));
+            let rules: Vec<RuleConfig<SupportLang>> =
+                from_yaml_string(&yaml, &GlobalRules::default()).unwrap();
+
+            let path = project_dir.join(format!("rules/rust/tests/{stem}.rs"));
+            let source = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let positive = format!("// ruleid: {stem}");
+            let negative = format!("// ok: {stem}");
+            let mut expected: Vec<usize> = Vec::new();
+            let mut negatives = 0;
+            for (i, line) in source.lines().enumerate() {
+                if line.contains(&positive) {
+                    expected.push(i + 1);
+                } else if line.contains(&negative) {
+                    negatives += 1;
+                }
+            }
+            assert!(!expected.is_empty(), "{stem}: fixture has no positives");
+            assert!(negatives > 0, "{stem}: fixture has no `// ok:` cases");
+
+            let root = rust.ast_grep(&source);
+            let mut actual: Vec<usize> = root
+                .root()
+                .find_all(&rules[0].matcher)
+                .map(|m| m.start_pos().line() + 1)
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(
+                actual, expected,
+                "{stem}: matched lines (left) differ from `// ruleid:` annotations (right)"
+            );
+        }
+    }
+
+    fn bundled_rust_rule_yaml(stem: &str) -> serde_yaml::Value {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("rules/rust/{stem}.yml"));
+        let text =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    /// Two #760 rules skip what silent-error-conversion already reports, via a
+    /// local util that copies that rule's `rule:` block (rules are loaded one
+    /// file at a time, so there is no shared util to reference). If either side
+    /// is edited alone, a shape is reported twice or by neither rule.
+    #[test]
+    fn silent_failure_rules_dedupe_against_silent_error_conversion_verbatim() {
+        let source = bundled_rust_rule_yaml("silent-error-conversion");
+        let expected = &source["rule"];
+        assert!(expected.is_mapping(), "silent-error-conversion has no rule");
+        for stem in ["unwrap-or-default-on-fallible", "let-underscore-result"] {
+            let copy = &bundled_rust_rule_yaml(stem)["utils"]["covered-by-silent-error-conversion"];
+            assert_eq!(
+                copy, expected,
+                "{stem}: utils.covered-by-silent-error-conversion differs from \
+                 silent-error-conversion.yml's rule"
+            );
+        }
+    }
+
+    /// The six #760 rules each carry the same `in-test-code` util (no shared
+    /// util registry for bundled rules). One copy fixed and five not would make
+    /// the rules disagree about what counts as test code.
+    #[test]
+    fn silent_failure_rules_share_one_in_test_code_util() {
+        let first = SILENT_FAILURE_RUST_RULES[0];
+        let reference = bundled_rust_rule_yaml(first)["utils"]["in-test-code"].clone();
+        assert!(reference.is_mapping(), "{first}: no utils.in-test-code");
+        for stem in &SILENT_FAILURE_RUST_RULES[1..] {
+            assert_eq!(
+                bundled_rust_rule_yaml(stem)["utils"]["in-test-code"],
+                reference,
+                "{stem}: utils.in-test-code differs from {first}'s"
             );
         }
     }
@@ -1993,7 +2099,10 @@ metadata:
             "silent-error-conversion",
             "expect-empty-message",
             "string-byte-slice",
-        ] {
+        ]
+        .into_iter()
+        .chain(SILENT_FAILURE_RUST_RULES)
+        {
             let key = format!("ast-grep:rust/{id}");
             let meta = metadata
                 .get(&key)

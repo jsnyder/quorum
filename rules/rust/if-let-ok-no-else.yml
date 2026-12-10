@@ -1,0 +1,84 @@
+id: if-let-ok-no-else
+language: Rust
+severity: hint
+message: "`if let Ok(..)` with no `else` runs only on success; on `Err` nothing happens and nothing is said. Check whether a caller needs to know: a config or manifest that fails to read or parse looks the same as one that is absent. Add an `else` that reports or propagates the error, or handle the cases you expect (e.g. `ErrorKind::NotFound`). Noise is expected here; the judge decides."
+note: "#760 (umbrella #759). Excluded: a branch that `return`s (a parse cascade, where falling through to the next attempt is the error path), and scrutinees whose failure is not an error worth reporting: `std::env::var` (unset), `.lock()`/`.read()`/`.write()` with no arguments (a poisoned cache lock), and `canonicalize` (falls back to the path as given). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+  benign-scrutinee:
+    kind: call_expression
+    any:
+      - has:
+          field: function
+          regex: '^(std::)?env::var(_os)?$|(^|::)canonicalize$'
+      - all:
+          - has:
+              field: function
+              kind: field_expression
+              has:
+                field: field
+                regex: '^(lock|read|write|canonicalize)$'
+          - has:
+              field: arguments
+              regex: '^\(\s*\)$'
+  ok-let:
+    kind: let_condition
+    has:
+      field: pattern
+      regex: '^Ok\('
+rule:
+  kind: if_expression
+  not:
+    any:
+      - matches: in-test-code
+      - has:
+          field: alternative
+          kind: else_clause
+      # A cascade: on success it returns, on Err it falls through to the
+      # next attempt.
+      - has:
+          field: consequence
+          has:
+            any:
+              - kind: return_expression
+              - kind: expression_statement
+                has:
+                  kind: return_expression
+      - has:
+          field: condition
+          any:
+            - kind: let_condition
+              has: { field: value, matches: benign-scrutinee }
+            - kind: let_chain
+              has:
+                kind: let_condition
+                all:
+                  - has: { field: pattern, regex: '^Ok\(' }
+                  - has: { field: value, matches: benign-scrutinee }
+  has:
+    field: condition
+    any:
+      - matches: ok-let
+      # Anywhere in a let chain, not only first.
+      - kind: let_chain
+        has:
+          matches: ok-let
