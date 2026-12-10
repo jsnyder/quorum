@@ -624,10 +624,6 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub no_color: bool,
 
-    /// Show finding provenance
-    #[arg(long)]
-    pub provenance: bool,
-
     /// Send review request to running daemon instead of parsing locally
     #[arg(long)]
     pub daemon: bool,

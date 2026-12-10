@@ -225,8 +225,114 @@ fn note_shadowed_user_rule(path: &Path, id: &str) {
 /// The rules [`load_rules`] found, with each rule's metadata keyed by id.
 pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>);
 
-/// Load ast-grep rules from bundled `rules/<lang>/`, the project's
-/// `rules/<lang>/`, and the user rules root `<user_rules_dir>/<lang>/`.
+/// `BUNDLED_RULES`: every `rules/<language>/*.yml` in the source tree,
+/// compiled in by `build.rs` (#604).
+mod bundled {
+    include!(concat!(env!("OUT_DIR"), "/bundled_rules.rs"));
+}
+
+/// The rules loaded so far, across every source [`load_rules`] reads.
+#[derive(Default)]
+struct RuleAccumulator {
+    rules: Vec<RuleConfig<SupportLang>>,
+    metadata_map: HashMap<String, RuleMetadata>,
+    /// Dedup key is `(language, id)` — bundled rules legitimately reuse ids
+    /// across grammars (e.g. `bind-all-interfaces` in both python and
+    /// javascript). Within a single grammar, a duplicate id is the bug:
+    /// ast-grep would double-fire and the user-vs-bundled override semantics
+    /// would be ambiguous (#145).
+    seen_ids: HashSet<(SupportLang, String)>,
+    /// #758: ids loaded from the user root alone. A user rule reusing a
+    /// bundled or project id keeps the #145 outcome (first seen wins, with a
+    /// note); two user rules with one id is an error.
+    user_ids: HashSet<(SupportLang, String)>,
+    globals: GlobalRules,
+}
+
+impl RuleAccumulator {
+    /// Add every rule in one rule file, `yaml`, read from `rule_path`.
+    ///
+    /// # Errors
+    ///
+    /// Only under the user root (`is_user_root`, #758): a rule that does not
+    /// parse, an invalid metadata block, or an id another user rule uses.
+    fn add_file(&mut self, rule_path: &Path, yaml: &str, is_user_root: bool) -> anyhow::Result<()> {
+        let refuse = |why: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "cannot load user rules from {}: {why}. Fix or remove it.",
+                rule_path.display()
+            )
+        };
+        // Each document's rule and metadata come from one parse and stay
+        // paired through the dedupe below (Codex on #779). #758 (CodeRabbit
+        // on #779): under the user root an invalid metadata block is an
+        // error; defaulting it loaded the rule without the judge requirement
+        // it asked for.
+        match parse_rule_documents(yaml, &self.globals, is_user_root) {
+            Ok(parsed) => {
+                for (rule, meta) in parsed {
+                    // #145: dedupe by rule id across bundled+user trees.
+                    // Bundled rules are added first, so a user rule colliding
+                    // with a bundled id is dropped here and a note surfaces the
+                    // shadow attempt. This prevents both silent-shadow bugs and
+                    // double-fire on every match (one finding per duplicate
+                    // rule).
+                    let key = (rule.language, rule.id.clone());
+                    // #758: two user rules with one id is an error; only one
+                    // of them could ever run.
+                    if is_user_root && !self.user_ids.insert(key.clone()) {
+                        return Err(refuse(&format!(
+                            "rule id `{}` is used by another user rule for {}; \
+                             give one of them a different id",
+                            rule.id,
+                            lang_name(&rule.language)
+                        )));
+                    }
+                    if !self.seen_ids.insert(key) {
+                        // #758: a user copy of a bundled or project rule keeps
+                        // the #145 outcome, but is said out loud: a
+                        // tracing::warn is hidden.
+                        if is_user_root {
+                            note_shadowed_user_rule(rule_path, &rule.id);
+                            continue;
+                        }
+                        tracing::warn!(
+                            rule_id = %rule.id,
+                            language = ?rule.language,
+                            path = %rule_path.display(),
+                            "ast-grep: skipping duplicate rule id within language (already loaded from another file)"
+                        );
+                        continue;
+                    }
+                    let meta_key = format!("ast-grep:{}/{}", lang_name(&rule.language), rule.id);
+                    self.metadata_map.insert(meta_key, meta);
+                    self.rules.push(rule);
+                }
+            }
+            Err(RuleFileError::Metadata(e)) => {
+                return Err(refuse(&format!("its metadata block is invalid: {e}")));
+            }
+            Err(RuleFileError::Rule(e)) if is_user_root => {
+                return Err(refuse(&format!("the rule does not parse: {e}")));
+            }
+            Err(RuleFileError::Rule(e)) => {
+                eprintln!(
+                    "ast-grep: skipping malformed rule {}: {}",
+                    rule_path.display(),
+                    e
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Load ast-grep rules from the bundled set, the project's `rules/<lang>/`,
+/// and the user rules root `<user_rules_dir>/<lang>/`, in that order.
+///
+/// The bundled set is the source tree's `rules/<lang>/*.yml`, compiled into
+/// the binary (#604); nothing reads the build checkout at runtime. The project
+/// and user roots are read from disk on every call.
 ///
 /// `user_rules_dir` is passed in rather than derived from `HOME` (#558,
 /// #716): the CLI resolves it from the state dir (`QUORUM_HOME`, else
@@ -257,29 +363,31 @@ pub fn load_rules(
     project_dir: &Path,
     user_rules_dir: Option<&Path>,
 ) -> anyhow::Result<LoadedRules> {
-    let mut rules = Vec::new();
-    let mut metadata_map: HashMap<String, RuleMetadata> = HashMap::new();
-    // Dedup key is `(language, id)` — bundled rules legitimately reuse ids
-    // across grammars (e.g. `bind-all-interfaces` in both python and
-    // javascript). Within a single grammar, a duplicate id is the bug:
-    // ast-grep would double-fire and the user-vs-bundled override semantics
-    // would be ambiguous (#145).
-    let mut seen_ids: HashSet<(SupportLang, String)> = HashSet::new();
-    // #758: ids loaded from the user root alone. A user rule reusing a
-    // bundled or project id keeps the #145 outcome (first seen wins, with a
-    // note); two user rules with one id is an error.
-    let mut user_ids: HashSet<(SupportLang, String)> = HashSet::new();
+    load_rules_with_bundled(bundled::BUNDLED_RULES, project_dir, user_rules_dir)
+}
+
+/// [`load_rules`] with the bundled table passed in, so a test can tell the
+/// embedded set apart from an empty one.
+fn load_rules_with_bundled(
+    bundled_rules: &[(&str, &str)],
+    project_dir: &Path,
+    user_rules_dir: Option<&Path>,
+) -> anyhow::Result<LoadedRules> {
+    let mut loaded = RuleAccumulator::default();
     // Roots already loaded, by canonical path: project `rules/` and the user
     // root can be one directory (QUORUM_HOME inside the project), and loading
     // it twice made every rule in it a "duplicate" of itself.
     let mut loaded_roots: HashSet<std::path::PathBuf> = HashSet::new();
-    let globals = GlobalRules::default();
 
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let bundled_dir = manifest_dir.join("rules");
+    // #604: the bundled rules are compiled in, and come first, so they win
+    // every (language, id) collision exactly as the bundled directory did
+    // when it was the first root read. Lenient, as that root was.
+    for (rel, yaml) in bundled_rules {
+        loaded.add_file(&Path::new("<bundled>/rules").join(rel), yaml, false)?;
+    }
+
     let project_dir_rules = project_dir.join("rules");
-    let roots: Vec<&Path> = [bundled_dir.as_path(), project_dir_rules.as_path()]
-        .into_iter()
+    let roots: Vec<&Path> = std::iter::once(project_dir_rules.as_path())
         .chain(user_rules_dir)
         .collect();
 
@@ -432,77 +540,16 @@ pub fn load_rules(
                         continue;
                     }
                 };
-                // Each document's rule and metadata come from one parse and
-                // stay paired through the dedupe below (Codex on #779). #758
-                // (CodeRabbit on #779): under the user root an invalid
-                // metadata block is an error; defaulting it loaded the rule
-                // without the judge requirement it asked for.
-                match parse_rule_documents(&yaml, &globals, is_user_root) {
-                    Ok(parsed) => {
-                        for (rule, meta) in parsed {
-                            // #145: dedupe by rule id across bundled+user trees.
-                            // Bundled rules are scanned first (`[&bundled_dir, &user_dir]`),
-                            // so a user rule colliding with a bundled id is dropped here
-                            // and a structured warning surfaces the shadow attempt. This
-                            // prevents both silent-shadow bugs and double-fire on every
-                            // match (one finding per duplicate rule).
-                            let key = (rule.language, rule.id.clone());
-                            // #758: two user rules with one id is an error;
-                            // only one of them could ever run.
-                            if is_user_root && !user_ids.insert(key.clone()) {
-                                return Err(refuse(
-                                    &rule_path,
-                                    &format!(
-                                        "rule id `{}` is used by another user rule for {}; \
-                                         give one of them a different id",
-                                        rule.id,
-                                        lang_name(&rule.language)
-                                    ),
-                                ));
-                            }
-                            if !seen_ids.insert(key) {
-                                // #758: a user copy of a bundled or project
-                                // rule keeps the #145 outcome, but is said
-                                // out loud: a tracing::warn is hidden.
-                                if is_user_root {
-                                    note_shadowed_user_rule(&rule_path, &rule.id);
-                                    continue;
-                                }
-                                tracing::warn!(
-                                    rule_id = %rule.id,
-                                    language = ?rule.language,
-                                    path = %rule_path.display(),
-                                    "ast-grep: skipping duplicate rule id within language (already loaded from another file)"
-                                );
-                                continue;
-                            }
-                            let meta_key =
-                                format!("ast-grep:{}/{}", lang_name(&rule.language), rule.id);
-                            metadata_map.insert(meta_key, meta);
-                            rules.push(rule);
-                        }
-                    }
-                    Err(RuleFileError::Metadata(e)) => {
-                        return Err(refuse(
-                            &rule_path,
-                            &format!("its metadata block is invalid: {e}"),
-                        ));
-                    }
-                    Err(RuleFileError::Rule(e)) if is_user_root => {
-                        return Err(refuse(&rule_path, &format!("the rule does not parse: {e}")));
-                    }
-                    Err(RuleFileError::Rule(e)) => {
-                        eprintln!(
-                            "ast-grep: skipping malformed rule {}: {}",
-                            rule_path.display(),
-                            e
-                        );
-                    }
-                }
+                loaded.add_file(&rule_path, &yaml, is_user_root)?;
             }
         }
     }
 
+    let RuleAccumulator {
+        mut rules,
+        metadata_map,
+        ..
+    } = loaded;
     rules.sort_by(|a, b| a.id.cmp(&b.id));
     Ok((rules, metadata_map))
 }
@@ -874,6 +921,88 @@ rule:
         let fake_home = tempfile::tempdir().unwrap();
         let (rules, _metadata) = load_with_home(&project_dir, fake_home.path());
         assert!(!rules.is_empty(), "should load bundled rules from rules/");
+    }
+
+    /// The `(language, id)` keys of every rule in the source tree's
+    /// `rules/<lang>/*.yml`, read from disk: what the embedded set must equal.
+    fn on_disk_bundled_rule_keys() -> std::collections::BTreeSet<String> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let mut keys = std::collections::BTreeSet::new();
+        for lang in std::fs::read_dir(&root).unwrap() {
+            let lang = lang.unwrap().path();
+            if !lang.is_dir() {
+                continue;
+            }
+            for file in std::fs::read_dir(&lang).unwrap() {
+                let file = file.unwrap().path();
+                if !file.is_file() || file.extension().is_none_or(|e| e != "yml" && e != "yaml") {
+                    continue;
+                }
+                let yaml = std::fs::read_to_string(&file).unwrap();
+                // Lenient, as the loader reads bundled rules: one bundled rule
+                // (`unwrap-after-infallible`, `judge: suppress_if_matched`)
+                // has a metadata block that only parses leniently.
+                let Ok(docs) = parse_rule_documents(&yaml, &GlobalRules::default(), false) else {
+                    panic!("bundled rule {} must parse", file.display());
+                };
+                for (rule, _) in docs {
+                    keys.insert(format!(
+                        "ast-grep:{}/{}",
+                        lang_name(&rule.language),
+                        rule.id
+                    ));
+                }
+            }
+        }
+        keys
+    }
+
+    /// #604: with no project `rules/` and no user rules, the loader still has
+    /// the whole bundled set, and it is exactly the source tree's: same count,
+    /// same `(language, id)` keys. The expected set is read from `rules/` at
+    /// test time, so it cannot go stale.
+    #[test]
+    fn bundled_rules_load_with_no_rules_on_disk_and_match_the_source_tree() {
+        let empty_project = tempfile::tempdir().unwrap();
+        let (rules, metadata) = load_rules(empty_project.path(), None).unwrap();
+        let expected = on_disk_bundled_rule_keys();
+        let loaded: std::collections::BTreeSet<String> = metadata.keys().cloned().collect();
+        assert_eq!(loaded, expected, "embedded rules differ from rules/");
+        assert_eq!(rules.len(), expected.len(), "one loaded rule per key");
+        assert!(
+            !expected.is_empty(),
+            "the source tree must have bundled rules"
+        );
+    }
+
+    /// #604: the bundled set still wins a `(language, id)` collision with a
+    /// user rule (#145), now that it is compiled in rather than a root on
+    /// disk, and a user rule with a new id still loads beside it.
+    #[test]
+    fn user_rules_still_dedup_against_the_embedded_set() {
+        let empty_project = tempfile::tempdir().unwrap();
+        let user = tempfile::tempdir().unwrap();
+        let user_ts = user.path().join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(
+            user_ts.join("shadow.yml"),
+            ts_rule("as-any-cast", "metadata:\n  precision: speculative\n"),
+        )
+        .unwrap();
+        std::fs::write(user_ts.join("extra.yml"), ts_rule("user-only-604", "")).unwrap();
+
+        let (rules, metadata) = load_rules(empty_project.path(), Some(user.path())).unwrap();
+        let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.iter().filter(|id| **id == "as-any-cast").count(), 1);
+        assert!(
+            ids.contains(&"user-only-604"),
+            "a new user rule still loads"
+        );
+        assert_eq!(
+            metadata["ast-grep:typescript/as-any-cast"].precision,
+            PrecisionTier::default(),
+            "the bundled rule, not the user copy, must win the id"
+        );
     }
 
     #[test]

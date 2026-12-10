@@ -96,14 +96,57 @@ impl CalibratorModel {
     }
 
     /// Load the model at `path`. A missing file is `Ok(None)` (not
-    /// calibrated); a read error or a file that does not parse is an error,
-    /// never "no model" (#757).
+    /// calibrated); a read error, a file that does not parse, or a value
+    /// that `validate` rejects is an error, never "no model" (#757, #813).
     ///
     /// # Errors
     ///
-    /// [`StateFileError::Read`] or [`StateFileError::Parse`], naming `path`.
+    /// [`StateFileError::Read`], [`StateFileError::Parse`] or
+    /// [`StateFileError::Invalid`], naming `path`.
     pub fn load_from(path: &std::path::Path) -> Result<Option<Self>, StateFileError> {
-        crate::calibrator_files::load_toml(path)
+        let Some(model) = crate::calibrator_files::load_toml::<Self>(path)? else {
+            return Ok(None);
+        };
+        model.validate().map_err(|reason| StateFileError::Invalid {
+            path: path.to_path_buf(),
+            reason,
+        })?;
+        Ok(Some(model))
+    }
+
+    /// Check the values that decide "disputed" are usable (#813): the
+    /// `real_score` threshold is finite and in [0, 1], and its intercept and
+    /// every weight are finite. A removed decision stacker
+    /// (`[real_score.decision]`, #748) is ignored, so it is not checked. A threshold of 2.0 or NaN would
+    /// otherwise dispute every non-security finding without a word.
+    ///
+    /// # Errors
+    ///
+    /// The first offending field, by its TOML path, and its value.
+    pub fn validate(&self) -> Result<(), String> {
+        fn unit(field: &str, v: f64) -> Result<(), String> {
+            if v.is_finite() && (0.0..=1.0).contains(&v) {
+                Ok(())
+            } else {
+                Err(format!("{field} = {v} is not a number in [0, 1]"))
+            }
+        }
+        fn finite(field: &str, v: f64) -> Result<(), String> {
+            if v.is_finite() {
+                Ok(())
+            } else {
+                Err(format!("{field} = {v} is not a finite number"))
+            }
+        }
+        let Some(rs) = &self.real_score else {
+            return Ok(());
+        };
+        unit("real_score.threshold", rs.threshold)?;
+        finite("real_score.intercept", rs.intercept)?;
+        for (key, w) in &rs.weights {
+            finite(&format!("real_score.weights.\"{key}\""), *w)?;
+        }
+        Ok(())
     }
 
     /// Normalize a finding title into a pattern family.
@@ -518,5 +561,128 @@ rust = 0.33
         assert!((parsed.meta.global_fp_rate - 0.25).abs() < 1e-9);
         assert_eq!(parsed.word_lor.len(), 1);
         assert_eq!(parsed.language_fp_rate.len(), 1);
+    }
+
+    /// A minimal model with a `real_score` (and a removed stacker, as older
+    /// releases wrote it) whose fields are the given TOML values, so bad
+    /// numbers reach the real parse path.
+    fn real_score_toml(
+        threshold: &str,
+        intercept: &str,
+        weight: &str,
+        stacker_threshold: &str,
+    ) -> String {
+        format!(
+            r#"
+[meta]
+computed_at = "2026-01-01T00:00:00Z"
+feedback_count = 50
+global_fp_rate = 0.25
+
+[weights]
+score = 0.5
+word_lor = 1.5
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+
+[word_lor]
+
+[family_fp_rate]
+
+[language_fp_rate]
+
+[real_score]
+computed_at = "2026-01-01T00:00:00Z"
+n_samples = 100
+n_false = 20
+intercept = {intercept}
+threshold = {threshold}
+
+[real_score.weights]
+"src=llm" = {weight}
+
+[real_score.decision]
+model = "m"
+prompt_version = 2
+n_samples = 60
+w_real = 1.0
+w_dec_real = 1.0
+w_dec_act = 1.0
+intercept = 0.0
+threshold = {stacker_threshold}
+"#
+        )
+    }
+
+    fn load_str(toml: &str) -> Result<Option<CalibratorModel>, StateFileError> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrator_model.toml");
+        std::fs::write(&path, toml).unwrap();
+        CalibratorModel::load_from(&path)
+    }
+
+    #[test]
+    fn a_valid_real_score_model_loads() {
+        for t in ["0.0", "0.3", "1.0"] {
+            let m = load_str(&real_score_toml(t, "-0.5", "1.25", t))
+                .unwrap()
+                .unwrap();
+            assert!(m.real_score.is_some());
+        }
+    }
+
+    /// #813: each value that would dispute every finding (or score NaN) is a
+    /// load error naming the file and the field.
+    #[test]
+    fn out_of_range_or_non_finite_real_score_values_fail_to_load_naming_file_and_field() {
+        let cases: &[(&str, &str, &str, &str, &str)] = &[
+            ("2.0", "0.0", "1.0", "0.5", "real_score.threshold"),
+            ("-0.1", "0.0", "1.0", "0.5", "real_score.threshold"),
+            ("nan", "0.0", "1.0", "0.5", "real_score.threshold"),
+            ("inf", "0.0", "1.0", "0.5", "real_score.threshold"),
+            ("-inf", "0.0", "1.0", "0.5", "real_score.threshold"),
+            ("0.5", "nan", "1.0", "0.5", "real_score.intercept"),
+            ("0.5", "inf", "1.0", "0.5", "real_score.intercept"),
+            ("0.5", "0.0", "nan", "0.5", "real_score.weights.\"src=llm\""),
+            (
+                "0.5",
+                "0.0",
+                "-inf",
+                "0.5",
+                "real_score.weights.\"src=llm\"",
+            ),
+        ];
+        for (t, i, w, st, field) in cases {
+            let err = load_str(&real_score_toml(t, i, w, st)).unwrap_err();
+            assert!(matches!(err, StateFileError::Invalid { .. }), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("calibrator_model.toml"), "{msg}");
+            assert!(msg.contains(field), "{field}: {msg}");
+        }
+    }
+
+    /// #748: the stacker was removed and its section is ignored, so values
+    /// in it that #813 used to reject no longer block loading the model.
+    #[test]
+    fn a_removed_stacker_is_not_validated() {
+        for st in ["nan", "1.5"] {
+            let m = load_str(&real_score_toml("0.5", "0.25", "1.0", st))
+                .unwrap_or_else(|e| panic!("{st}: {e}"))
+                .unwrap();
+            assert!(m.real_score.unwrap().retired_decision.is_some());
+        }
+        let ok = real_score_toml("0.5", "0.25", "1.0", "0.5");
+        for (from, to) in [
+            ("w_real = 1.0", "w_real = nan"),
+            ("w_dec_real = 1.0", "w_dec_real = inf"),
+            ("w_dec_act = 1.0", "w_dec_act = -inf"),
+            ("intercept = 0.0\nthreshold", "intercept = nan\nthreshold"),
+        ] {
+            assert!(ok.contains(from), "{from}");
+            let m = load_str(&ok.replacen(from, to, 1))
+                .unwrap_or_else(|e| panic!("{to}: {e}"))
+                .unwrap();
+            assert!(m.real_score.unwrap().retired_decision.is_some());
+        }
     }
 }
