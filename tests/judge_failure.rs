@@ -16,11 +16,13 @@ const RULE: &str = "id: qh-probe\nlanguage: Rust\nseverity: warning\nmessage: \"
 
 const SUBJECT: &str = "fn qh_probe_marker() {}\n\nfn main() {\n    qh_probe_marker();\n}\n";
 
-#[test]
-fn failed_judge_call_is_named_and_exits_3() {
-    if !support::require_ast_grep("no rule hit reaches the judge") {
-        return;
-    }
+/// Review `SUBJECT` with `--judge`. The reviewer's axis always succeeds;
+/// only the judge's request gets `judge_status` with `judge_cassette`, so an
+/// exit 3 is the judge's alone. Returns the run and the judge request count.
+fn review_with_judge_answer(
+    judge_status: u16,
+    judge_cassette: &str,
+) -> (std::process::Output, usize) {
     let dir = tempfile::tempdir().unwrap();
     let subject = dir.path().join("subject.rs");
     std::fs::write(&subject, SUBJECT).unwrap();
@@ -30,13 +32,11 @@ fn failed_judge_call_is_named_and_exits_3() {
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("qh-probe.yml"), RULE).unwrap();
 
-    // The reviewer's axis succeeds; only the judge's request gets the
-    // budget error, so an exit 3 here is the judge's alone.
     let (out, sent) = support::with_cassette_judge_status(
         home.path(),
         "judge_tp_dual_shape",
-        400,
-        "litellm_budget_exceeded",
+        judge_status,
+        judge_cassette,
         |mut cmd| {
             cmd.env("QUORUM_HOME", quorum_home.path())
                 .arg("review")
@@ -54,6 +54,72 @@ fn failed_judge_call_is_named_and_exits_3() {
         .iter()
         .filter(|r| r.to_string().contains("</findings_to_judge>"))
         .count();
+    (out, judged)
+}
+
+/// The `_meta.incomplete.judge_failed` labels of a `--json` run.
+fn judge_failed_labels(stdout: &str) -> Vec<String> {
+    let entries: serde_json::Value = serde_json::from_str(stdout).expect("json output");
+    let incomplete = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|e| e.get("_meta").and_then(|m| m.get("incomplete")).cloned())
+        .unwrap_or_else(|| panic!("_meta.incomplete present when the judge failed: {stdout}"));
+    incomplete["judge_failed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("judge_failed listed: {incomplete}"))
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// #801, like #761 for an axis cell: an answer the judge's parser cannot
+/// read is a failed judge call, not a quiet "no verdict".
+#[test]
+fn unparseable_judge_answer_is_named_and_exits_3() {
+    if !support::require_ast_grep("no rule hit reaches the judge") {
+        return;
+    }
+    // The judge answers 200 with prose instead of a JSON array.
+    let (out, judged) = review_with_judge_answer(200, "malformed_response");
+    assert_eq!(judged, 1, "one judge call for the one rule hit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "an unparseable judge answer is a tool error (fail fast):\n{stderr}"
+    );
+    let report = stderr
+        .lines()
+        .find(|l| l.contains("judge call(s) failed on"))
+        .unwrap_or_else(|| panic!("no judge failure report on stderr:\n{stderr}"));
+    assert!(report.contains("(not_json)"), "names the kind:\n{stderr}");
+    assert_eq!(
+        stderr.matches("cannot produce findings").count(),
+        1,
+        "a redacted excerpt of the answer is printed once:\n{stderr}"
+    );
+    let labels = judge_failed_labels(&stdout);
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert!(
+        labels[0].contains("judge/") && labels[0].ends_with("(not_json)"),
+        "{labels:?}"
+    );
+    assert!(
+        stdout.contains("qh-probe"),
+        "the unjudged optional finding keeps its pre-judge disposition: {stdout}"
+    );
+}
+
+#[test]
+fn failed_judge_call_is_named_and_exits_3() {
+    if !support::require_ast_grep("no rule hit reaches the judge") {
+        return;
+    }
+    // Only the judge's request gets the budget error.
+    let (out, judged) = review_with_judge_answer(400, "litellm_budget_exceeded");
     assert_eq!(judged, 1, "one judge call for the one rule hit");
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -88,18 +154,9 @@ fn failed_judge_call_is_named_and_exits_3() {
         "{summary}"
     );
 
-    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json output");
-    let incomplete = entries
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|e| e.get("_meta").and_then(|m| m.get("incomplete")).cloned())
-        .unwrap_or_else(|| panic!("_meta.incomplete present when the judge failed: {stdout}"));
-    let failed = incomplete["judge_failed"]
-        .as_array()
-        .unwrap_or_else(|| panic!("judge_failed listed: {incomplete}"));
-    assert_eq!(failed.len(), 1, "{incomplete}");
-    let label = failed[0].as_str().unwrap_or_default();
+    let failed = judge_failed_labels(&stdout);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let label = failed[0].as_str();
     assert!(
         label.contains("subject.rs")
             && label.contains("judge/")

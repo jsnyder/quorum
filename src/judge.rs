@@ -201,6 +201,10 @@ pub trait JudgeLlm: Send + Sync {
 /// One judge call that produced no answer (#801): the failure kind, named
 /// like a failed axis cell's (`provider_budget`, `network_error`, ...), and
 /// the provider's message, redacted and capped, for the one stderr line.
+/// How much of an unparseable judge answer the stderr line shows, after
+/// redaction: the same 200-character cap as a provider's message (#761).
+const JUDGE_FAILURE_EXCERPT_CHARS: usize = 200;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeCallFailure {
     pub what: String,
@@ -577,25 +581,41 @@ async fn judge_one_batch<J: JudgeLlm>(
         }
     };
 
+    // #801: an answer the parser cannot read is a failed call too, labelled
+    // with the class a failed axis cell gets (#761). The excerpt is untrusted
+    // and may echo the reviewed file (#574), so it goes through
+    // `redact::for_log` before anything prints it.
+    let unparseable =
+        |class: quorum::skill_output::ParseErrorClass, text: &str, why: String| JudgeCallFailure {
+            what: class.to_string(),
+            detail: format!(
+                "judge answer {why}: {}",
+                crate::redact::for_log(text, JUDGE_FAILURE_EXCERPT_CHARS)
+            ),
+        };
+
     let Some(json_str) = extract_json_array(&response) else {
-        tracing::warn!(
-            response_len = response.len(),
-            // #574: the response is untrusted and may echo the reviewed file.
-            response_prefix = %crate::redact::for_log(&response, 200),
-            "judge: no JSON array found in LLM response"
-        );
+        let class = if response.trim().is_empty() {
+            quorum::skill_output::ParseErrorClass::Empty
+        } else {
+            quorum::skill_output::ParseErrorClass::NotJson
+        };
+        result.failed_calls.push(unparseable(
+            class,
+            &response,
+            "has no JSON array".to_owned(),
+        ));
         return;
     };
 
     let verdicts = match serde_json::from_str::<Vec<JudgeResponseItem>>(json_str) {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                // #574: same sink, same untrusted text.
-            json_prefix = %crate::redact::for_log(json_str, 200),
-                "judge: failed to parse JSON response"
-            );
+            result.failed_calls.push(unparseable(
+                quorum::skill_output::ParseErrorClass::WrongSchema,
+                json_str,
+                format!("does not match the verdict schema ({e})"),
+            ));
             return;
         }
     };
@@ -1846,6 +1866,48 @@ mod tests {
         assert_eq!(result.uncertain, 0);
         assert_eq!(result.withheld_judge_failed, 1);
         assert!(findings.is_empty());
+        // #801: an unparseable answer is a failed call, classed like an
+        // axis cell's parse failure.
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "not_json");
+        assert!(
+            result.failed_calls[0]
+                .detail
+                .contains("not valid json at all"),
+            "{:?}",
+            result.failed_calls
+        );
+    }
+
+    /// #801: a JSON array that is not the verdict schema is `wrong_schema`,
+    /// and its excerpt is redacted before anything can print it.
+    #[tokio::test]
+    async fn wrong_schema_judge_answer_is_a_failed_call() {
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule)];
+        let judge = MockJudge {
+            response: Some(r#"[{"verdict": 1, "key": "AKIAIOSFODNN7EXAMPLE"}]"#.into()),
+        };
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&judge),
+        )
+        .await;
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "wrong_schema");
+        assert!(
+            !result.failed_calls[0]
+                .detail
+                .contains("AKIAIOSFODNN7EXAMPLE"),
+            "{:?}",
+            result.failed_calls
+        );
     }
 
     fn speculative_finding(rule: &str) -> Finding {
@@ -1911,49 +1973,24 @@ mod tests {
 
     /// The second half of the enforcement, found by quorum reviewing the first
     /// half. When a judge IS configured but its call fails or omits an item,
-    /// #574: a secret in a malformed response must not reach the log sink.
+    /// #574: a secret in a malformed response must not reach stderr.
     ///
-    /// The judge logs a prefix of the raw response when it will not parse.
-    /// That response is untrusted, and #546 established a model can be talked
-    /// into echoing text straight out of the file it was shown -- so the
-    /// prefix can carry a credential out of the reviewed source. Redaction was
-    /// a chokepoint on the outbound path only (#530); logs are a different
-    /// sink and had nothing.
+    /// A judge answer that will not parse is reported with an excerpt (#801;
+    /// before, a prefix went to the log). That response is untrusted, and #546
+    /// established a model can be talked into echoing text straight out of
+    /// the file it was shown -- so the excerpt can carry a credential out of
+    /// the reviewed source. Redaction was a chokepoint on the outbound path
+    /// only (#530); stderr and logs are different sinks.
     ///
     /// The second assertion is the one that keeps this honest. Without it the
-    /// test passes when nothing is logged at all, which is exactly how a
+    /// test passes when nothing is reported at all, which is exactly how a
     /// "secret never appears" check quietly stops checking.
     #[tokio::test]
-    async fn a_secret_in_a_malformed_response_never_reaches_the_log() {
-        use std::io::Write;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone)]
-        struct Capture(Arc<Mutex<Vec<u8>>>);
-        impl Write for Capture {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
+    async fn a_secret_in_a_malformed_response_never_reaches_the_report() {
         const SECRET: &str = "ghp_cccccccccccccccccccccccccccccccccccc";
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let sink = Capture(buf.clone());
-        let _sub = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(move || sink.clone())
-                .finish(),
-        );
-
         let rule = "ast-grep:python/some-speculative";
         let mut findings = vec![speculative_finding(rule)];
-        // Not a JSON array, so the "no JSON array found" path logs the prefix.
+        // Not a JSON array, so the `not_json` failure carries an excerpt.
         let judge = MockJudge {
             response: Some(format!(
                 "I could not comply. Here is the config: token={SECRET}"
@@ -1961,7 +1998,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        let _ = judge_findings(
+        let result = judge_findings(
             &mut findings,
             "src",
             "a.rs",
@@ -1973,15 +2010,15 @@ mod tests {
         )
         .await;
 
-        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        let reported = format!("{:?}", result.failed_calls);
         assert!(
-            !logged.contains(SECRET),
-            "the secret reached the log sink:\n{logged}"
+            !reported.contains(SECRET),
+            "the secret reached the report:\n{reported}"
         );
         assert!(
-            logged.contains("REDACTED"),
-            "nothing was redacted, so nothing was logged and this test proved \
-             nothing:\n{logged}"
+            reported.contains("REDACTED"),
+            "nothing was redacted, so nothing was reported and this test proved \
+             nothing:\n{reported}"
         );
     }
 

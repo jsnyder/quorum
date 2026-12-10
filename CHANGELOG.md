@@ -4,7 +4,7 @@
 
 ### Behaviour changes
 
-- **A failed `--judge` call exits 3** (#801). It is named with its failure kind (`file: judge/<model> (provider_budget)`, ...) in `_meta.incomplete.judge_failed` and the PR review, and on stderr with the provider's message. Before, it was a hidden `tracing::warn!` and the run could exit 0. The findings it was to rule on keep their pre-judge disposition: shown for a `judge: optional` rule, withheld for a `judge: required` one.
+- **A failed `--judge` call exits 3** (#801). It is named with its failure kind (`file: judge/<model> (provider_budget)`, ...) in `_meta.incomplete.judge_failed` and the PR review, and on stderr with the provider's message. So is a judge answer that will not parse (`empty`, `not_json`, `wrong_schema`, with a redacted excerpt on stderr). Before, both were a hidden `tracing::warn!` and the run could exit 0. The findings it was to rule on keep their pre-judge disposition: shown for a `judge: optional` rule, withheld for a `judge: required` one.
 
 ## [0.37.0] - 2026-12-10
 
