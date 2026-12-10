@@ -34,7 +34,7 @@ utils:
       - kind: call_expression
         has:
           field: function
-          regex: '(^|\.)block_on$'
+          regex: '(^|\.|::)block_on$'
         all:
           - has:
               field: arguments

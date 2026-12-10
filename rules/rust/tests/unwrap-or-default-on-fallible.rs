@@ -23,6 +23,7 @@ fn save(store: &Store, items: &[Item]) -> String {
 async fn http(resp: Response) {
     let message = resp.text().await.unwrap_or_default(); // ruleid: unwrap-or-default-on-fallible
     let body = self.block_on(resp.text()).unwrap_or_default(); // ruleid: unwrap-or-default-on-fallible
+    let body = futures::executor::block_on(resp.text()).unwrap_or_default(); // ruleid: unwrap-or-default-on-fallible
 }
 
 fn blocking(resp: reqwest::blocking::Response) {
