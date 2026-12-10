@@ -5333,8 +5333,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         had_errors = true;
                         eprintln!(
                             "Error: Invalid response from daemon for {}: {}",
-                            file_path.display(),
-                            e
+                            shown_path, e
                         );
                         if diff_text.is_some() {
                             diff_failed = true;
@@ -5382,7 +5381,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                 } else {
                     eprintln!(
                         "Error: Daemon returned {status} for {}: {}",
-                        file_path.display(),
+                        shown_path,
                         quorum::redact::for_log(reason, 500)
                     );
                 }
