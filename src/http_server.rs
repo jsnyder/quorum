@@ -156,6 +156,19 @@ fn feedback_store_error(e: anyhow::Error) -> (StatusCode, String) {
     )
 }
 
+/// The response for a review that failed. A model call that failed or did
+/// not parse (#809) is a 502 naming the model, the kind and the provider's
+/// message (redacted): the daemon's upstream failed, and a 200 with the
+/// findings that survived read as a complete review. Anything else is a 500.
+fn review_error(e: anyhow::Error) -> (StatusCode, String) {
+    let status = if e.downcast_ref::<pipeline::ModelCallsFailed>().is_some() {
+        StatusCode::BAD_GATEWAY
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, format!("Review error: {e}"))
+}
+
 async fn review(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<ReviewRequest>,
@@ -253,12 +266,7 @@ async fn review(
         Some(&state.parse_cache),
     )
     .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Review error: {}", e),
-        )
-    })?;
+    .map_err(review_error)?;
 
     let cache_hit = state.parse_cache.stats().hits > cache_before;
 
