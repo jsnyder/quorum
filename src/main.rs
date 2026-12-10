@@ -1697,6 +1697,18 @@ fn deep_model_refusal(models: &[String]) -> Option<String> {
     })
 }
 
+/// The directory beside the binary that `skill_manifest::load_skills` reads
+/// skills from (#780): the parent of `current_exe()`. An error is passed on,
+/// never replaced by the working directory (#781).
+fn beside_binary_dir(
+    exe: std::io::Result<std::path::PathBuf>,
+) -> std::io::Result<std::path::PathBuf> {
+    let exe = exe?;
+    exe.parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| std::io::Error::other(format!("{} has no parent directory", exe.display())))
+}
+
 /// What `--deep` sends for a file: its diff view and the view's metadata
 /// under `--diff-file` (#767), else the plain source.
 fn deep_input<'a>(
@@ -2977,14 +2989,20 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // infrastructure.
     // -----------------------------------------------------------------------
     let quorum_home_for_skills = quorum_dir();
-    let bundled_skills_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let user_skills_dir = quorum_home_for_skills.clone();
-
-    let available_skills = match skill_manifest::load_skills(&bundled_skills_dir, &user_skills_dir)
-    {
+    let loaded = match beside_binary_dir(std::env::current_exe()) {
+        Ok(dir) => skill_manifest::load_skills(&dir, &user_skills_dir),
+        // #781: without the binary's path there is no "beside the binary";
+        // the working directory is never used in its place.
+        Err(e) => {
+            eprintln!(
+                "note: cannot locate the quorum binary ({e}); skipping skills beside it, using the built-in and {} skills",
+                user_skills_dir.join("skills").display()
+            );
+            skill_manifest::load_skills_without_beside_binary(&user_skills_dir)
+        }
+    };
+    let available_skills = match loaded {
         Ok(s) => s,
         // A manifest that cannot be loaded is configuration that failed, so
         // the run stops (CLAUDE.md, "Fail fast"). It used to log a warning,
@@ -5202,6 +5220,16 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
 #[cfg(test)]
 mod daemon_review_tests {
     use super::*;
+
+    /// #781: when `current_exe()` fails there is no directory beside the
+    /// binary; the working directory must never be read in its place.
+    #[test]
+    fn a_failed_current_exe_gives_no_beside_binary_dir() {
+        let err = beside_binary_dir(Err(std::io::Error::other("no exe")));
+        assert!(err.is_err(), "got {err:?}, not an error");
+        let ok = beside_binary_dir(Ok(std::path::PathBuf::from("/opt/q/bin/quorum")));
+        assert_eq!(ok.unwrap(), std::path::PathBuf::from("/opt/q/bin"));
+    }
     use std::io::{Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
