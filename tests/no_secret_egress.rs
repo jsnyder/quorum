@@ -271,3 +271,37 @@ fn a_focused_view_inside_a_key_does_not_leave_the_process() {
         "every request must carry the focused view, or this proves nothing"
     );
 }
+
+/// Codex on #787: a zero-context (`-U0`) diff that deletes one line inside
+/// a key is a hunk of one `-` line with no neighbour to take a mask from.
+/// The old key line went to the model under `--ensemble`.
+#[test]
+fn a_zero_context_deletion_inside_a_key_does_not_leave_the_process() {
+    let mut src = String::from("const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\n");
+    for i in 0..100 {
+        src.push_str(&key_line(i));
+        src.push('\n');
+    }
+    src.push_str("-----END RSA PRIVATE KEY-----\";\n");
+    for i in 0..100 {
+        src.push_str(&format!("// filler {i}\n"));
+    }
+    // The old file had one more key line after new line 51.
+    let diff = format!(
+        "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -52,1 +51,0 @@\n-OLD{}\n",
+        key_line(999)
+    );
+    let bodies = diff_review_bodies(
+        &[("k.rs", src)],
+        &diff,
+        "k.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert_no_key_body("--ensemble -U0 deletion", &bodies);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("unified diff for this file")),
+        "the hunk must be sent, or this proves nothing"
+    );
+}

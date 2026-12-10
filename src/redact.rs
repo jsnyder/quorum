@@ -197,7 +197,17 @@ pub fn redact_keeping_lines(text: &str) -> String {
             .replace_all(&result, |caps: &regex::Captures<'_>| {
                 let mut out = String::new();
                 caps.expand(replacement, &mut out);
-                for piece in caps[0].split('\n').skip(1) {
+                // Only the newlines the replacement dropped are put back: a
+                // capture (`${4}`, a `\s*` before a quoted value) may already
+                // carry some (Codex on #787). Captures are disjoint parts of
+                // the match, so the replacement never has more.
+                let matched = &caps[0];
+                let lost = matched
+                    .matches('\n')
+                    .count()
+                    .saturating_sub(out.matches('\n').count());
+                let pieces: Vec<&str> = matched.split('\n').collect();
+                for piece in &pieces[pieces.len() - lost..] {
                     out.push('\n');
                     if !piece.is_empty() {
                         out.push_str("[REDACTED]");
@@ -418,6 +428,75 @@ mod tests {
         assert_eq!(redact_secrets(begin), begin);
         let end = "fn before() {}\nlet end = \"-----END RSA PRIVATE KEY-----\";\nfn after() {}\n";
         assert_eq!(redact_secrets(end), end);
+    }
+
+    /// Codex on #787: a replacement that carries a newline through a
+    /// capture (`${4}` of the unquoted assignment, the `\s*` before a
+    /// quoted value) was padded with a second one.
+    #[test]
+    fn redact_keeping_lines_does_not_add_a_line_a_capture_kept() {
+        for src in [
+            "PASSWORD=hunter2xyz\nfn after() {}\n",
+            "let password =\n    \"hunter2-pass\";\nfn after() {}\n",
+        ] {
+            let out = redact_keeping_lines(src);
+            assert_ne!(out, src, "nothing was redacted in {src:?}");
+            assert_eq!(
+                out.lines().count(),
+                src.lines().count(),
+                "{src:?} -> {out:?}"
+            );
+            assert!(out.ends_with("fn after() {}\n"), "{out:?}");
+        }
+    }
+
+    /// Every pattern, every placement: the line count and the trailing
+    /// newline survive `redact_keeping_lines` exactly.
+    #[test]
+    fn redact_keeping_lines_keeps_lines_for_every_pattern() {
+        let key = key_body(3).join("\n");
+        let secrets = [
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{key}\n-----END RSA PRIVATE KEY-----"),
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{key}"),
+            format!("{key}\n-----END RSA PRIVATE KEY-----"),
+            "AKIAIOSFODNN7EXAMPLE".to_string(),
+            format!("ghp_{}", "a".repeat(36)),
+            "xoxb-123-456-abcdef".to_string(),
+            format!("sk_live_{}", "a".repeat(24)),
+            format!("AC{}", "a".repeat(32)),
+            "Bearer abc.def-ghi".to_string(),
+            "Bearer\n  42| abcdefghi".to_string(),
+            "api_key = \"abc\\\"def\"".to_string(),
+            "token:\n 'abcdef'".to_string(),
+            format!("github_pat_{}", "a".repeat(22)),
+            "PASSWORD=hunter2xyz".to_string(),
+            "PASSWORD =\n hunter2xyz".to_string(),
+            "sk-abcdefgh".to_string(),
+            "postgres://user:pa55@host/db".to_string(),
+        ];
+        for secret in &secrets {
+            for (before, after) in [
+                ("", ""),
+                ("", "\n"),
+                ("a\n", "\nb\n"),
+                ("a\n", "\nb"),
+                ("x ", " y\n"),
+                ("\n\n", "\n\n"),
+            ] {
+                let src = format!("{before}{secret}{after}");
+                let out = redact_keeping_lines(&src);
+                assert_eq!(
+                    out.lines().count(),
+                    src.lines().count(),
+                    "{src:?} -> {out:?}"
+                );
+                assert_eq!(
+                    out.ends_with('\n'),
+                    src.ends_with('\n'),
+                    "{src:?} -> {out:?}"
+                );
+            }
+        }
     }
 
     /// The views number lines by position in the file, so the source is

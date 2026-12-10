@@ -331,8 +331,18 @@ pub fn whole_view(
     let total = source.lines().count();
     let shown = cap.map_or(total, |c| total.min(c.max(1)));
     let mut text = if shown < total {
-        let head = source.lines().take(shown).collect::<Vec<_>>().join("\n");
-        let mut t = number_lines(&head);
+        // Numbered here, line by line: rejoining the head and numbering it
+        // would lose a blank last line (CodeRabbit on #787).
+        let width = shown.to_string().len();
+        let mut t = String::new();
+        for (i, line) in source.lines().take(shown).enumerate() {
+            push_numbered(
+                &mut t,
+                u32::try_from(i + 1).unwrap_or(u32::MAX),
+                line,
+                width,
+            );
+        }
         t.push_str(&format!(
             "... lines {}-{} omitted (over the review line cap) ...\n",
             shown + 1,
@@ -446,30 +456,24 @@ pub fn hunks_for_file(
 /// `hunk`'s lines (the `@@` header first) with secrets redacted and every
 /// line kept, as [`hunks_for_file`] describes.
 fn redacted_hunk_lines(hunk: &crate::diff::Hunk, masked: &dyn Fn(u32) -> bool) -> Vec<String> {
-    // Mask by new-side line number: ' ' and '+' lines take one each.
+    // Mask by new-side line number: ' ' and '+' lines take one each, and a
+    // '-' line sits between the new-side line before it and the one after.
+    // It is masked when either is: inside a redacted span, or on its
+    // boundary. Positional, not by neighbours in the hunk: a zero-context
+    // hunk deleting one key line has no neighbour at all (Codex on #787).
+    // A pure deletion's header names the new line *before* the gap.
     let mut hide = vec![false; hunk.lines.len()];
-    let mut new_line = hunk.header.new_start;
+    let mut next_new = if hunk.header.new_count == 0 {
+        hunk.header.new_start + 1
+    } else {
+        hunk.header.new_start
+    };
     for (i, line) in hunk.lines.iter().enumerate().skip(1) {
         if line.starts_with(' ') || line.starts_with('+') {
-            hide[i] = masked(new_line);
-            new_line += 1;
-        }
-    }
-    // A run of '-' lines next to a masked line is the old text of it.
-    let mut i = 1;
-    while i < hunk.lines.len() {
-        if !hunk.lines[i].starts_with('-') {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < hunk.lines.len() && hunk.lines[i].starts_with('-') {
-            i += 1;
-        }
-        let before = start > 1 && hide[start - 1];
-        let after = i < hunk.lines.len() && hide[i];
-        if before || after {
-            hide[start..i].iter_mut().for_each(|h| *h = true);
+            hide[i] = masked(next_new);
+            next_new += 1;
+        } else if line.starts_with('-') {
+            hide[i] = masked(next_new) || (next_new > 1 && masked(next_new - 1));
         }
     }
     let joined = hunk
@@ -737,6 +741,48 @@ mod tests {
     fn diff_view_is_none_when_the_diff_says_nothing_about_the_file() {
         assert!(diff_view(&numbered(10), &[], &[], None, None).is_none());
         assert!(whole_view(&numbered(10), &[], None, None).is_none());
+    }
+
+    /// Codex on #787: a zero-context hunk deleting one line inside a key
+    /// has no neighbour in the hunk to take the mask from. Its position
+    /// (between new lines 51 and 52, both redacted) decides instead.
+    #[test]
+    fn a_zero_context_deletion_inside_a_redacted_span_is_masked() {
+        let diff = "--- a/k.rs\n+++ b/k.rs\n@@ -52,1 +51,0 @@\n-KEYBODYOLDAb9+/Ab9+/Ab9+/Ab9+/Ab9+/Ab9+/\n";
+        let inside = |n: u32| (2..=101).contains(&n);
+        let h = hunks_for_file(&parsed(diff), &|_| true, &inside)
+            .unwrap()
+            .text;
+        assert!(!h.contains("KEYBODY"), "{h}");
+        assert!(h.contains("-[REDACTED]"), "{h}");
+        // Outside the span the line goes as it is.
+        let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n > 200)
+            .unwrap()
+            .text;
+        assert!(h.contains("KEYBODYOLD"), "{h}");
+        // With context, a deletion right after the span's last line is on
+        // its boundary.
+        let diff = "--- a/k.rs\n+++ b/k.rs\n@@ -101,3 +101,2 @@\n kept\n-KEYBODYOLDAb9+/Ab9+/Ab9+/Ab9+/Ab9+/Ab9+/\n kept\n";
+        let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n == 102)
+            .unwrap()
+            .text;
+        assert!(!h.contains("KEYBODY"), "{h}");
+    }
+
+    /// CodeRabbit on #787: a blank line at the cap was lost (the head was
+    /// rejoined and `lines()` dropped the trailing empty one), so the view
+    /// showed one line and claimed two.
+    #[test]
+    fn whole_view_cap_keeps_a_blank_line_at_the_boundary() {
+        let src = "a\n\nb\n";
+        let hunks = "@@ -3,1 +3,1 @@\n-old\n+b\n";
+        let v = whole_view(src, &[(3, 3)], Some(&edit(hunks)), Some(2)).unwrap();
+        assert!(
+            v.text.starts_with("1| a\n2| \n... lines 3-3 omitted"),
+            "{:?}",
+            v.text
+        );
+        assert_eq!((v.kept_lines, v.last_line), (2, 2));
     }
 
     /// #767: a capped whole view shows the first `cap` lines, marks the
