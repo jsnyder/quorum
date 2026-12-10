@@ -3,10 +3,29 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
+/// What may precede key material on a line: a view's `N| ` line number or a
+/// unified-diff prefix, then indentation.
+const KEY_LINE_PREFIX: &str = r"(?:[ \t]*\d+\| ?|[+\- ])?[ \t]*";
+
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     vec![
         // Private key blocks
         (Regex::new(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----").unwrap(),
+         "[REDACTED PRIVATE KEY]"),
+        // #787: half a key. A crop (a review line cap, a focused view, a
+        // hunk boundary) can split a block, and the rule above needs both
+        // markers. A BEGIN with no END, followed on the next line by key
+        // material (a base64 run or a PEM header), is redacted to the end of
+        // the text. A line may carry a view's `N| ` number or a diff prefix.
+        (Regex::new(&format!(
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\r?\n{KEY_LINE_PREFIX}(?:[A-Za-z0-9+/]{{16,}}|Proc-Type:).*\z"
+        )).unwrap(),
+         "[REDACTED PRIVATE KEY]"),
+        // ... and an END with no BEGIN takes the contiguous base64 lines
+        // directly above it.
+        (Regex::new(&format!(
+            r"(?m)(?:^{KEY_LINE_PREFIX}[A-Za-z0-9+/]{{16,}}={{0,2}}[ \t]*\r?\n)+{KEY_LINE_PREFIX}-----END [A-Z ]*PRIVATE KEY-----"
+        )).unwrap(),
          "[REDACTED PRIVATE KEY]"),
         // AWS access key IDs (covers AKIA, ASIA, ABIA, ACCA, A3T*)
         (Regex::new(r"(?:A3T[A-Z0-9]|ABIA|ACCA|AKIA|ASIA)[0-9A-Z]{16}").unwrap(), "[REDACTED]"),
@@ -165,6 +184,32 @@ pub fn redact_secrets(text: &str) -> String {
     result
 }
 
+/// [`redact_secrets`] that keeps every line: a secret spanning N lines
+/// becomes its marker on the first and `[REDACTED]` on each of the rest.
+/// For text that is numbered or cut by line afterwards (#787: a diff view
+/// numbers the file's lines by position and may crop it, and a crop
+/// through an unredacted key leaves a half no pattern matches), so the
+/// redaction must run on the whole text first without moving any line.
+pub fn redact_keeping_lines(text: &str) -> String {
+    let mut result = text.to_string();
+    for (pattern, replacement) in PATTERNS.iter() {
+        result = pattern
+            .replace_all(&result, |caps: &regex::Captures<'_>| {
+                let mut out = String::new();
+                caps.expand(replacement, &mut out);
+                for piece in caps[0].split('\n').skip(1) {
+                    out.push('\n');
+                    if !piece.is_empty() {
+                        out.push_str("[REDACTED]");
+                    }
+                }
+                out
+            })
+            .into_owned();
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +361,80 @@ mod tests {
         assert!(!output.contains("sk-test-123"));
         assert!(!output.contains("hunter2-pass"));
         assert!(output.contains("fn safe() {}"));
+    }
+
+    /// 64-char base64 lines, as in a real PEM body.
+    fn key_body(lines: usize) -> Vec<String> {
+        (0..lines)
+            .map(|i| format!("KEYBODY{i:03}{}", "Ab9+/".repeat(11)))
+            .collect()
+    }
+
+    /// #787: a crop (line cap, focused view, hunk boundary) can leave the
+    /// BEGIN half of a key with no END. The block pattern needs both, so
+    /// the half used to pass; it now redacts to the end of the text.
+    #[test]
+    fn an_unterminated_private_key_is_redacted_to_the_end() {
+        for prefix in ["", "  12| ", "+"] {
+            let numbered: String = key_body(4)
+                .iter()
+                .map(|l| format!("{prefix}{l}\n"))
+                .collect();
+            let input =
+                format!("fn before() {{}}\n{prefix}-----BEGIN RSA PRIVATE KEY-----\n{numbered}");
+            let out = redact_secrets(&input);
+            assert!(!out.contains("KEYBODY"), "{prefix:?}: {out}");
+            assert!(out.starts_with("fn before() {}\n"), "{out}");
+            assert!(out.contains("[REDACTED PRIVATE KEY]"), "{out}");
+        }
+    }
+
+    /// #787: the other half: an END with no BEGIN above it takes the
+    /// contiguous base64 lines above it, and nothing before them.
+    #[test]
+    fn an_orphan_private_key_end_takes_the_base64_lines_above_it() {
+        for prefix in ["", "  12| ", " "] {
+            let numbered: String = key_body(4)
+                .iter()
+                .map(|l| format!("{prefix}{l}\n"))
+                .collect();
+            let input = format!(
+                "fn before() {{}}\n{numbered}{prefix}-----END RSA PRIVATE KEY-----\nfn after() {{}}\n"
+            );
+            let out = redact_secrets(&input);
+            assert!(!out.contains("KEYBODY"), "{prefix:?}: {out}");
+            assert!(out.starts_with("fn before() {}\n"), "{out}");
+            assert!(out.ends_with("fn after() {}\n"), "{out}");
+        }
+    }
+
+    /// A PEM parser names the markers in string literals. Neither rule may
+    /// fire without key material next to the marker.
+    #[test]
+    fn marker_literals_without_key_material_are_left_alone() {
+        // Each marker alone: with both, the block rule has always taken the
+        // text between them.
+        let begin = "if line.starts_with(\"-----BEGIN RSA PRIVATE KEY-----\") {\n    parse_remaining_lines_of_the_key();\n}\nfn after() {}\n";
+        assert_eq!(redact_secrets(begin), begin);
+        let end = "fn before() {}\nlet end = \"-----END RSA PRIVATE KEY-----\";\nfn after() {}\n";
+        assert_eq!(redact_secrets(end), end);
+    }
+
+    /// The views number lines by position in the file, so the source is
+    /// redacted before any crop with every line kept (#787).
+    #[test]
+    fn redact_keeping_lines_keeps_the_line_count() {
+        let body = key_body(5).join("\n");
+        let src = format!(
+            "fn a() {{}}\nconst K: &str = \"-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\";\nfn b() {{}}\n"
+        );
+        let out = redact_keeping_lines(&src);
+        assert!(!out.contains("KEYBODY"), "{out}");
+        assert_eq!(out.lines().count(), src.lines().count(), "{out}");
+        assert_eq!(out.lines().last(), Some("fn b() {}"));
+        assert_eq!(out.lines().next(), Some("fn a() {}"));
+        let plain = "fn main() {}\n";
+        assert_eq!(redact_keeping_lines(plain), plain);
     }
 
     #[test]

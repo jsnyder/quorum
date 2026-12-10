@@ -1925,13 +1925,26 @@ pub fn change_view(
     let diff_ranges = cfg.diff_ranges.as_ref()?;
     let file_str = file_path.to_string_lossy();
     let changed = diff_lines_for_file(file_path, diff_ranges).unwrap_or_default();
+    // #787: redact the whole file before any view crops it. A crop (the
+    // review cap, a focused region, a hunk boundary) can split a key, and a
+    // half-key matches no pattern, so redacting the view afterwards (or at
+    // `post_json`) is too late. Every line is kept, so the view's numbers
+    // stay right, and the lines that changed are masked in the hunks too.
+    let redacted = redact::redact_keeping_lines(source);
+    let masked: std::collections::HashSet<u32> = source
+        .lines()
+        .zip(redacted.lines())
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .filter_map(|(i, _)| u32::try_from(i + 1).ok())
+        .collect();
+    let source = redacted.as_str();
     // One resolver for every section of the diff, not one project-root walk
     // per section.
     let resolver = ReviewPathResolver::for_diff(&file_str);
-    let hunks = cfg
-        .parsed_diff
-        .as_deref()
-        .and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
+    let hunks = cfg.parsed_diff.as_deref().and_then(|d| {
+        quorum::focus::hunks_for_file(d, &|p| resolver.matches(p), &|n| masked.contains(&n))
+    });
     match scope {
         ViewScope::WholeFile => quorum::focus::whole_view(source, &changed, hunks.as_ref(), None),
         ViewScope::Change { whole_cap } => {
