@@ -272,6 +272,70 @@ fn a_focused_view_inside_a_key_does_not_leave_the_process() {
     );
 }
 
+/// Codex round 5 on #787: with `-U0`, `let password =` becoming
+/// `let message =` and its quoted value replaced, with an unchanged blank
+/// line between, are two hunks. No hunk holds keyword and value together,
+/// and the new file's assignment is harmless, so the old value went out.
+#[test]
+fn a_credential_split_across_two_hunks_does_not_leave_the_process() {
+    let src = "fn a() {}\nlet message =\n\n    \"hello world\";\nfn b() {}\n".to_string();
+    let diff = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -2 +2 @@\n-let password =\n+let message =\n@@ -4 +4 @@\n-    \"OLDSECRETVALUE-xyz\";\n+    \"hello world\";\n";
+    let bodies = diff_review_bodies(
+        &[("c.rs", src)],
+        diff,
+        "c.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert!(!bodies.is_empty(), "no request reached the endpoint");
+    for b in &bodies {
+        assert!(
+            !b.contains("OLDSECRETVALUE"),
+            "the old credential reached the endpoint"
+        );
+    }
+    assert!(
+        bodies.iter().all(|b| b.contains("+let message =")),
+        "the hunks must be sent, or this proves nothing"
+    );
+}
+
+/// A diff that does not match the file under review (a stale
+/// `--diff-file`) cannot be mapped onto it, so its hunks cannot be
+/// redacted against the whole file. The run stops before any model call
+/// and names the file, rather than send the hunks as they are.
+#[test]
+fn a_diff_that_does_not_match_the_file_is_exit_3_naming_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("c.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    let diff_path = tmp.path().join("change.patch");
+    std::fs::write(
+        &diff_path,
+        "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n-fn old() {}\n+fn not_in_the_file() {}\n",
+    )
+    .unwrap();
+    let (out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(tmp.path().join("c.rs"))
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("c.rs") && stderr.contains("does not match"),
+        "the error must name the file:\n{stderr}"
+    );
+    assert!(
+        sent.is_empty(),
+        "no model call on a diff that does not match"
+    );
+}
+
 /// Codex on #787: a diff that removes a multiline `password =` assignment
 /// and inserts a line before the new one. The old credential is in no file
 /// on disk, and the hunk's `-` prefixes broke the pattern; it reached the

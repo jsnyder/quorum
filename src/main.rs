@@ -1795,11 +1795,13 @@ fn review_view_for(
     lang: Option<parser::Language>,
     parse_cache: &cache::ParseCache,
     pipeline_cfg: &PipelineConfig,
-) -> Option<quorum::focus::FocusedView> {
+) -> anyhow::Result<Option<quorum::focus::FocusedView>> {
     // No diff, no view: return before looking the tree up. `change_view`
     // checks this too; doing it here first keeps a plain review from
     // parsing (or hitting the cache) for nothing.
-    pipeline_cfg.diff_ranges.as_ref()?;
+    if pipeline_cfg.diff_ranges.is_none() {
+        return Ok(None);
+    }
     let tree = lang.and_then(|l| parse_cache.get_or_parse(source, l).ok());
     let ast = match (&tree, lang) {
         (Some(t), Some(l)) => Some(pipeline::AstContext {
@@ -1817,8 +1819,10 @@ fn review_view_for(
         // always have (`--deep` bounds its input by bytes itself).
         pipeline::ViewScope::Change { whole_cap: None },
     )?;
-    pipeline::warn_if_hunks_missing(&view, &file_path.to_string_lossy());
-    Some(view)
+    if let Some(v) = &view {
+        pipeline::warn_if_hunks_missing(v, &file_path.to_string_lossy());
+    }
+    Ok(view)
 }
 
 /// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
@@ -3522,6 +3526,30 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         println!("{}", output::format_legend());
     }
 
+    // #787: every hunk shown is taken from the whole file, and the old file
+    // rebuilt from it, both redacted first. A diff that does not match a
+    // file under review (a stale `--diff-file`) cannot be mapped onto it,
+    // so its hunks cannot be redacted: stop before any model call, naming
+    // the file, rather than send them as they are.
+    if pipeline_cfg.diff_ranges.is_some() {
+        for file_path in &opts.files {
+            // An unreadable file is reported by the review loop below.
+            let Ok(source) = std::fs::read_to_string(file_path) else {
+                continue;
+            };
+            if let Err(e) = pipeline::change_view(
+                file_path,
+                &source,
+                None,
+                &pipeline_cfg,
+                pipeline::ViewScope::WholeFile,
+            ) {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    }
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // Clear semaphore: no concurrency control needed, and block_on panics
@@ -3573,7 +3601,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     .map(|s| s.as_str())
                     .unwrap_or("gpt-5.4");
                 // #767: the agent gets the same diff view the axes do.
-                let view = review_view_for(file_path, &source, lang, &parse_cache, &pipeline_cfg);
+                let view =
+                    match review_view_for(file_path, &source, lang, &parse_cache, &pipeline_cfg) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            progress.clear_line();
+                            eprintln!("Error: {e}");
+                            had_errors = true;
+                            failed_files.push(quorum::redact::for_log(&e.to_string(), 300));
+                            continue;
+                        }
+                    };
                 let (code, view_meta) = deep_input(view.as_ref(), &source);
                 match agent::agent_loop(
                     code,
@@ -3736,13 +3774,22 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &file_str,
                             file_sha,
                             &source,
-                            review_view_for(
+                            match review_view_for(
                                 std::path::Path::new(&file_str),
                                 &source,
                                 lang,
                                 &parse_cache,
                                 &pipeline_cfg,
-                            ),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    progress.clear_line();
+                                    eprintln!("Error: {e}");
+                                    had_errors = true;
+                                    failed_files.push(quorum::redact::for_log(&e.to_string(), 300));
+                                    continue;
+                                }
+                            },
                             axes_context,
                         )];
                         let cell_results = quorum::skill_executor::execute_matrix(
@@ -3969,8 +4016,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         .map(|s| s.as_str())
                         .unwrap_or("gpt-5.4");
                     // #767: the agent gets the same diff view the axes do.
-                    let view =
-                        review_view_for(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
+                    let view = match review_view_for(
+                        &file_path,
+                        &source,
+                        lang,
+                        &parse_cache,
+                        &pipeline_cfg,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return (idx, Err(e)),
+                    };
                     let (code, view_meta) = deep_input(view.as_ref(), &source);
                     match agent::agent_loop(
                         code,
@@ -4112,13 +4167,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &file_str,
                             file_sha,
                             &source,
-                            review_view_for(
+                            match review_view_for(
                                 std::path::Path::new(&file_str),
                                 &source,
                                 lang,
                                 &parse_cache,
                                 &pipeline_cfg,
-                            ),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => return (idx, Err(e)),
+                            },
                             axes_context,
                         )];
                                 let cell_results = quorum::skill_executor::execute_matrix(

@@ -391,51 +391,182 @@ pub struct FileHunks {
 /// The hunk lines (`@@` headers and `-`/`+`/` ` body lines) of every
 /// section of `diff` whose path satisfies `matches`, bounded by
 /// [`MAX_HUNK_LINES`] and [`MAX_HUNK_BYTES`], and whether a matching
-/// section's header says the diff creates the file. `None` when no
+/// section's header says the diff creates the file. `Ok(None)` when no
 /// matching file contributed hunk text (a file absent from the diff, or
 /// present with a binary or empty section). Read off the same
 /// [`ParsedDiff`] as the changed ranges, so the two agree on every file
 /// (#769).
 ///
-/// Secrets are redacted before the cap can cut anything (#787): each hunk
-/// whole, with its lines kept, and every new-side line `masked` says was
-/// redacted in the file, along with the `-` lines next to such a line (the
-/// old text of a redacted line is no less secret, and no pattern can
-/// recognise a lone line of key material).
+/// Every line shown is taken from a whole file redacted before anything is
+/// cut (#787): `+` and context lines from `source` (the file under review,
+/// the diff's new side), `-` lines from the old file, rebuilt by applying
+/// the hunks to `source` in reverse. Redacting hunks as text failed
+/// repeatedly: a key or a credential split across hunks, or across a hunk
+/// edge, matches no pattern in any one of them.
+///
+/// `Err` when the diff does not match `source` (a stale `--diff-file`):
+/// the old file cannot be rebuilt, so the hunks cannot be redacted, and
+/// they are not sent. The message names a line number, never its text.
 pub fn hunks_for_file(
     diff: &ParsedDiff,
     matches: &dyn Fn(&str) -> bool,
-    masked: &dyn Fn(u32) -> bool,
-) -> Option<FileHunks> {
+    source: &str,
+) -> Result<Option<FileHunks>, String> {
+    let sections: Vec<&crate::diff::DiffSection> =
+        diff.sections.iter().filter(|s| matches(&s.path)).collect();
+    let creates_file = sections.iter().any(|s| s.creates_file);
+    let hunks: Vec<&crate::diff::Hunk> = sections.iter().flat_map(|s| &s.hunks).collect();
+    if hunks.is_empty() {
+        return Ok(None);
+    }
+    let rendered = redacted_hunks(&hunks, source)?;
+    Ok(cap_hunks(&rendered, creates_file))
+}
+
+/// Where a hunk body line's text comes from in the two redacted files.
+enum LineFrom {
+    /// Context: both files (new line index, old line index).
+    Both(usize, usize),
+    New(usize),
+    Old(usize),
+    /// `\ No newline at end of file`: fixed text.
+    Marker,
+}
+
+/// The hunks' lines, each taken from the redacted old or new file (see
+/// [`hunks_for_file`]), prefixes and `@@` lines kept.
+fn redacted_hunks(hunks: &[&crate::diff::Hunk], source: &str) -> Result<Vec<Vec<String>>, String> {
+    let new_raw: Vec<&str> = source.lines().collect();
+    let same = |file: &str, diff: &str| file.trim_end_matches('\r') == diff.trim_end_matches('\r');
+    // Rebuild the old file: copy the unchanged stretches of `source`, and
+    // each hunk's context and `-` lines in place of its context and `+`.
+    let mut old_raw: Vec<&str> = Vec::with_capacity(new_raw.len());
+    let mut cursor = 0usize;
+    let mut sources: Vec<Vec<LineFrom>> = Vec::with_capacity(hunks.len());
+    for hunk in hunks {
+        let h = hunk.header;
+        // A pure deletion's header names the new line *before* the gap.
+        let start = if h.new_count == 0 {
+            h.new_start as usize
+        } else {
+            (h.new_start as usize).saturating_sub(1)
+        };
+        if start < cursor || start > new_raw.len() {
+            return Err(format!(
+                "the diff does not match this file: a hunk starts at line {} (hunks out of order or past the end of the file); regenerate the diff against the files under review",
+                h.new_start
+            ));
+        }
+        old_raw.extend_from_slice(&new_raw[cursor..start]);
+        cursor = start;
+        let mut from = Vec::with_capacity(hunk.lines.len());
+        for line in hunk.lines.iter().skip(1) {
+            if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('+')) {
+                if !new_raw.get(cursor).is_some_and(|l| same(l, rest)) {
+                    return Err(format!(
+                        "the diff does not match this file at line {}; regenerate the diff against the files under review",
+                        cursor + 1
+                    ));
+                }
+                if line.starts_with(' ') {
+                    old_raw.push(new_raw[cursor]);
+                    from.push(LineFrom::Both(cursor, old_raw.len() - 1));
+                } else {
+                    from.push(LineFrom::New(cursor));
+                }
+                cursor += 1;
+            } else if let Some(rest) = line.strip_prefix('-') {
+                old_raw.push(rest);
+                from.push(LineFrom::Old(old_raw.len() - 1));
+            } else {
+                from.push(LineFrom::Marker);
+            }
+        }
+        sources.push(from);
+    }
+    old_raw.extend_from_slice(&new_raw[cursor..]);
+
+    let new_red = crate::redact::redact_keeping_lines(&new_raw.join("\n"));
+    let new_red: Vec<&str> = new_red.split('\n').collect();
+    let old_red = crate::redact::redact_keeping_lines(&old_raw.join("\n"));
+    let old_red: Vec<&str> = old_red.split('\n').collect();
+    let pick = |red: &[&str], i: usize| red.get(i).copied().unwrap_or("[REDACTED]").to_string();
+    // A redacted old line, if it is what git put after an `@@` line as the
+    // hunk's heading (the nearest preceding line that looks like a
+    // definition: inside a key, a key line), must not go out there either.
+    let redacted_old: std::collections::HashSet<&str> = old_raw
+        .iter()
+        .zip(&old_red)
+        .filter(|(raw, red)| raw != red)
+        .map(|(raw, _)| raw.trim())
+        .collect();
+
+    Ok(hunks
+        .iter()
+        .zip(&sources)
+        .map(|(hunk, from)| {
+            let mut lines = Vec::with_capacity(hunk.lines.len());
+            lines.push(header_without_secret(&hunk.lines[0], &redacted_old));
+            for (line, f) in hunk.lines.iter().skip(1).zip(from) {
+                lines.push(match *f {
+                    LineFrom::Both(n, o) => {
+                        // Redacted in either file, it is redacted.
+                        let old = pick(&old_red, o);
+                        if old == old_raw[o] {
+                            format!(" {}", pick(&new_red, n))
+                        } else {
+                            format!(" {old}")
+                        }
+                    }
+                    LineFrom::New(n) => format!("+{}", pick(&new_red, n)),
+                    LineFrom::Old(o) => format!("-{}", pick(&old_red, o)),
+                    LineFrom::Marker => line.clone(),
+                });
+            }
+            lines
+        })
+        .collect())
+}
+
+/// The `@@` line with its heading replaced when the heading is a line the
+/// old file's redaction took.
+fn header_without_secret(header: &str, redacted_old: &std::collections::HashSet<&str>) -> String {
+    let Some(close) = header.get(2..).and_then(|r| r.find("@@")).map(|i| i + 2) else {
+        return header.to_string();
+    };
+    let heading = header[close + 2..].trim();
+    if !heading.is_empty() && redacted_old.contains(heading) {
+        format!("{} [REDACTED]", &header[..close + 2])
+    } else {
+        header.to_string()
+    }
+}
+
+/// The rendered hunks, bounded by [`MAX_HUNK_LINES`] and
+/// [`MAX_HUNK_BYTES`], with a marker saying how much was dropped.
+fn cap_hunks(hunks: &[Vec<String>], creates_file: bool) -> Option<FileHunks> {
     let mut out = String::new();
-    let mut creates_file = false;
     let mut emitted = 0usize;
     let mut truncated = false;
     // Past the cap the scan goes on, counting what this file loses, so the
     // marker can say how much is missing rather than only where it stopped.
     let mut dropped_lines = 0usize;
     let mut dropped_hunks = 0usize;
-    for section in diff.sections.iter().filter(|s| matches(&s.path)) {
-        creates_file |= section.creates_file;
-        for hunk in &section.hunks {
-            let lines = redacted_hunk_lines(hunk, masked);
-            for (i, line) in lines.iter().enumerate() {
-                if truncated
-                    || emitted >= MAX_HUNK_LINES
-                    || out.len() + line.len() + 1 > MAX_HUNK_BYTES
-                {
-                    // A cut inside a hunk loses the rest of that hunk too.
-                    if i == 0 || !truncated {
-                        dropped_hunks += 1;
-                    }
-                    truncated = true;
-                    dropped_lines += 1;
-                    continue;
+    for lines in hunks {
+        for (i, line) in lines.iter().enumerate() {
+            if truncated || emitted >= MAX_HUNK_LINES || out.len() + line.len() + 1 > MAX_HUNK_BYTES
+            {
+                // A cut inside a hunk loses the rest of that hunk too.
+                if i == 0 || !truncated {
+                    dropped_hunks += 1;
                 }
-                out.push_str(line);
-                out.push('\n');
-                emitted += 1;
+                truncated = true;
+                dropped_lines += 1;
+                continue;
             }
+            out.push_str(line);
+            out.push('\n');
+            emitted += 1;
         }
     }
     if out.is_empty() {
@@ -451,90 +582,6 @@ pub fn hunks_for_file(
         text: out,
         creates_file,
     })
-}
-
-/// `hunk`'s lines (the `@@` header first) with secrets redacted and every
-/// line kept, as [`hunks_for_file`] describes.
-///
-/// Each side is redacted as its own text (Codex on #787): the old side
-/// (context and `-` lines) and the new side (context and `+` lines),
-/// unprefixed, each through [`crate::redact::redact_keeping_lines`], and
-/// the hunk is rebuilt line by line from them with its prefixes. Redacting
-/// the hunk as one text failed twice: the `-`/`+` prefixes break the
-/// patterns' whitespace matches (a multiline `password =`), and an old value
-/// is in no file the source mask sees.
-///
-/// The source mask still adds what a hunk cannot show on its own: a line
-/// inside a key whose markers lie outside the hunk. A `+` or context line
-/// is masked when its new-side line was redacted in the file; a `-` line
-/// when the new-side line on either side of its position was, since a
-/// zero-context hunk deleting one key line has no neighbour in the hunk.
-/// A pure deletion's header names the new line *before* the gap.
-fn redacted_hunk_lines(hunk: &crate::diff::Hunk, masked: &dyn Fn(u32) -> bool) -> Vec<String> {
-    let body = hunk.lines.iter().skip(1);
-    let side = |keep: char| -> Vec<String> {
-        let text = body
-            .clone()
-            .filter(|l| l.starts_with(' ') || l.starts_with(keep))
-            .map(|l| &l[1..])
-            .collect::<Vec<_>>()
-            .join("\n");
-        crate::redact::redact_keeping_lines(&text)
-            .split('\n')
-            .map(str::to_owned)
-            .collect()
-    };
-    let old_side = side('-');
-    let new_side = side('+');
-    let mut out = Vec::with_capacity(hunk.lines.len());
-    out.push(hunk.lines[0].clone());
-    let (mut old_i, mut new_i) = (0usize, 0usize);
-    let mut next_new = if hunk.header.new_count == 0 {
-        hunk.header.new_start + 1
-    } else {
-        hunk.header.new_start
-    };
-    for line in body {
-        let rebuilt = if let Some(rest) = line.strip_prefix(' ') {
-            // Context is on both sides: redacted on either, it is redacted.
-            let old = old_side.get(old_i).map_or(rest, String::as_str);
-            let new = new_side.get(new_i).map_or(rest, String::as_str);
-            let text = if old == rest { new } else { old };
-            let hide = masked(next_new);
-            old_i += 1;
-            new_i += 1;
-            next_new += 1;
-            if hide {
-                " [REDACTED]".to_string()
-            } else {
-                format!(" {text}")
-            }
-        } else if let Some(rest) = line.strip_prefix('+') {
-            let text = new_side.get(new_i).map_or(rest, String::as_str);
-            let hide = masked(next_new);
-            new_i += 1;
-            next_new += 1;
-            if hide {
-                "+[REDACTED]".to_string()
-            } else {
-                format!("+{text}")
-            }
-        } else if let Some(rest) = line.strip_prefix('-') {
-            let text = old_side.get(old_i).map_or(rest, String::as_str);
-            let hide = masked(next_new) || (next_new > 1 && masked(next_new - 1));
-            old_i += 1;
-            if hide {
-                "-[REDACTED]".to_string()
-            } else {
-                format!("-{text}")
-            }
-        } else {
-            // `\ No newline at end of file`
-            line.clone()
-        };
-        out.push(rebuilt);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -609,15 +656,26 @@ mod tests {
         ParsedDiff::parse(diff).unwrap_or_else(|e| panic!("{e}"))
     }
 
+    /// The capping and path matching of [`hunks_for_file`] over the hunks'
+    /// own lines, for tests of those alone (no file to redact against).
+    fn raw_hunks(diff: &ParsedDiff, matches: &dyn Fn(&str) -> bool) -> Option<FileHunks> {
+        let sections: Vec<_> = diff.sections.iter().filter(|s| matches(&s.path)).collect();
+        let creates_file = sections.iter().any(|s| s.creates_file);
+        let lines: Vec<Vec<String>> = sections
+            .iter()
+            .flat_map(|s| &s.hunks)
+            .map(|h| h.lines.clone())
+            .collect();
+        cap_hunks(&lines, creates_file)
+    }
+
     const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n fn a() {\n+    x();\n }\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -5,1 +5,1 @@\n-old\n+new\n";
 
     #[test]
     fn hunks_for_file_returns_only_that_files_hunks() {
-        let h = hunks_for_file(&parsed(DIFF), &|p| p == "src/b.rs", &|_| false)
-            .unwrap()
-            .text;
+        let h = raw_hunks(&parsed(DIFF), &|p| p == "src/b.rs").unwrap().text;
         assert_eq!(h, "@@ -5,1 +5,1 @@\n-old\n+new\n");
-        assert!(hunks_for_file(&parsed(DIFF), &|p| p == "src/zzz.rs", &|_| false).is_none());
+        assert!(raw_hunks(&parsed(DIFF), &|p| p == "src/zzz.rs").is_none());
     }
 
     #[test]
@@ -626,9 +684,7 @@ mod tests {
         for i in 0..1000 {
             big.push_str(&format!("+l{i}\n"));
         }
-        let h = hunks_for_file(&parsed(&big), &|_| true, &|_| false)
-            .unwrap()
-            .text;
+        let h = raw_hunks(&parsed(&big), &|_| true).unwrap().text;
         assert_eq!(h.lines().count(), MAX_HUNK_LINES + 1);
         assert!(h.contains(&format!("... diff truncated after {MAX_HUNK_LINES} lines")));
     }
@@ -637,9 +693,7 @@ mod tests {
     fn hunks_for_file_is_bounded_by_bytes_too() {
         let big_line = "+".to_string() + &"x".repeat(MAX_HUNK_BYTES);
         let diff = format!("--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1,2 @@\n+first\n{big_line}\n");
-        let h = hunks_for_file(&parsed(&diff), &|_| true, &|_| false)
-            .unwrap()
-            .text;
+        let h = raw_hunks(&parsed(&diff), &|_| true).unwrap().text;
         assert!(
             h.len() < MAX_HUNK_BYTES + 200,
             "one oversized line must not blow the cap"
@@ -653,9 +707,7 @@ mod tests {
     #[test]
     fn hunks_for_file_keeps_body_lines_that_look_like_headers() {
         let diff = "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n-- select\n--- old comment\n+++ b/not a header\n index_line_kept\n+select 1;\n";
-        let h = hunks_for_file(&parsed(diff), &|p| p == "q.sql", &|_| false)
-            .unwrap()
-            .text;
+        let h = raw_hunks(&parsed(diff), &|p| p == "q.sql").unwrap().text;
         assert!(h.contains("--- old comment"), "removed line kept: {h}");
         assert!(h.contains("+++ b/not a header"), "added line kept: {h}");
         assert!(h.contains("+select 1;"), "hunk continues to its end: {h}");
@@ -664,15 +716,13 @@ mod tests {
             "{diff}diff --git a/z.rs b/z.rs\n--- a/z.rs\n+++ b/z.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n"
         );
         assert!(
-            !hunks_for_file(&parsed(&two), &|p| p == "q.sql", &|_| false)
+            !raw_hunks(&parsed(&two), &|p| p == "q.sql")
                 .unwrap()
                 .text
                 .contains("+b")
         );
         assert_eq!(
-            hunks_for_file(&parsed(&two), &|p| p == "z.rs", &|_| false)
-                .unwrap()
-                .text,
+            raw_hunks(&parsed(&two), &|p| p == "z.rs").unwrap().text,
             "@@ -1,1 +1,1 @@\n-a\n+b\n"
         );
     }
@@ -684,13 +734,13 @@ mod tests {
     fn hunks_for_file_separates_files_without_diff_git_lines() {
         let diff = "--- a/src/first.rs\n+++ b/src/first.rs\n@@ -10,5 +9,0 @@\n-removed one\n-r2\n-r3\n-r4\n-r5\n--- a/src/last.rs\n+++ b/src/last.rs\n@@ -3,2 +2,0 @@\n-removed two\n-r7\n";
         assert_eq!(
-            hunks_for_file(&parsed(diff), &|p| p == "src/first.rs", &|_| false)
+            raw_hunks(&parsed(diff), &|p| p == "src/first.rs")
                 .unwrap()
                 .text,
             "@@ -10,5 +9,0 @@\n-removed one\n-r2\n-r3\n-r4\n-r5\n"
         );
         assert_eq!(
-            hunks_for_file(&parsed(diff), &|p| p == "src/last.rs", &|_| false)
+            raw_hunks(&parsed(diff), &|p| p == "src/last.rs")
                 .unwrap()
                 .text,
             "@@ -3,2 +2,0 @@\n-removed two\n-r7\n"
@@ -785,16 +835,29 @@ mod tests {
         assert!(whole_view(&numbered(10), &[], None, None).is_none());
     }
 
+    /// A key line for the fixtures: base64-shaped and distinctive.
+    fn key_line(i: usize) -> String {
+        format!("KEYBODY{i:03}{}", "Ab9+/".repeat(11))
+    }
+
+    /// The hunks of `diff` for `source`, as change_view gets them.
+    fn shown(diff: &str, source: &str) -> String {
+        hunks_for_file(&parsed(diff), &|_| true, source)
+            .expect("the diff matches the file")
+            .expect("hunk text")
+            .text
+    }
+
     /// Codex on #787: a multiline credential removed and replaced with a
-    /// line inserted before the new one. The old value is in no file the
-    /// source mask sees, and in the hunk its `-` prefixes broke the
-    /// pattern's whitespace match. Each side is redacted as its own text.
+    /// line inserted before the new one. The old value is in no file on
+    /// disk, and the hunk's `-` prefixes broke the pattern's whitespace
+    /// match; it is taken from the rebuilt old file, redacted whole.
     #[test]
     fn a_replaced_multiline_credential_is_redacted_on_both_sides() {
-        let diff = "--- a/c.rs\n+++ b/c.rs\n@@ -10,2 +10,3 @@\n-let password =\n-    \"old-secret-value-xyz\";\n+let note = 1;\n+let password =\n+    \"new-secret-value-xyz\";\n";
-        let h = hunks_for_file(&parsed(diff), &|_| true, &|_| false)
-            .unwrap()
-            .text;
+        let source =
+            "fn a() {}\nlet note = 1;\nlet password =\n    \"new-secret-value-xyz\";\nfn b() {}\n";
+        let diff = "--- a/c.rs\n+++ b/c.rs\n@@ -2,2 +2,3 @@\n-let password =\n-    \"old-secret-value-xyz\";\n+let note = 1;\n+let password =\n+    \"new-secret-value-xyz\";\n";
+        let h = shown(diff, source);
         // Messages carry no fixture text: it is credential-shaped.
         assert!(!h.contains("old-secret-value"), "old value survived");
         assert!(!h.contains("new-secret-value"), "new value survived");
@@ -806,36 +869,58 @@ mod tests {
         );
     }
 
-    /// Codex on #787: a zero-context hunk deleting one line inside a key
-    /// has no neighbour in the hunk to take the mask from. Its position
-    /// (between new lines 51 and 52, both redacted) decides instead.
+    /// Codex round 5 on #787: with `-U0`, the keyword and the value of a
+    /// replaced credential, an unchanged blank line apart, are two hunks;
+    /// no hunk holds both. The old file holds both.
     #[test]
-    fn a_zero_context_deletion_inside_a_redacted_span_is_masked() {
-        let diff = "--- a/k.rs\n+++ b/k.rs\n@@ -52,1 +51,0 @@\n-KEYBODYOLDAb9+/Ab9+/Ab9+/Ab9+/Ab9+/Ab9+/\n";
-        let inside = |n: u32| (2..=101).contains(&n);
-        let h = hunks_for_file(&parsed(diff), &|_| true, &inside)
-            .unwrap()
-            .text;
+    fn a_credential_split_across_hunks_is_redacted() {
+        let source = "fn a() {}\nlet message =\n\n    \"hello world\";\nfn b() {}\n";
+        let diff = "--- a/c.rs\n+++ b/c.rs\n@@ -2 +2 @@\n-let password =\n+let message =\n@@ -4 +4 @@\n-    \"old-secret-value-xyz\";\n+    \"hello world\";\n";
+        let h = shown(diff, source);
+        assert!(!h.contains("old-secret-value"), "old value survived");
         assert!(
-            !h.contains("KEYBODY"),
-            "in-span deletion: key line survived"
+            h.contains("+let message =\n") && h.contains("-let password =\n"),
+            "the change is shown"
         );
-        assert!(h.contains("-[REDACTED]"), "in-span deletion: no mask");
-        // Outside the span the line goes as it is.
-        let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n > 200)
-            .unwrap()
-            .text;
-        assert!(h.contains("KEYBODYOLD"), "out-of-span deletion: masked");
-        // With context, a deletion right after the span's last line is on
-        // its boundary.
-        let diff = "--- a/k.rs\n+++ b/k.rs\n@@ -101,3 +101,2 @@\n kept\n-KEYBODYOLDAb9+/Ab9+/Ab9+/Ab9+/Ab9+/Ab9+/\n kept\n";
-        let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n == 102)
-            .unwrap()
-            .text;
+    }
+
+    /// Codex on #787: a zero-context hunk deleting one line inside a key.
+    /// The rebuilt old file has the whole key, so its redaction takes the
+    /// deleted line; outside any key the line goes as it is.
+    #[test]
+    fn a_zero_context_deletion_inside_a_key_is_redacted() {
+        let mut source = String::from("const K: &str = \"-----BEGIN RSA PRIVATE KEY-----\n");
+        for i in 0..100 {
+            source.push_str(&key_line(i));
+            source.push('\n');
+        }
+        source.push_str("-----END RSA PRIVATE KEY-----\";\nfn after() {}\n");
+        let diff = format!(
+            "--- a/k.rs\n+++ b/k.rs\n@@ -52,1 +51,0 @@\n-OLD{}\n",
+            key_line(999)
+        );
+        let h = shown(&diff, &source);
+        assert!(!h.contains("KEYBODY"), "in-key deletion: key line survived");
+        assert!(h.contains("-[REDACTED]"), "in-key deletion: not redacted");
+        let plain = "fn a() {}\nfn b() {}\n";
+        let diff = "--- a/p.rs\n+++ b/p.rs\n@@ -2,1 +1,0 @@\n-fn gone() {}\n";
         assert!(
-            !h.contains("KEYBODY"),
-            "boundary deletion: key line survived"
+            shown(diff, plain).contains("-fn gone() {}\n"),
+            "plain deletion altered"
         );
+    }
+
+    /// A diff whose new side is not the file cannot be undone onto it, so
+    /// its old side cannot be redacted: an error naming the line.
+    #[test]
+    fn a_diff_that_does_not_match_the_file_is_an_error() {
+        let diff =
+            "--- a/c.rs\n+++ b/c.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n-fn old() {}\n+fn new() {}\n";
+        let err = hunks_for_file(&parsed(diff), &|_| true, "fn a() {}\nfn other() {}\n")
+            .expect_err("mismatch");
+        assert!(err.contains("does not match this file at line 2"), "{err}");
+        let past = "--- a/c.rs\n+++ b/c.rs\n@@ -9,1 +9,1 @@\n-x\n+y\n";
+        assert!(hunks_for_file(&parsed(past), &|_| true, "a\n").is_err());
     }
 
     /// CodeRabbit on #787: a blank line at the cap was lost (the head was
@@ -909,30 +994,30 @@ mod tests {
     #[test]
     fn hunks_for_file_reads_creation_from_the_file_header() {
         let prepend = "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1 @@\n+// header\n";
-        let h = hunks_for_file(&parsed(prepend), &|p| p == "x.rs", &|_| false).unwrap();
+        let h = raw_hunks(&parsed(prepend), &|p| p == "x.rs").unwrap();
         assert!(!h.creates_file, "a -U0 prepend is an edit");
         let git_new = "diff --git a/x.rs b/x.rs\nnew file mode 100644\nindex 0000000..2\n--- /dev/null\n+++ b/x.rs\n@@ -0,0 +1,2 @@\n+a\n+b\n";
         assert!(
-            hunks_for_file(&parsed(git_new), &|p| p == "x.rs", &|_| false)
+            raw_hunks(&parsed(git_new), &|p| p == "x.rs")
                 .unwrap()
                 .creates_file
         );
         // Plain `diff -u` has no `new file mode`; `--- /dev/null` says it.
         let plain_new = "--- /dev/null\n+++ b/x.rs\n@@ -0,0 +1 @@\n+a\n";
         assert!(
-            hunks_for_file(&parsed(plain_new), &|p| p == "x.rs", &|_| false)
+            raw_hunks(&parsed(plain_new), &|p| p == "x.rs")
                 .unwrap()
                 .creates_file
         );
         // A new file elsewhere in the diff does not make this one new.
         let two = format!("{git_new}{}", prepend.replace("x.rs", "y.rs"));
         assert!(
-            !hunks_for_file(&parsed(&two), &|p| p == "y.rs", &|_| false)
+            !raw_hunks(&parsed(&two), &|p| p == "y.rs")
                 .unwrap()
                 .creates_file
         );
         assert!(
-            hunks_for_file(&parsed(&two), &|p| p == "x.rs", &|_| false)
+            raw_hunks(&parsed(&two), &|p| p == "x.rs")
                 .unwrap()
                 .creates_file
         );
@@ -952,7 +1037,7 @@ mod tests {
             "--- a/a.rs\n+++ b/a.rs\n{own}--- a/z.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-z1\n-z2\n"
         );
         for (name, diff) in [("git", git), ("plain", plain)] {
-            let h = hunks_for_file(&parsed(&diff), &|p| p == "a.rs", &|_| false).unwrap();
+            let h = raw_hunks(&parsed(&diff), &|p| p == "a.rs").unwrap();
             assert_eq!(h.text, own, "{name}: only a.rs's own hunks");
             assert!(!h.creates_file, "{name}");
         }
@@ -1010,9 +1095,7 @@ mod tests {
         diff.push_str("@@ -900,1 +900,1 @@\n-a\n+b\n@@ -990,1 +990,1 @@\n-c\n+d\n");
         // Another file after the cut: its lines are not this file's loss.
         diff.push_str("--- a/y.rs\n+++ b/y.rs\n@@ -1,1 +1,1 @@\n-e\n+f\n");
-        let h = hunks_for_file(&parsed(&diff), &|p| p == "x.rs", &|_| false)
-            .unwrap()
-            .text;
+        let h = raw_hunks(&parsed(&diff), &|p| p == "x.rs").unwrap().text;
         // Shown: the first header and 399 body lines. Dropped: 101 body
         // lines of hunk one, then hunks two and three (3 lines each).
         assert!(
@@ -1046,17 +1129,17 @@ mod tests {
         );
         for (path, _) in &ranges {
             assert!(
-                hunks_for_file(&parsed(&diff), &|p| p == path, &|_| false).is_some(),
+                raw_hunks(&parsed(&diff), &|p| p == path).is_some(),
                 "{path}: ranges without hunk text"
             );
         }
         assert_eq!(
-            hunks_for_file(&parsed(&diff), &|p| p == "src/a.rs", &|_| false)
+            raw_hunks(&parsed(&diff), &|p| p == "src/a.rs")
                 .unwrap()
                 .text,
             own
         );
-        assert!(hunks_for_file(&parsed(&diff), &|p| p == "src/other.rs", &|_| false).is_none());
+        assert!(raw_hunks(&parsed(&diff), &|p| p == "src/other.rs").is_none());
     }
 
     #[test]

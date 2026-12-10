@@ -518,7 +518,7 @@ fn changed_lines_without_hunk_text_are_announced_and_listed() {
     std::fs::write(
         &diff_path,
         format!(
-            "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@ {oversized_context}\n-a\n+b\n"
+            "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@ {oversized_context}\n-a\n+    text.parse::<i32>().unwrap()\n"
         ),
     )
     .unwrap();

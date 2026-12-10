@@ -896,7 +896,7 @@ pub async fn review_file(
                 ast.as_ref(),
                 pipeline_config,
                 ViewScope::WholeFile,
-            );
+            )?;
             for source_findings in all_sources.iter_mut().skip(1) {
                 let result = crate::judge::judge_findings(
                     source_findings,
@@ -974,7 +974,7 @@ pub async fn review_file(
                     ViewScope::Change {
                         whole_cap: Some(pipeline_config.max_review_lines),
                     },
-                )
+                )?
             };
             let (code, change, truncation_notice) = match view {
                 None if withheld && diff_names_file(file_path, pipeline_config) => (
@@ -1915,37 +1915,38 @@ pub enum ViewScope {
 /// `None` without a diff; the caller then sends the plain file, as before.
 /// A file the diff never mentions still gets a view (the whole file, no
 /// changed lines), so the model is told it is not part of the change.
+///
+/// `Err` when the diff does not match the file (a stale `--diff-file`):
+/// its hunks cannot be redacted against the file, so nothing is sent
+/// (#787). `run_review` checks every file this way before any model call.
 pub fn change_view(
     file_path: &Path,
     source: &str,
     ast: Option<&AstContext<'_>>,
     cfg: &PipelineConfig,
     scope: ViewScope,
-) -> Option<quorum::focus::FocusedView> {
-    let diff_ranges = cfg.diff_ranges.as_ref()?;
+) -> anyhow::Result<Option<quorum::focus::FocusedView>> {
+    let Some(diff_ranges) = cfg.diff_ranges.as_ref() else {
+        return Ok(None);
+    };
     let file_str = file_path.to_string_lossy();
     let changed = diff_lines_for_file(file_path, diff_ranges).unwrap_or_default();
-    // #787: redact the whole file before any view crops it. A crop (the
-    // review cap, a focused region, a hunk boundary) can split a key, and a
-    // half-key matches no pattern, so redacting the view afterwards (or at
-    // `post_json`) is too late. Every line is kept, so the view's numbers
-    // stay right, and the lines that changed are masked in the hunks too.
-    let redacted = redact::redact_keeping_lines(source);
-    let masked: std::collections::HashSet<u32> = source
-        .lines()
-        .zip(redacted.lines())
-        .enumerate()
-        .filter(|(_, (a, b))| a != b)
-        .filter_map(|(i, _)| u32::try_from(i + 1).ok())
-        .collect();
-    let source = redacted.as_str();
     // One resolver for every section of the diff, not one project-root walk
-    // per section.
+    // per section. The hunks are taken from the whole file and the old file
+    // rebuilt from it, each redacted before anything is cut (#787).
     let resolver = ReviewPathResolver::for_diff(&file_str);
-    let hunks = cfg.parsed_diff.as_deref().and_then(|d| {
-        quorum::focus::hunks_for_file(d, &|p| resolver.matches(p), &|n| masked.contains(&n))
-    });
-    match scope {
+    let hunks = match cfg.parsed_diff.as_deref() {
+        Some(d) => quorum::focus::hunks_for_file(d, &|p| resolver.matches(p), source)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", redact::for_log(&file_str, 1024)))?,
+        None => None,
+    };
+    // #787: redact the whole file before any view crops it. A crop (the
+    // review cap, a focused region) can split a key, and a half-key matches
+    // no pattern, so redacting the view afterwards (or at `post_json`) is
+    // too late. Every line is kept, so the view's numbers stay right.
+    let redacted = redact::redact_keeping_lines(source);
+    let source = redacted.as_str();
+    Ok(match scope {
         ViewScope::WholeFile => quorum::focus::whole_view(source, &changed, hunks.as_ref(), None),
         ViewScope::Change { whole_cap } => {
             // No changed line, no span to find.
@@ -1955,7 +1956,7 @@ pub fn change_view(
                 .unwrap_or_default();
             quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref(), whole_cap)
         }
-    }
+    })
 }
 
 /// `changed` and `hunks` come from one `ParsedDiff` matched by the same
