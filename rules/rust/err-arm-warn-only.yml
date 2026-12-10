@@ -2,7 +2,7 @@ id: err-arm-warn-only
 language: Rust
 severity: hint
 message: "This error path only logs with `tracing::warn!` and then carries on (or returns an empty default). A `warn!` is hidden at the default log level, so to the user the error is discarded. Check whether a caller needs to know: if something the user configured failed, say so on stderr and exit non-zero, or propagate the error. Noise is expected here; the judge decides."
-note: "#760 (umbrella #759); CLAUDE.md fail-fast constraint: a `tracing::warn!` alone is not \"announced\". `log::warn!` and a bare `warn!` count too. Matches an `Err(..)` match arm, or an `if let Err(..)` with no else, whose body is only `warn!` calls plus at most `continue` / an empty default / `return <empty default>`. Any other statement (eprintln!, return Err, bail!, pushing a failure record) means the error is handled and the arm does not match. Arms with a positive `NotFound` guard (`== ..NotFound`, `matches!(.., NotFound)`, with no `|` or `||` admitting other kinds and no negated `matches!`) are excluded; `!= NotFound` is not. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759); CLAUDE.md fail-fast constraint: a `tracing::warn!` alone is not \"announced\". `log::warn!` and a bare `warn!` count too. Matches an `Err(..)` match arm, or an `if let Err(..)` with no else, whose body is only `warn!` calls plus at most `continue` / an empty default / `return <empty default>`. Any other statement (eprintln!, return Err, bail!, pushing a failure record) means the error is handled and the arm does not match. Arms with a positive `NotFound` guard (`== ..NotFound`, `matches!(.., NotFound)`, with no `|` or `||` admitting other kinds and no negation such as `!matches!` or `== false`) are excluded; `!= NotFound` is not. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -74,7 +74,7 @@ rule:
               all:
                 - regex: '==\s*[\w:]*NotFound\b|\bNotFound\s*==|matches!\s*\(.*NotFound'
                 - not:
-                    regex: '\||!\s*matches!'
+                    regex: '\||!\s*matches!|==\s*false\b|!=\s*true\b'
         - has:
             field: value
             matches: warn-only-body

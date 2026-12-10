@@ -2,7 +2,7 @@ id: err-arm-swallowed
 language: Rust
 severity: hint
 message: "This `Err` arm does nothing, or returns an empty default (`None`, `{}`, `continue`, an empty collection), so the error is discarded. Check whether a caller needs to know: a permission error or a corrupt file that reads as \"absent\" makes the run look clean when it is not. Handle the cases you expect (e.g. `ErrorKind::NotFound`) and report or propagate the rest. Noise is expected here; the judge decides."
-note: "#760 (umbrella #759). Arms with a positive `NotFound` guard (`== ..NotFound`, `matches!(.., NotFound)`, with no `|` or `||` admitting other kinds and no negated `matches!`) are excluded (the missing-file case is usually the documented default; `!= NotFound` is not excluded), and so are matches on a bare `std::env::var(..)` (unset is not an error; a chained `.and_then(..)` is not exempt). An optional `return` before the default counts, and so does a block holding only that default (`{ None }`, `{ return Vec::new(); }`). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759). Arms with a positive `NotFound` guard (`== ..NotFound`, `matches!(.., NotFound)`, with no `|` or `||` admitting other kinds and no negation such as `!matches!` or `== false`) are excluded (the missing-file case is usually the documented default; `!= NotFound` is not excluded), and so are matches on a bare `std::env::var(..)` (unset is not an error; a chained `.and_then(..)` is not exempt). An optional `return` before the default counts, and so does a block holding only that default (`{ None }`, `{ return Vec::new(); }`). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -38,7 +38,7 @@ rule:
           all:
             - regex: '==\s*[\w:]*NotFound\b|\bNotFound\s*==|matches!\s*\(.*NotFound'
             - not:
-                regex: '\||!\s*matches!'
+                regex: '\||!\s*matches!|==\s*false\b|!=\s*true\b'
       # A bare `env::var(..)` scrutinee only; a chained `.and_then(..)` can
       # carry a real error.
       - inside:

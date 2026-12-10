@@ -83,6 +83,7 @@ fn benign(path: &Path) -> anyhow::Result<()> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!("{e}"), // ruleid: err-arm-warn-only
         Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::PermissionDenied => tracing::warn!("{e}"), // ruleid: err-arm-warn-only
         Err(e) if ! matches!(e.kind(), ErrorKind::NotFound) => tracing::warn!("{e}"), // ruleid: err-arm-warn-only
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound) == false => tracing::warn!("{e}"), // ruleid: err-arm-warn-only
         Err(_) => {}
     }
     // Unformatted spacing.

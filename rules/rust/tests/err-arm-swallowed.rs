@@ -49,6 +49,7 @@ fn load_rules(roots: &[PathBuf]) -> Vec<Rule> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => String::new(), // ruleid: err-arm-swallowed
         Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(), // ruleid: err-arm-swallowed
         Err(e) if ! matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(), // ruleid: err-arm-swallowed
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound) == false => String::new(), // ruleid: err-arm-swallowed
         // A guard that also admits other kinds swallows those too.
         Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::PermissionDenied => String::new(), // ruleid: err-arm-swallowed
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => String::new(), // ruleid: err-arm-swallowed

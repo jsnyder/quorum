@@ -1,7 +1,7 @@
 id: filter-map-ok
 language: Rust
 severity: hint
-message: "Items whose `Result` is `Err` are dropped from the iterator (`filter_map(.. .ok())`, `filter_map(Result::ok)`, `lines().flatten()`, `lines().map_while(Result::ok)`), so a malformed record or a read error disappears without a trace. Check whether a caller needs to know: a corrupt ledger or store line that silently vanishes changes what the program believes it has. Count the failures and report them, or collect into `Result<Vec<_>, _>`. Noise is expected here; the judge decides."
+message: "`Err` items are dropped without a trace: `filter_map(.. .ok())`, `filter_map(Result::ok)` and `lines().flatten()` skip each failed item, and `lines().map_while(Result::ok)` stops at the first error, so every record after it is lost as well. Check whether a caller needs to know: a corrupt ledger or store line that silently vanishes changes what the program believes it has. Count the failures and report them, or collect into `Result<Vec<_>, _>`. Noise is expected here; the judge decides."
 note: "#760 (umbrella #759). `.metadata().ok()` inside filter_map is excluded (a file that vanished between listing and stat is not an error). `flatten()` counts only directly after `.lines()`, so flattening Options does not match. A closure body silent-error-conversion already reports (`l.parse().ok()`, `serde_json::from_str(l).ok()`) is left to it. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
