@@ -5186,10 +5186,10 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     let style = output::Style::detect(opts.no_color);
     let mut all_findings = Vec::new();
     let mut had_errors = false;
-    // A failure of the diff-scoped review itself (#786) stops the run:
-    // later files would fail the same way, or cost a review that is then
-    // refused. The files completed before it are still written, and the
-    // run exits 3 (CodeRabbit on #794).
+    // Under --diff-file, any file the daemon fails to review stops the run
+    // (#786): later files would fail the same way, or cost a review that
+    // is then refused. The files completed before it are still written,
+    // and the run exits 3 (CodeRabbit and quorum on #794).
     let mut diff_failed = false;
 
     for file_path in &opts.files {
@@ -5336,6 +5336,10 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                             file_path.display(),
                             e
                         );
+                        if diff_text.is_some() {
+                            diff_failed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -5382,9 +5386,19 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         quorum::redact::for_log(reason, 500)
                     );
                 }
+                // Under --diff-file any failed file stops the run with exit
+                // 3, as the diff failures above do.
+                if diff_text.is_some() {
+                    diff_failed = true;
+                    break;
+                }
             }
             Err(e) => {
                 eprintln!("Error: Failed to connect to daemon: {}", e);
+                if diff_text.is_some() {
+                    diff_failed = true;
+                    break;
+                }
                 return 3;
             }
         }

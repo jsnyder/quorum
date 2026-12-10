@@ -943,6 +943,7 @@ fn an_unprefixed_diff_is_exit_3_on_the_local_and_daemon_paths() {
 /// CodeRabbit on #794: the daemon picks the language from the path it is
 /// sent. A symlink `link.rs` to an extensionless file was sent resolved,
 /// and the daemon refused the target as an unsupported file type.
+#[cfg(unix)]
 #[test]
 fn a_daemon_diff_review_of_a_symlink_keeps_its_file_name() {
     let (dir, _subject, diff_path) = project();
@@ -973,16 +974,22 @@ fn a_daemon_diff_review_of_a_symlink_keeps_its_file_name() {
     assert!(stdout.contains("unwrap"), "{stdout}");
 }
 
+/// `first.rs`'s one finding is an `unwrap` on line 3; `last.rs`'s is on
+/// line 2. The daemon's findings carry no file name, so the line tells
+/// whose result was written.
+const FIRST_RS: &str = "fn a(x: Option<u8>) -> u8 {\n    let y = 1;\n    x.unwrap() + y\n}\n";
+const LAST_RS: &str = "fn a(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
+const UNWRAP_RULE: &str = "\"rule_id\": \"local-ast:rust/unwrap-in-non-test\"";
+
 /// Two small files with one `unwrap` finding each around one over the
 /// daemon's 2 MiB body limit, in a git repository. The diff changes one
 /// line of the big file, so it is small.
 fn files_around_an_oversized_one() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
     let (dir, _subject, diff_path) = project();
-    let small = "fn a(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
     let first = dir.path().join("src").join("first.rs");
     let last = dir.path().join("src").join("last.rs");
-    std::fs::write(&first, small).unwrap();
-    std::fs::write(&last, small).unwrap();
+    std::fs::write(&first, FIRST_RS).unwrap();
+    std::fs::write(&last, LAST_RS).unwrap();
     let big = dir.path().join("src").join("big.rs");
     let body: String = (0..60_000)
         .map(|i| format!("// padding line {i:05} for the request body limit\n"))
@@ -1017,9 +1024,45 @@ fn an_oversized_daemon_request_under_a_diff_keeps_the_completed_results() {
         stderr.contains("over the daemon's request size limit"),
         "{stderr}"
     );
+    assert_eq!(
+        stdout.matches(UNWRAP_RULE).count(),
+        1,
+        "only the first file was reviewed: {stdout}"
+    );
     assert!(
-        stdout.contains("unwrap"),
-        "the first file's finding is written: {stdout}"
+        stdout.contains("\"line_start\": 3"),
+        "the finding written is first.rs's: {stdout}"
+    );
+}
+
+/// Under `--diff-file` any daemon failure for a file is exit 3, after the
+/// files completed before it are written: here a 400 for a file type the
+/// daemon does not review, after `first.rs` produced a finding.
+#[test]
+fn a_daemon_error_under_a_diff_is_exit_3_with_completed_results() {
+    let (dir, _subject, diff_path) = project();
+    let first = dir.path().join("src").join("first.rs");
+    std::fs::write(&first, FIRST_RS).unwrap();
+    let notes = dir.path().join("notes.xyz");
+    std::fs::write(&notes, "not code\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--show-out-of-diff".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            first.as_os_str(),
+            notes.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("Unsupported file type"), "{stderr}");
+    assert!(
+        stdout.contains(UNWRAP_RULE) && stdout.contains("\"line_start\": 3"),
+        "first.rs's finding is written: {stdout}"
     );
 }
 
@@ -1044,9 +1087,7 @@ fn an_oversized_daemon_request_without_a_diff_fails_that_file_only() {
         "the pre-check, not a 413 or a transport error: {stderr}"
     );
     assert_eq!(
-        stdout
-            .matches("\"rule_id\": \"local-ast:rust/unwrap-in-non-test\"")
-            .count(),
+        stdout.matches(UNWRAP_RULE).count(),
         2,
         "both small files are reviewed and written: {stdout}"
     );

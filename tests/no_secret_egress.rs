@@ -413,7 +413,7 @@ fn daemon_diff_review_sends_no_secret() {
     std::fs::write(
         &diff_path,
         format!(
-            "diff --git a/leaky.rs b/leaky.rs\n--- a/leaky.rs\n+++ b/leaky.rs\n@@ -1,3 +1,3 @@\n fn main() {{\n-    let api_key = \"sk-OLD{}\";\n+    let api_key = \"{CANARY}\";\n     let s = String::from(\"hi\");\n",
+            "diff --git a/leaky.rs b/leaky.rs\n--- a/leaky.rs\n+++ b/leaky.rs\n@@ -1,4 +1,3 @@\n fn main() {{\n-    let api_key = \"sk-OLD{}\";\n-    let removed_hunk_marker_qz = 0;\n+    let api_key = \"{CANARY}\";\n     let s = String::from(\"hi\");\n",
             &CANARY[3..]
         ),
     )
@@ -444,5 +444,13 @@ fn daemon_diff_review_sends_no_secret() {
             .iter()
             .all(|b| b.contains("unified diff for this file")),
         "the hunk must be sent, or this proves nothing"
+    );
+    // A removed line beside the old key, in no file the daemon was sent:
+    // present only if the hunk's removed side reached the model.
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("-    let removed_hunk_marker_qz = 0;")),
+        "the hunk's removed lines must be sent, or the old key's redaction is not exercised"
     );
 }

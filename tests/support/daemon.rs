@@ -99,13 +99,8 @@ pub fn review_on_cassette(
 
 fn try_start(mut cmd: std::process::Command, watch_dir: &Path, port: u16) -> Option<Daemon> {
     let mut child = cmd
-        .args([
-            "daemon",
-            "--port",
-            &port.to_string(),
-            "--watch-dir",
-            watch_dir.to_str().unwrap(),
-        ])
+        .args(["daemon", "--port", &port.to_string(), "--watch-dir"])
+        .arg(watch_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
