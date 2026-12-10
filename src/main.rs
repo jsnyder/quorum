@@ -1755,7 +1755,7 @@ fn build_review_file(
     // (most of the file kept, a new file, a deletion-only change) the whole
     // file still goes with its hunks or a new-file note, so the model is
     // told what changed on every path (#762).
-    match quorum::focus::diff_view(source, &changed, &spans, hunks.as_deref()) {
+    match quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref()) {
         Some(view) => {
             // The range parser and the hunk reader disagree about this file
             // (e.g. an added `++ b/x` line, which renders as a `+++ b/x`
