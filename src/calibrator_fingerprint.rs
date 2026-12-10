@@ -156,8 +156,6 @@ mod tests {
 
     fn sample_entry() -> CalibratorTraceEntry {
         CalibratorTraceEntry {
-            decision_act: None,
-            decision_p: None,
             real_p: None,
             finding_title: "SQL injection".into(),
             finding_category: "security".into(),

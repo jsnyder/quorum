@@ -3379,6 +3379,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     };
     if let Some(model) = loaded_model {
+        // #748: the stacker was removed. A model file that still has one
+        // loads (P(real) decides as before) and the run says, once, how to
+        // drop it: not silent, not blocking.
+        if model
+            .real_score
+            .as_ref()
+            .is_some_and(|r| r.retired_decision.is_some())
+        {
+            eprintln!("{}", quorum::real_score::RETIRED_STACKER_NOTE);
+        }
         tracing::info!(
             word_lor_entries = model.word_lor.len(),
             family_rates = model.family_fp_rate.len(),
@@ -3462,7 +3472,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             })
             .unwrap_or_else(|| crate::cli::DEFAULT_JUDGE_MODEL.to_string()),
         judge_client: llm_client.clone(),
-        decision_client: llm_client.clone(),
         // #716/#558: state paths come from the one resolved state dir, so
         // QUORUM_HOME relocates user rules and the judge cache along with
         // feedback and the review store.
@@ -3916,30 +3925,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // pipeline gives its own findings (classified first: in_diff is a
                         // calibrator input).
                         let (int_findings, cal_suppressed) =
-                            match pipeline::calibrate_integrated_findings(
+                            pipeline::calibrate_integrated_findings(
                                 int_findings,
                                 &pipeline_cfg,
                                 &file_str,
-                                &source,
-                            ) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    // Fail fast (decision-model errors and the like): the file is
-                                    // reported as failed and the run exits 3.
-                                    progress.clear_line();
-                                    eprintln!(
-                                        "Error: Review failed for {}: {e}",
-                                        file_path.display()
-                                    );
-                                    had_errors = true;
-                                    failed_files.push(format!(
-                                        "{}: {}",
-                                        file_path.display(),
-                                        quorum::redact::for_log(&e.to_string(), 200)
-                                    ));
-                                    continue;
-                                }
-                            };
+                            );
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -4286,10 +4276,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 // #693: axes findings get the same feedback calibration the
                                 // pipeline gives its own findings (classified first: in_diff is a
                                 // calibrator input).
-                                let (int_findings, cal_suppressed) = match pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str, &source) {
-                                    Ok(v) => v,
-                                    Err(e) => return (idx, Err(e)),
-                                };
+                                let (int_findings, cal_suppressed) =
+                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -6974,227 +6962,6 @@ fn prior_thresholds(
 }
 
 /// CLI entry point for `quorum calibrate`.
-/// Rows (p, is_real) -> AUC; 0.5 when one class is missing.
-fn auc_of(rows: &[(f64, bool)]) -> f64 {
-    let (pos, neg): (Vec<f64>, Vec<f64>) = (
-        rows.iter().filter(|r| r.1).map(|r| r.0).collect(),
-        rows.iter().filter(|r| !r.1).map(|r| r.0).collect(),
-    );
-    if pos.is_empty() || neg.is_empty() {
-        return 0.5;
-    }
-    let wins: f64 = pos
-        .iter()
-        .flat_map(|p| {
-            neg.iter().map(move |n| {
-                if p > n {
-                    1.0
-                } else if p == n {
-                    0.5
-                } else {
-                    0.0
-                }
-            })
-        })
-        .sum();
-    wins / (pos.len() * neg.len()) as f64
-}
-
-/// Fitting outcome: the stacker, failed calls and the first failure,
-/// refusals, AUC of P(real) and of the combined score on the fit sample.
-type StackerFit = (
-    quorum::decision_evidence::DecisionStacker,
-    usize,
-    Option<String>,
-    usize,
-    f64,
-    f64,
-);
-
-/// #748. Sample the most recent 200 fixed and 200 rejected verdicts (wontfix
-/// is excluded until it is reclassified, #754), score each with a P(real)
-/// model trained only on verdicts older than the sample, ask the decision
-/// model both questions with evidence from every verdict before it
-/// (declined ones included), and fit the stacker.
-fn fit_decision_stacker(
-    entries: &[quorum::feedback::FeedbackEntry],
-    model: &str,
-) -> anyhow::Result<Option<StackerFit>> {
-    use quorum::feedback::Verdict;
-    const PER_CLASS: usize = 200;
-    // All verdicts in time order: the evidence and the base model see
-    // declined (wontfix) findings even though the stacker's labels do not.
-    let mut all: Vec<quorum::feedback::FeedbackEntry> = entries.to_vec();
-    all.sort_by_key(|e| e.timestamp);
-    let label = |e: &quorum::feedback::FeedbackEntry| match e.verdict {
-        Verdict::Tp => Some(true),
-        Verdict::Fp if !matches!(e.fp_kind, Some(quorum::feedback::FpKind::OutOfScope { .. })) => {
-            Some(false)
-        }
-        _ => None,
-    };
-    let mut rows: Vec<quorum::feedback::FeedbackEntry> = entries
-        .iter()
-        .filter(|e| label(e).is_some())
-        .cloned()
-        .collect();
-    rows.sort_by_key(|e| e.timestamp);
-    // At most half of each class, so the base model always keeps older
-    // verdicts of both kinds to train on (quorum CI on #751).
-    let total_real = rows.iter().filter(|e| label(e) == Some(true)).count();
-    let per_class = PER_CLASS
-        .min(total_real / 2)
-        .min((rows.len() - total_real) / 2);
-
-    let (mut n_real, mut n_false, mut sample) = (0, 0, Vec::new());
-    for i in (0..rows.len()).rev() {
-        let take = match label(&rows[i]) {
-            Some(true) if n_real < per_class => {
-                n_real += 1;
-                true
-            }
-            Some(false) if n_false < per_class => {
-                n_false += 1;
-                true
-            }
-            _ => false,
-        };
-        if take {
-            sample.push(i);
-        }
-        if n_real == per_class && n_false == per_class {
-            break;
-        }
-    }
-    // Too small to fit: return before any paid call (codex on #751).
-    if sample.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
-        return Ok(None);
-    }
-    let Some(&cutoff) = sample.iter().min() else {
-        return Ok(None);
-    };
-    let cutoff_ts = rows[cutoff].timestamp;
-    let older: Vec<quorum::feedback::FeedbackEntry> = all
-        .iter()
-        .filter(|e| e.timestamp < cutoff_ts)
-        .cloned()
-        .collect();
-    let Some(base) = quorum::real_score::train(&older, "decision-fit") else {
-        return Ok(None);
-    };
-
-    let cfg = Config::load(&EnvConfigSource)?;
-    let client = std::sync::Arc::new(llm_client::OpenAiClient::new(
-        &cfg.base_url,
-        cfg.require_api_key()?,
-    )?);
-    let jobs: Vec<(String, f64, bool)> = sample
-        .iter()
-        .map(|&i| {
-            let e = &rows[i];
-            let finding = quorum::finding::FindingBuilder::new()
-                .title(&e.finding_title)
-                .category(e.finding_category.clone().into())
-                .build();
-            let before = all.partition_point(|x| x.timestamp < e.timestamp);
-            let earlier: Vec<&quorum::feedback::FeedbackEntry> = all[..before].iter().collect();
-            let precedents = quorum::calibrator::top_precedents(
-                &finding,
-                &all[..before],
-                quorum::decision_evidence::CANDIDATES,
-            );
-            let input = quorum::real_score::input_from_entry(e);
-            (
-                quorum::decision_evidence::evidence(&input, &earlier, &precedents),
-                base.score(&input),
-                label(e).unwrap_or(false),
-            )
-        })
-        .collect();
-
-    let model_name = model.to_string();
-    // (P(real), the decision (None: refused) or its error, label) per call;
-    // tasks lost.
-    type Answers = (
-        Vec<(
-            f64,
-            Result<Option<quorum::decision_evidence::Decision>, String>,
-            bool,
-        )>,
-        usize,
-    );
-    let answers: Answers = llm_client::block_on_async(async move {
-        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
-        let mut set = tokio::task::JoinSet::new();
-        for (input, p_real, y) in jobs {
-            let (client, model, limit) = (client.clone(), model_name.clone(), limit.clone());
-            set.spawn(async move {
-                let _permit = limit.acquire_owned().await;
-                let p = client
-                    .decide(&model, &input, quorum::decision_evidence::questions())
-                    .await
-                    .and_then(|json| quorum::decision_evidence::parse_answers(&json))
-                    // The error can carry a response body: redact::for_log only.
-                    .map_err(|e| quorum::redact::for_log(&e.to_string(), 300));
-                (p_real, p, y)
-            });
-        }
-        let (mut out, mut lost) = (Vec::new(), 0usize);
-        while let Some(r) = set.join_next().await {
-            match r {
-                Ok(r) => out.push(r),
-                Err(_) => lost += 1,
-            }
-        }
-        (out, lost)
-    });
-    let (answers, lost) = answers;
-    let failed = lost + answers.iter().filter(|a| a.1.is_err()).count();
-    let first_error = answers.iter().find_map(|a| a.1.as_ref().err().cloned());
-    let refused = answers.iter().filter(|a| matches!(a.1, Ok(None))).count();
-    let fit_rows: Vec<(f64, quorum::decision_evidence::Decision, bool)> = answers
-        .iter()
-        .filter_map(|(r, d, y)| match d {
-            Ok(Some(d)) => Some((*r, *d, *y)),
-            _ => None,
-        })
-        .collect();
-    let Some(st) = quorum::decision_evidence::fit_stacker(model, &fit_rows) else {
-        // Failures first: they point at the endpoint, the key or a rate
-        // limit, which changing models would not fix (codex on #755).
-        if failed > 0 {
-            anyhow::bail!(
-                "{failed} of {} /decisions calls failed ({refused} refused); check the endpoint and the model name. First error: {}",
-                failed + fit_rows.len() + refused,
-                first_error.as_deref().unwrap_or("task failed")
-            );
-        }
-        if refused > 0 && fit_rows.len() < quorum::decision_evidence::MIN_STACKER_ROWS {
-            anyhow::bail!(
-                "the decision model refused {refused} of {} calls, too many to fit a stacker; \
-                 try another --decision-model",
-                failed + fit_rows.len() + refused
-            );
-        }
-        return Ok(None);
-    };
-    let auc_real = auc_of(&fit_rows.iter().map(|r| (r.0, r.2)).collect::<Vec<_>>());
-    let auc_combined = auc_of(
-        &fit_rows
-            .iter()
-            .map(|r| (st.combine(r.0, &r.1), r.2))
-            .collect::<Vec<_>>(),
-    );
-    Ok(Some((
-        st,
-        failed,
-        first_error,
-        refused,
-        auc_real,
-        auc_combined,
-    )))
-}
-
 fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     if let Err(e) = opts.validate() {
         eprintln!("error: {e}");
@@ -7321,10 +7088,9 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     eprintln!("  below threshold:    {}", join_stats.below_threshold);
     eprintln!("  unmatched:          {}", join_stats.unmatched);
 
-    // The deployed model, loaded once and before any paid call: a damaged
-    // file fails the run here rather than after --decision-model spends money,
-    // and is never read as "nothing deployed" (#757), which would drop a
-    // deployed stacker and logistic without a word.
+    // The deployed model, loaded once: a damaged file fails the run here and
+    // is never read as "nothing deployed" (#757), which would drop a deployed
+    // logistic and real_score without a word.
     let deployed_model_path = qhome.join("calibrator_model.toml");
     let Some(deployed_model) = state_file_or_report(
         quorum::calibrator_model::CalibratorModel::load_from(&deployed_model_path),
@@ -7346,65 +7112,24 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             .filter_map(|v| serde_json::from_value(v.clone()).ok())
             .collect();
         m.real_score = quorum::real_score::train(&entries, &chrono::Utc::now().to_rfc3339());
-        if let (Some(dm), Some(rs)) = (opts.decision_model.as_deref(), m.real_score.as_mut()) {
-            match fit_decision_stacker(&entries, dm) {
-                Ok(Some((st, failed, first_error, refused, auc_real, auc_combined))) => {
-                    eprintln!(
-                        "Decision stacker ({dm}, prompt v{}): fitted on {} fixed/rejected verdicts \
-                         ({failed} calls failed, {refused} refused); fit-sample AUC {auc_real:.3} \
-                         with P(real) alone, {auc_combined:.3} combined",
-                        st.prompt_version, st.n_samples
-                    );
-                    // No hidden errors: a fit that tolerated failures says why.
-                    if let Some(e) = first_error {
-                        eprintln!("  first failed call: {e}");
-                    }
-                    rs.decision = Some(st);
-                }
-                Ok(None) => eprintln!(
-                    "Decision stacker ({dm}): not fitted (needs {} older verdicts plus a recent sample)",
-                    quorum::real_score::MIN_SAMPLES
-                ),
-                Err(e) => {
-                    eprintln!("error: decision stacker: {e}");
-                    return 3;
-                }
-            }
-        }
         // Keep what is deployed when this run cannot replace it: the old
         // logistic stays in shadow, and a failed retrain (too few verdicts)
         // must not drop a working real_score.
         if let Some(mut prior) = deployed_model.clone() {
-            let prior_stacker = prior.real_score.as_ref().and_then(|r| r.decision.clone());
-            let mut real_score = m.real_score.take().or(prior.real_score.take());
-            if let Some(rs) = real_score.as_mut() {
-                // Fitting a stacker costs paid calls: a run that fits none
-                // keeps the deployed one rather than switching the feature off.
-                let carried = rs.decision.is_none() && prior_stacker.is_some();
-                if carried {
-                    rs.decision = prior_stacker;
-                }
-                // A stacker fitted for another prompt version is dropped from
-                // whatever is saved, carried or not: kept, it would fail every
-                // review until a refit (#755, codex).
-                if let Some(st) = rs
-                    .decision
-                    .take_if(|st| st.prompt_version != quorum::decision_evidence::PROMPT_VERSION)
-                {
-                    eprintln!(
-                        "Real score: dropped the decision stacker for {} (prompt v{}, this quorum \
-                         asks v{}); refit with --decision-model to use one",
-                        st.model,
-                        st.prompt_version,
-                        quorum::decision_evidence::PROMPT_VERSION
-                    );
-                } else if carried && let Some(st) = &rs.decision {
-                    eprintln!(
-                        "Real score: kept the decision stacker for {} ({} verdicts); refit with --decision-model",
-                        st.model, st.n_samples
-                    );
-                }
+            // The decision stacker was removed (#748): a deployed
+            // `[real_score.decision]` is never serialized, so the new model
+            // file has none, and the run says so.
+            if prior
+                .real_score
+                .as_ref()
+                .is_some_and(|r| r.retired_decision.is_some())
+            {
+                eprintln!(
+                    "Real score: the removed decision stacker ([real_score.decision]) is not \
+                     carried into the new model"
+                );
             }
+            let real_score = m.real_score.take().or(prior.real_score.take());
             // The deployed logistic reads the maps it was trained with
             // (word_lor, rates, global prior); keep that state whole rather
             // than pairing its coefficients with fresh maps (CodeRabbit on #749).

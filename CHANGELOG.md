@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- **The decision-model stacker** (#748, maintainer decision 2026-12-10). `quorum calibrate --decision-model`, the review-time `POST {base}/decisions` call per non-security finding, `src/decision_evidence.rs` (prompt v2), the `decision_p` / `decision_act` trace fields, and the refusal and "refit" paths are gone; P(real) (`real_score`) alone decides "disputed", with its threshold, security never disputed and the shadow logistic unchanged. A live comparison on #748 found no extra false positives removed at the operating point, for one paid call per finding whose usage was not counted and whose failure failed the review. The LLM client is provider-agnostic again. **Existing model files keep working:** a `calibrator_model.toml` with `[real_score.decision]` loads, is scored by P(real) alone, and the review prints one note per run; the next `quorum calibrate` writes the file without the section. `--decision-model` is now an unknown argument. #812 (decision usage uncounted) is obsolete with this removal.
+
 ## [0.37.0] - 2026-12-10
 
 A hardening release: quorum stops quietly producing a worse review. Many failures that used to degrade in silence now exit 3 with the reason and the way out (CLAUDE.md "Fail fast; no hidden errors"). **Read "Behaviour changes" before upgrading scripts or CI.**
