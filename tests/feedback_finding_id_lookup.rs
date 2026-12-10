@@ -119,6 +119,46 @@ fn no_match_still_records_the_verdict_unlinked() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(feedback_rows(home.path()), 1);
+    let row = only_feedback_row(home.path());
+    assert!(
+        row.get("finding_id").is_none_or(serde_json::Value::is_null),
+        "no match must leave the verdict unlinked; row: {row}"
+    );
+}
+
+/// The control for the test above: with a matching finding in the review
+/// log, the verdict is linked to it. Without this, "unlinked" could pass
+/// because linking never works.
+#[test]
+fn a_match_records_the_verdict_linked() {
+    let (home, run_id) = seeded_home();
+    Connection::open(home.path().join("quorum.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO review_finding_ids (run_id, finding_id, title, file_path)
+             VALUES (?1, 'F-linked', 'SQL injection risk', 'src/auth.rs')",
+            [&run_id],
+        )
+        .unwrap();
+
+    let out = feedback(home.path(), "SQL injection risk");
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let row = only_feedback_row(home.path());
+    assert_eq!(row["finding_id"], "F-linked", "row: {row}");
+}
+
+/// The single verdict row in feedback.jsonl, parsed.
+fn only_feedback_row(home: &Path) -> serde_json::Value {
+    let text = std::fs::read_to_string(home.join("feedback.jsonl")).unwrap();
+    let rows: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(rows.len(), 1, "expected one row; got:\n{text}");
+    serde_json::from_str(rows[0]).unwrap()
 }
 
 /// An unlinked verdict for a backfill to retry, then a candidate row whose

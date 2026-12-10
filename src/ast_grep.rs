@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-use ast_grep_config::{GlobalRules, RuleConfig, SerializableRuleConfig, Severity as AstSeverity};
+use ast_grep_config::{GlobalRules, RuleConfig, Severity as AstSeverity};
 use ast_grep_language::{LanguageExt, SupportLang};
 
 use crate::finding::{Finding, JudgeRequirement, PrecisionTier, Severity, Source};
@@ -55,12 +55,18 @@ pub enum RuleFileError {
 /// document's metadata. A file may hold several rules separated by `---`,
 /// as ast-grep reads it.
 ///
-/// Each document is parsed once into a value that both the rule and its
-/// metadata are read from, and the pair travels together through the
-/// loader's dedupe. Metadata parsed in a second pass and joined back by key
-/// went wrong twice on #779 (Codex): keyed by id, a JavaScript and a
-/// TypeScript rule sharing an id swapped metadata; keyed by (language, id),
-/// a duplicate later in the file lent its metadata to the rule that won.
+/// The pair is made per document and travels together through the loader's
+/// dedupe. Metadata parsed in a second pass and joined back by key went
+/// wrong twice on #779 (Codex): keyed by id, a JavaScript and a TypeScript
+/// rule sharing an id swapped metadata; keyed by (language, id), a duplicate
+/// later in the file lent its metadata to the rule that won.
+///
+/// The rule is built by ast-grep's own `RuleConfig::deserialize` on the
+/// document, exactly as `from_yaml_string` does, so its scalar coercion is
+/// unchanged (`id: 123` is the string "123"; a detour through
+/// `serde_yaml::Value` rejected it, Codex on #779). The metadata block is
+/// read from the same document through a second document stream over the
+/// same text, advanced in lockstep, so pairing is by position, never by key.
 ///
 /// An absent metadata block is `RuleMetadata::default()`. With `strict`
 /// (the user rules root, #758) an invalid block is an error; otherwise that
@@ -79,14 +85,11 @@ pub fn parse_rule_documents(
     use serde::Deserialize;
     let rule_err = |e: &dyn std::fmt::Display| RuleFileError::Rule(e.to_string());
     let mut out = Vec::new();
-    for doc in serde_yaml::Deserializer::from_str(yaml) {
-        let value = serde_yaml::Value::deserialize(doc).map_err(|e| rule_err(&e))?;
-        // The same reading ast-grep's `RuleConfig::deserialize` applies.
-        let inner: SerializableRuleConfig<SupportLang> =
-            serde_yaml::with::singleton_map_recursive::deserialize(value.clone())
-                .map_err(|e| rule_err(&e))?;
-        let rule = RuleConfig::try_from(inner, globals).map_err(|e| rule_err(&e))?;
-        let metadata = match MetadataBlock::deserialize(value) {
+    let rule_docs = serde_yaml::Deserializer::from_str(yaml);
+    let metadata_docs = serde_yaml::Deserializer::from_str(yaml);
+    for (rule_doc, metadata_doc) in rule_docs.zip(metadata_docs) {
+        let rule = RuleConfig::deserialize(rule_doc, globals).map_err(|e| rule_err(&e))?;
+        let metadata = match MetadataBlock::deserialize(metadata_doc) {
             Ok(block) => block.metadata.unwrap_or_default(),
             Err(e) if strict => return Err(RuleFileError::Metadata(e)),
             Err(e) => {
@@ -1017,6 +1020,39 @@ rule:
         assert_eq!(plain.precision, PrecisionTier::High);
         let project_odd = &meta["ast-grep:typescript/project-odd"];
         assert_eq!(project_odd.judge, JudgeRequirement::Skip);
+    }
+
+    /// Codex on #779: rules are built by ast-grep's own deserializer, so its
+    /// scalar coercion is unchanged. Going through `serde_yaml::Value` first
+    /// rejected an unquoted numeric id (`id: 123`), which ast-grep reads as
+    /// the string "123": project rules were skipped, user rules exited 3.
+    #[test]
+    fn a_numeric_rule_id_loads_as_ast_grep_reads_it() {
+        let rule = |id: &str| {
+            format!(
+                "id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\nmetadata:\n  skip_test_files: true\n"
+            )
+        };
+        let project = tempfile::tempdir().unwrap();
+        let project_ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&project_ts).unwrap();
+        std::fs::write(project_ts.join("num.yml"), rule("123")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(user_ts.join("num.yml"), rule("456")).unwrap();
+
+        let Ok((rules, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("a numeric rule id must load, as it does in ast-grep");
+        };
+        for id in ["123", "456"] {
+            assert!(rules.iter().any(|r| r.id == id), "rule {id} must load");
+            assert!(
+                meta[&format!("ast-grep:typescript/{id}")].skip_test_files,
+                "rule {id} keeps its own metadata"
+            );
+        }
     }
 
     /// Codex on #779: with the same (language, id) twice in one file, the

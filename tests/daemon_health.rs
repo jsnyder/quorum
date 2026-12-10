@@ -1,7 +1,7 @@
 mod support;
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -60,6 +60,29 @@ fn unhealthy_daemon_is_reported_without_false_fallback_message() {
     );
 }
 
+/// The next connection on `listener`, or `None` after `limit`. Accepted
+/// streams get a read timeout too, so no wait in a test server is unbounded.
+fn accept_within(listener: &TcpListener, limit: Duration) -> Option<TcpStream> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + limit;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(limit)).unwrap();
+                return Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept failed: {e}"),
+        }
+    }
+}
+
 /// Quorum CI on #779: a daemon that sends an error status and then stalls
 /// on the body must not hang the client. The daemon client's timeout
 /// (QUORUM_HTTP_TIMEOUT, else reqwest's 30 s) bounds every body read, so the
@@ -71,9 +94,15 @@ fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    // Every wait in the server is bounded, so a client that exits early
+    // (before the second request) cannot leave this thread, and `join`,
+    // blocked forever: the server gives up, and the assertions below report
+    // what the client did.
     let server = thread::spawn(move || {
         // /health
-        let (mut stream, _) = listener.accept().unwrap();
+        let Some(mut stream) = accept_within(&listener, Duration::from_secs(20)) else {
+            return;
+        };
         let mut request = [0_u8; 4096];
         let _ = stream.read(&mut request);
         let body =
@@ -88,7 +117,9 @@ fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
         stream.flush().unwrap();
         drop(stream);
         // /review: headers promise a body that never comes.
-        let (mut stream, _) = listener.accept().unwrap();
+        let Some(mut stream) = accept_within(&listener, Duration::from_secs(20)) else {
+            return;
+        };
         let _ = stream.read(&mut request);
         write!(
             stream,
