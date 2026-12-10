@@ -2,7 +2,7 @@ id: let-underscore-result
 language: Rust
 severity: hint
 message: "`let _ = <call>;` discards the call's return value, and with it any error. Check whether a caller needs to know: a failed write, rename or save that is silently dropped leaves the user believing it happened. Propagate with `?`, handle the error, or say on stderr what failed. Noise is expected here; the judge decides."
-note: "#760 (umbrella #759). Successor to discarded-fallible-result (removed 2026-12-08, 0 tp / 9 fp; see rules/README-removed-rules.md), which listed fallible method names and mostly caught `tx.send(..)`. This one matches any `let _ = <call>;` and excludes the best-effort shapes measured on quorum's src/: channel send/try_send (passed a value by move; a no-argument HTTP `send()` and a socket `send(&buf)` still count, while a Sink `send(msg)` is excluded with the channels because ast-grep cannot see types), stderr/stdout flush, remove_file/remove_dir/remove_dir_all cleanup, (FileExt::)unlock, and collection methods that return Option (insert, remove, pop, take, replace). It covers the `let _ = fs::write(..)` shape #537 noted had no detector. Awaited calls (`let _ = tokio::fs::write(..).await;`) count; `std::mem::replace/take/swap` and the shapes silent-error-conversion already reports (`let _ = fs::read_to_string(..).ok();`) do not. Macros (`let _ = writeln!(..)`) are not calls and do not match. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759). Successor to discarded-fallible-result (removed 2026-12-08, 0 tp / 9 fp; see rules/README-removed-rules.md), which listed fallible method names and mostly caught `tx.send(..)`. This one matches any `let _ = <call>;` and excludes the best-effort shapes measured on quorum's src/: channel send/try_send (passed a value by move; a no-argument HTTP `send()` and a socket `send(&buf)` still count, while a Sink `send(msg)` is excluded with the channels because ast-grep cannot see types), flush of the process's own `[std::][io::]stderr()`/`stdout()` (not a child's pipe or a custom writer), remove_file/remove_dir/remove_dir_all cleanup, (FileExt::)unlock, and collection methods that return Option (insert, remove, pop, take, replace). It covers the `let _ = fs::write(..)` shape #537 noted had no detector. Awaited calls (`let _ = tokio::fs::write(..).await;`) count; `std::mem::replace/take/swap` and the shapes silent-error-conversion already reports (`let _ = fs::read_to_string(..).ok();`) do not. Macros (`let _ = writeln!(..)`) are not calls and do not match. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -54,7 +54,7 @@ utils:
           kind: field_expression
           all:
             - has: { field: field, regex: '^flush$' }
-            - has: { field: value, regex: 'std(err|out)\(\)$' }
+            - has: { field: value, regex: '^((std::)?io::)?std(err|out)\(\)$' }
       # Cleanup and unlock called by path; std::mem helpers (not Results).
       - has:
           field: function

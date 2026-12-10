@@ -37,6 +37,10 @@ fn best_effort(tx: Sender<Event>, lock_file: File) {
     // Progress output: a failed flush of stderr has nobody to tell.
     let _ = io::stderr().flush(); // ok: let-underscore-result
     let _ = std::io::stdout().flush(); // ok: let-underscore-result
+    let _ = stderr().flush(); // ok: let-underscore-result
+    // Not the process's own stdio: a child's pipe or a custom writer.
+    let _ = child_stdout().flush(); // ruleid: let-underscore-result
+    let _ = self.my_stderr().flush(); // ruleid: let-underscore-result
     // Cleanup of a temporary or sidecar file.
     let _ = std::fs::remove_file(&tmp); // ok: let-underscore-result
     let _ = fs::remove_dir_all(&scratch); // ok: let-underscore-result
