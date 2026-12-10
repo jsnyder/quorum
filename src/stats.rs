@@ -1278,14 +1278,13 @@ pub fn format_skill_table(
     let max_findings = rows.iter().map(|r| r.findings_emitted).max().unwrap_or(0);
 
     out.push_str(&format!(
-        "  {bold}{:<nw$}  {:>5}  {:>8}  {:>5}  {:>6}  {:>7}  {:>7}  {:>6}{reset}\n",
+        "  {bold}{:<nw$}  {:>5}  {:>8}  {:>5}  {:>6}  {:>7}  {:>6}{reset}\n",
         "Skill",
         "Runs",
         "Findings",
         "Zero%",
         "Streak",
         "Clamped",
-        "Dropped",
         "Errors",
         bold = style.bold,
         reset = style.reset,
@@ -1299,14 +1298,13 @@ pub fn format_skill_table(
             unicode,
         );
         out.push_str(&format!(
-            "  {:<nw$}  {:>5}  {:>8}  {:>4}%  {:>6}  {:>7}  {:>7}  {:>6}  {}{}\n",
+            "  {:<nw$}  {:>5}  {:>8}  {:>4}%  {:>6}  {:>7}  {:>6}  {}{}\n",
             truncate_key(&r.skill, name_width),
             r.runs,
             r.findings_emitted,
             (r.zero_finding_rate() * 100.0).round() as u32,
             r.zero_streak,
             r.findings_clamped,
-            r.findings_dropped_invalid_json,
             r.errors,
             bar,
             if r.low_sample { " *" } else { "" },
@@ -1855,7 +1853,6 @@ mod tests {
             zero_finding_runs: streak,
             zero_streak: streak,
             findings_clamped: 0,
-            findings_dropped_invalid_json: 0,
             errors: 0,
             model_fallbacks: 0,
             avg_duration_ms: 1000,
@@ -1925,6 +1922,25 @@ mod tests {
         );
         assert!(!out.contains("warning:"), "no warning expected: {out}");
         assert!(out.contains("Rows: 10 parsed, 0 parse errors"), "{out}");
+    }
+
+    /// #772: the "Dropped" column summed a count that every writer set to 0,
+    /// so it could only ever print 0. It is gone from the table.
+    #[test]
+    fn skill_table_has_no_dropped_column() {
+        let read = crate::skill_audit::AuditReadStats {
+            total_lines: 10,
+            parsed_ok: 10,
+            parse_errors: 0,
+        };
+        let out = format_skill_table(
+            &[skill_row("security", 10, 25, 0)],
+            &read,
+            &Style::plain(),
+            false,
+        );
+        assert!(out.contains("Clamped"), "header expected: {out}");
+        assert!(!out.contains("Dropped"), "dead column still shown: {out}");
     }
 
     #[test]

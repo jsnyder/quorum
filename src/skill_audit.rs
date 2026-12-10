@@ -426,8 +426,6 @@ pub struct SkillInvocationRecord {
     pub findings_emitted: u32,
     #[serde(default)]
     pub findings_clamped: u32,
-    #[serde(default)]
-    pub findings_dropped_invalid_json: u32,
     /// Written as `null` when absent (not skipped), so a reader can tell
     /// "no parse error" from "field never written by this binary".
     #[serde(default)]
@@ -680,7 +678,6 @@ mod tests {
             duration_ms: 2500,
             findings_emitted: 3,
             findings_clamped: 1,
-            findings_dropped_invalid_json: 0,
             parse_error_class: None,
             exit_status: ExitStatus::Ok,
             failure_reason: None,
@@ -910,6 +907,21 @@ mod tests {
         let json = serde_json::to_string(&record).unwrap();
         let deserialized: SkillInvocationRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(record, deserialized);
+    }
+
+    /// #772: `findings_dropped_invalid_json` was always written as 0 and is
+    /// no longer a field. Rows already in `skill_invocations.jsonl` still
+    /// carry it, and they must keep parsing.
+    #[test]
+    fn old_row_with_findings_dropped_invalid_json_still_parses() {
+        let record = sample_invocation_record();
+        let mut row = serde_json::to_value(&record).unwrap();
+        row.as_object_mut()
+            .unwrap()
+            .insert("findings_dropped_invalid_json".into(), 0.into());
+        let parsed: SkillInvocationRecord =
+            serde_json::from_value(row).expect("an old row must still parse");
+        assert_eq!(parsed, record);
     }
 
     #[test]
