@@ -115,10 +115,11 @@ fn no_match_still_records_the_verdict_unlinked() {
     assert_eq!(feedback_rows(home.path()), 1);
 }
 
-#[test]
-fn backfill_linkage_stops_with_exit_3_when_a_lookup_fails() {
+/// An unlinked verdict for a backfill to retry, then a candidate row whose
+/// lookup fails. Returns the home and feedback.jsonl as it was.
+fn home_where_backfill_lookup_fails() -> (TempDir, Vec<u8>) {
     let (home, run_id) = seeded_home();
-    // An unlinked verdict for the backfill to retry: nothing matches yet.
+    // Nothing matches yet, so the verdict is recorded unlinked.
     assert_eq!(
         feedback(home.path(), "SQL injection risk").status.code(),
         Some(0)
@@ -132,6 +133,39 @@ fn backfill_linkage_stops_with_exit_3_when_a_lookup_fails() {
             [&run_id],
         )
         .unwrap();
+    (home, before)
+}
+
+/// #758 review round: the backfill that runs before every `review` is
+/// best-effort. A failed lookup there is a labelled warning with the way out;
+/// it said "Error: ... not rewritten" while the run went on and exited 0.
+#[test]
+fn opportunistic_backfill_failure_is_a_labelled_warning() {
+    let (home, before) = home_where_backfill_lookup_fails();
+
+    let out = support::quorum_with_quorum_home(home.path())
+        .args(["review", "--json", "tests/fixtures/rust/clean.rs"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("Warning: could not link earlier verdicts")
+            && stderr.contains("finding id lookup")
+            && stderr.contains("quorum backfill-linkage"),
+        "stderr:\n{stderr}"
+    );
+    assert!(!stderr.contains("Error:"), "stderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read(home.path().join("feedback.jsonl")).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn backfill_linkage_stops_with_exit_3_when_a_lookup_fails() {
+    let (home, before) = home_where_backfill_lookup_fails();
 
     let out = support::quorum_with_quorum_home(home.path())
         .args(["backfill-linkage", "--json"])

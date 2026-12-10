@@ -135,14 +135,24 @@ fn resolved_state_dir() -> std::path::PathBuf {
 }
 
 /// Opportunistically re-link feedback entries that have `finding_id: None`
-/// against review metadata. Runs silently — no output, swallows errors.
-/// Called alongside `drain_agent_inbox` so linkage improves automatically.
+/// against review metadata. Called alongside `drain_agent_inbox` so linkage
+/// improves automatically.
+///
+/// Best-effort: a failure does not stop the command that triggered it, but
+/// it is announced on stderr as a warning with the way out (#758), and
+/// feedback.jsonl is left as it was. Success is quiet.
 fn backfill_linkage_opportunistic() {
     let home = quorum_dir();
-    let report = backfill_linkage_inner(&home);
-    let linked = report.newly_linked;
-    if linked > 0 {
-        tracing::info!(linked, "auto-backfilled feedback finding_id linkage");
+    match backfill_linkage_inner(&home) {
+        Ok(report) if report.newly_linked > 0 => {
+            let linked = report.newly_linked;
+            tracing::info!(linked, "auto-backfilled feedback finding_id linkage");
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "Warning: could not link earlier verdicts: {e:#}; run `quorum backfill-linkage` \
+             to retry."
+        ),
     }
 }
 
@@ -5889,20 +5899,28 @@ pub struct BackfillReport {
     /// Row counts by provenance tier, so a preview shows what is at stake.
     pub by_provenance: std::collections::BTreeMap<String, usize>,
     pub dry_run: bool,
-    /// Why the backfill stopped without rewriting, when a finding-id lookup
-    /// failed (#758). Already printed on stderr.
-    pub failed: Option<String>,
 }
 
 /// Re-run `resolve_finding_id` on every unlinked feedback entry and
 /// atomically rewrite `feedback.jsonl`, preserving every input line.
 ///
 /// See [`BackfillReport`] for what is counted and why.
-fn backfill_linkage_inner(quorum_home: &std::path::Path) -> BackfillReport {
+fn backfill_linkage_inner(quorum_home: &std::path::Path) -> anyhow::Result<BackfillReport> {
     backfill_linkage_with_options(quorum_home, false)
 }
 
-fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -> BackfillReport {
+/// # Errors
+///
+/// Anything that stops the backfill, before or during the rewrite (#758):
+/// the review log or the lock cannot be opened, feedback.jsonl cannot be
+/// read, a lookup fails, or the rewrite cannot be written. feedback.jsonl
+/// is left as it was. A lock held by another process and a missing
+/// feedback.jsonl are not errors: there is nothing to do.
+fn backfill_linkage_with_options(
+    quorum_home: &std::path::Path,
+    dry_run: bool,
+) -> anyhow::Result<BackfillReport> {
+    use anyhow::Context;
     use fs2::FileExt;
 
     let feedback_path = quorum_home.join("feedback.jsonl");
@@ -5911,38 +5929,37 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
         ..Default::default()
     };
 
-    let conn = match quorum::storage::initialize(quorum_home) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("error: cannot open review storage: {e}");
-            return report;
-        }
-    };
-    let log = review_log::ReviewLog::with_storage(conn);
+    let log = review_log::ReviewLog::open_for_feedback(quorum_home)?;
 
     // #494: lock the sidecar, never the data file. The rewrite renames a
     // replacement over `feedback_path`, and an advisory lock held on the old
     // inode does not protect the path afterwards.
     let lock_path = quorum::file_util::sidecar_lock_path(&feedback_path);
-    let lock_file = match std::fs::OpenOptions::new()
+    let lock_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(_) => return report,
-    };
-    if lock_file.try_lock_exclusive().is_err() {
-        return report;
+        .with_context(|| format!("cannot open the feedback lock {}", lock_path.display()))?;
+    if let Err(e) = lock_file.try_lock_exclusive() {
+        // Another process holds it: that one is doing the work. Any other
+        // lock failure must surface, as in `rewrite_traces_preserving_lines`.
+        if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return Ok(report);
+        }
+        return Err(e).with_context(|| format!("cannot lock {}", lock_path.display()));
     }
 
     let content = match std::fs::read_to_string(&feedback_path) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let _ = lock_file.unlock();
-            return report;
+            return Ok(report);
+        }
+        Err(e) => {
+            let _ = lock_file.unlock();
+            return Err(e).with_context(|| format!("cannot read {}", feedback_path.display()));
         }
     };
 
@@ -6002,41 +6019,27 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
             }
             Ok(None) => {}
             Err(e) => {
-                let msg = format!(
-                    "Error: the finding id lookup in the review log failed: {e:#}\n\
-                     feedback.jsonl was not rewritten."
-                );
-                eprintln!("{msg}");
-                report.failed = Some(msg);
                 let _ = lock_file.unlock();
-                return report;
+                return Err(e.context("the finding id lookup in the review log failed"));
             }
         }
     }
-    let newly_linked = report.newly_linked;
-    let candidates = report.candidates;
-
-    if dry_run {
+    if dry_run || report.newly_linked == 0 {
         report.rows_out = report.rows_in;
         let _ = lock_file.unlock();
-        return report;
+        return Ok(report);
     }
 
-    if newly_linked > 0 {
+    // The rewrite runs under the lock; the lock is released either way.
+    let rewrite = || -> anyhow::Result<usize> {
         let tmp_path = feedback_path.with_extension("jsonl.tmp");
         let mut buf = String::new();
         let mut written = 0usize;
         for row in &rows {
             let line = match row {
-                Row::Parsed(e) => match serde_json::to_string(e) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("error: failed to serialize feedback entry: {e}");
-                        let _ = lock_file.unlock();
-                        report.newly_linked = 0;
-                        return report;
-                    }
-                },
+                Row::Parsed(e) => {
+                    serde_json::to_string(e).context("cannot serialize a feedback entry")?
+                }
                 // #480: verbatim. A line we could not parse is still someone's
                 // verdict, and re-emitting it unchanged is the only safe move.
                 Row::Raw(raw) => raw.clone(),
@@ -6050,39 +6053,23 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
         // the loop is one line out per line in -- which is exactly why it is
         // an assertion: a future refactor that filters here would otherwise
         // drop rows as silently as the one this replaces.
-        if written != report.rows_in {
-            eprintln!(
-                "error: refusing to write {} row(s) when {} were read; \
-                 no changes made to {}",
-                written,
-                report.rows_in,
-                feedback_path.display()
-            );
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
+        anyhow::ensure!(
+            written == report.rows_in,
+            "refusing to write {written} row(s) when {} were read",
+            report.rows_in
+        );
 
-        if let Err(e) = std::fs::write(&tmp_path, &buf) {
-            eprintln!("error: failed to write {}: {e}", tmp_path.display());
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, &feedback_path) {
-            eprintln!("error: failed to rename tmp to feedback.jsonl: {e}");
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
-        report.rows_out = written;
-    } else {
-        report.rows_out = report.rows_in;
-    }
-
+        std::fs::write(&tmp_path, &buf)
+            .with_context(|| format!("cannot write {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &feedback_path)
+            .with_context(|| format!("cannot rename {} over feedback.jsonl", tmp_path.display()))?;
+        Ok(written)
+    };
+    let written = rewrite();
     let _ = lock_file.unlock();
-    let _ = candidates;
-    report
+    report.rows_out =
+        written.with_context(|| format!("no changes made to {}", feedback_path.display()))?;
+    Ok(report)
 }
 
 /// CLI entry point for `quorum backfill-linkage`.
@@ -6106,11 +6093,13 @@ fn run_backfill_linkage(opts: cli::BackfillLinkageOpts) -> i32 {
         .count();
     drop(all_entries);
 
-    let report = backfill_linkage_with_options(&quorum_home, opts.dry_run);
-    if report.failed.is_some() {
-        // Already printed by the backfill; nothing was rewritten.
-        return 3;
-    }
+    let report = match backfill_linkage_with_options(&quorum_home, opts.dry_run) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("Error: {e:#}\nfeedback.jsonl was not rewritten.");
+            return 3;
+        }
+    };
     let (newly_linked, candidates) = (report.newly_linked, report.candidates);
     if report.unparseable > 0 {
         eprintln!(
@@ -7758,7 +7747,7 @@ mod backfill_linkage_tests {
         )
         .unwrap();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 1, "the good row must still link");
 
         let after = std::fs::read_to_string(&fb_path).unwrap();
@@ -7785,7 +7774,7 @@ mod backfill_linkage_tests {
         let before = std::fs::read_to_string(&fb_path).unwrap();
         let before_lines: Vec<&str> = before.split('\n').collect();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 2, "both records still link");
         assert_eq!(
             report.rows_in, 3,
@@ -7817,7 +7806,7 @@ mod backfill_linkage_tests {
         std::fs::write(&fb_path, format!("{good}not json at all\n{good}")).unwrap();
 
         let before = std::fs::read_to_string(&fb_path).unwrap().lines().count();
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         let after = std::fs::read_to_string(&fb_path).unwrap().lines().count();
         assert_eq!(before, after, "row count must be preserved exactly");
         assert_eq!(report.rows_in, report.rows_out, "and reported as preserved");
@@ -7832,7 +7821,7 @@ mod backfill_linkage_tests {
         let fb_path = qhome.join("feedback.jsonl");
         let before = std::fs::read_to_string(&fb_path).unwrap();
 
-        let report = backfill_linkage_with_options(&qhome, true);
+        let report = backfill_linkage_with_options(&qhome, true).unwrap();
         assert_eq!(
             report.newly_linked, 1,
             "dry run still reports what it would do"
@@ -7875,7 +7864,7 @@ mod backfill_linkage_tests {
             .unwrap();
         sidecar.lock_exclusive().unwrap();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(
             report.newly_linked, 0,
             "backfill must yield to a held sidecar lock; if it linked anyway \
@@ -7887,7 +7876,7 @@ mod backfill_linkage_tests {
 
         // And with the lock released it proceeds, so the assertion above is
         // about the lock rather than about the backfill being broken.
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 1);
     }
 
@@ -7895,7 +7884,7 @@ mod backfill_linkage_tests {
     fn backfill_linkage_links_matching_entries() {
         let (_dir, qhome) = setup_backfill_env();
 
-        let r = backfill_linkage_inner(&qhome);
+        let r = backfill_linkage_inner(&qhome).unwrap();
         let (newly_linked, candidates) = (r.newly_linked, r.candidates);
         assert_eq!(candidates, 1, "one unlinked entry");
         assert_eq!(newly_linked, 1, "should link the matching entry");
@@ -7916,13 +7905,13 @@ mod backfill_linkage_tests {
         let (_dir, qhome) = setup_backfill_env();
 
         // First run: links the entry.
-        let r1 = backfill_linkage_inner(&qhome);
+        let r1 = backfill_linkage_inner(&qhome).unwrap();
         let (linked1, cand1) = (r1.newly_linked, r1.candidates);
         assert_eq!(linked1, 1);
         assert_eq!(cand1, 1);
 
         // Second run: entry already linked, 0 newly linked.
-        let r2 = backfill_linkage_inner(&qhome);
+        let r2 = backfill_linkage_inner(&qhome).unwrap();
         let (linked2, cand2) = (r2.newly_linked, r2.candidates);
         assert_eq!(linked2, 0, "second run must link 0 — already done");
         assert_eq!(cand2, 0, "no unlinked candidates remain");
