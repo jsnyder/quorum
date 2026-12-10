@@ -67,7 +67,17 @@ pub struct HealthResponse {
     pub cache_size: usize,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    /// `/review` takes a `diff` (#786). The CLI checks this before sending
+    /// one, so a daemon older than the field (absent reads as false) is
+    /// refused before any review is paid for.
+    #[serde(default)]
+    pub diff: bool,
 }
+
+/// The largest `/review` body the daemon accepts: axum's default for
+/// `Json`, stated here because the CLI names it when a request (the file
+/// and the whole diff) is over it (#786).
+pub const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct StatsResponse {
@@ -90,6 +100,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/health", get(health))
         .route("/stats", get(stats))
         .route("/review", post(review))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
         .with_state(state)
 }
 
@@ -101,6 +112,7 @@ async fn health(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
         cache_size: cs.size,
         cache_hits: cs.hits,
         cache_misses: cs.misses,
+        diff: true,
     })
 }
 
@@ -371,6 +383,10 @@ mod tests {
             .unwrap();
         let health: HealthResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(health.status, "ok");
+        assert!(
+            health.diff,
+            "the daemon advertises that /review takes a diff (#786)"
+        );
     }
 
     #[tokio::test]

@@ -699,77 +699,166 @@ fn daemon_with_a_diff_that_does_not_match_is_exit_3() {
     assert!(stderr.contains("subject.rs"), "{stderr}");
 }
 
-/// A daemon older than #786 that answers `/health` and `/review` but never
-/// confirms the diff: it ignored the unknown `diff` field. Serves two
-/// requests and returns them.
-fn old_daemon() -> (u16, std::thread::JoinHandle<Vec<String>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let handle = std::thread::spawn(move || {
-        let mut seen = Vec::new();
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut head = String::new();
-            let mut len = 0usize;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    len = v.trim().parse().unwrap();
-                }
-                head.push_str(&line);
-                if line == "\r\n" || line.is_empty() {
-                    break;
-                }
-            }
-            let mut body = vec![0; len];
-            reader.read_exact(&mut body).unwrap();
-            let reply = if head.starts_with("GET /health") {
-                r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0}"#
-            } else {
-                r#"{"findings":[],"cache_hit":false}"#
-            };
-            write!(
-                reader.get_mut(),
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-                reply.len()
-            )
-            .unwrap();
-            seen.push(head + &String::from_utf8_lossy(&body));
-        }
-        seen
-    });
-    (port, handle)
+/// A stand-in daemon on a loopback port. `/health` answers like a real
+/// one, advertising the `diff` capability only when `health_diff`; `/review`
+/// answers with no findings and never confirms the diff, as a daemon older
+/// than #786 that ignored the unknown field would. Every request is
+/// recorded until [`FakeDaemon::stop`].
+struct FakeDaemon {
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: std::thread::JoinHandle<Vec<String>>,
 }
 
-/// Version skew: a daemon that does not confirm it used the diff reviewed
-/// the whole file. That answer is refused (exit 3), not shown as a
-/// diff-scoped review.
-#[test]
-fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
+impl FakeDaemon {
+    fn start(health_diff: bool) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = stop.clone();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    head.push_str(&line);
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let reply = if head.starts_with("GET /health") {
+                    let diff = if health_diff { r#","diff":true"# } else { "" };
+                    format!(
+                        r#"{{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0{diff}}}"#
+                    )
+                } else {
+                    r#"{"findings":[],"cache_hit":false}"#.to_owned()
+                };
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                seen.push(head + &String::from_utf8_lossy(&body));
+            }
+            seen
+        });
+        Self { port, stop, handle }
+    }
+
+    /// Stop serving and return every request received.
+    fn stop(self) -> Vec<String> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wake the accept loop so it sees the flag.
+        drop(std::net::TcpStream::connect(("127.0.0.1", self.port)));
+        self.handle.join().unwrap()
+    }
+}
+
+fn review_on_fake_daemon(daemon: &FakeDaemon) -> std::process::Output {
     let (_dir, subject_path, diff_path) = project();
     let home = tempfile::tempdir().unwrap();
-    let (port, server) = old_daemon();
-    let out = support::quorum(home.path())
+    support::quorum(home.path())
         .arg("review")
         .arg("--daemon")
         .arg("--json")
         .arg("--daemon-port")
-        .arg(port.to_string())
+        .arg(daemon.port.to_string())
         .arg("--diff-file")
         .arg(&diff_path)
         .arg(&subject_path)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// Version skew, caught before any paid call: a daemon whose `/health`
+/// does not advertise the `diff` capability (older than #786) is never
+/// sent `/review`, the request that would run the model.
+#[test]
+fn a_daemon_without_the_diff_capability_is_exit_3_before_any_review() {
+    let daemon = FakeDaemon::start(false);
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("does not support --diff-file") && stderr.contains("drop --daemon"),
+        "{stderr}"
+    );
+    assert!(
+        !seen.iter().any(|r| r.starts_with("POST /review")),
+        "no review may be requested of a daemon that cannot take the diff: {seen:?}"
+    );
+}
+
+/// Belt and braces: a daemon that claims the capability but does not
+/// confirm it used the diff reviewed the whole file. That answer is
+/// refused (exit 3), not shown as a diff-scoped review.
+#[test]
+fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
+    let daemon = FakeDaemon::start(true);
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("did not confirm"), "{stderr}");
-    let seen = server.join().unwrap();
+    let review = seen
+        .iter()
+        .find(|r| r.starts_with("POST /review"))
+        .unwrap_or_else(|| panic!("no review request: {seen:?}"));
     assert!(
-        seen[1].contains("\"diff\":") && seen[1].contains("unwrap_or(0)"),
-        "the request carries the diff: {}",
-        seen[1]
+        review.contains("\"diff\":") && review.contains("unwrap_or(0)"),
+        "the request carries the diff: {review}"
+    );
+}
+
+/// The daemon takes request bodies up to axum's default limit (2 MiB),
+/// and every request carries the file and the whole diff. One over it is
+/// exit 3 saying so, not an opaque failure.
+#[test]
+fn a_daemon_request_over_the_body_limit_is_exit_3_saying_so() {
+    let (dir, _subject, diff_path) = project();
+    let big = dir.path().join("src").join("big.rs");
+    let src: String = (0..40_000)
+        .map(|i| format!("// padding line {i:05} for the request body limit\n"))
+        .collect();
+    std::fs::write(&big, &src).unwrap();
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/big.rs b/src/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.rs\n@@ -0,0 +1,40000 @@\n{added}"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            big.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit"),
+        "{stderr}"
     );
 }

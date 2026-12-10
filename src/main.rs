@@ -5135,7 +5135,27 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
 
     // Check if daemon is running
     match client.get(format!("{}/health", base)).send() {
-        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) if resp.status().is_success() => {
+            // #786: a daemon older than the `diff` field would ignore it and
+            // review the whole file, at full cost. Its `/health` does not
+            // advertise the capability, so it is refused before any review.
+            if diff_text.is_some() {
+                let health = resp.json::<serde_json::Value>().ok();
+                let supports = health.as_ref().and_then(|h| h["diff"].as_bool()) == Some(true);
+                if !supports {
+                    let version = health
+                        .as_ref()
+                        .and_then(|h| h["version"].as_str())
+                        .unwrap_or("unknown");
+                    eprintln!(
+                        "Error: the daemon on port {} (version {}) does not support --diff-file. Restart it with this version's `quorum daemon`, or drop --daemon.",
+                        opts.daemon_port,
+                        redact::for_log(version, 64)
+                    );
+                    return 3;
+                }
+            }
+        }
         Ok(resp) => {
             eprintln!("Error: Daemon health check returned {}", resp.status());
             eprintln!(
@@ -5234,6 +5254,20 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         );
                     }
                 }
+            }
+            // #786: every request carries the file and the whole diff, so a
+            // large patch can exceed the daemon's body limit. Said plainly,
+            // and fatal like the other diff failures: the rest would fail too.
+            Ok(resp) if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+                let kib = (source.len() + diff_text.as_ref().map_or(0, String::len)) / 1024;
+                eprintln!(
+                    "Error: the request for {} ({} KiB of file{}) is over the daemon's request size limit ({} MiB). Drop --daemon for this review.",
+                    file_path.display(),
+                    kib,
+                    if diff_text.is_some() { " and diff" } else { "" },
+                    http_server::MAX_REQUEST_BYTES / (1024 * 1024)
+                );
+                return 3;
             }
             Ok(resp) => {
                 had_errors = true;
