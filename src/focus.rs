@@ -701,7 +701,7 @@ mod tests {
                 .creates_file
         );
         // A new file elsewhere in the diff does not make this one new.
-        let two = format!("{git_new}{}", &prepend.replace("x.rs", "y.rs"));
+        let two = format!("{git_new}{}", prepend.replace("x.rs", "y.rs"));
         assert!(!hunks_for_file(&two, &|p| p == "y.rs").unwrap().creates_file);
         assert!(hunks_for_file(&two, &|p| p == "x.rs").unwrap().creates_file);
     }
