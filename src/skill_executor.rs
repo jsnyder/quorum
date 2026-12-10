@@ -339,7 +339,7 @@ pub fn expand_matrix(
 /// One place that decides what a failed reviewer call was. A truncated
 /// answer is a parse-class failure (the model ran out of room). A failure
 /// the client typed as an [`LlmCallError`] keeps its kind (#761): a spent
-/// budget is not a network error.
+/// budget is not a network error. Anything else is `Other`.
 ///
 /// [`LlmCallError`]: crate::llm_error::LlmCallError
 fn classify_reviewer_error(e: &anyhow::Error) -> (Option<FailureReason>, Option<ParseErrorClass>) {
@@ -353,7 +353,9 @@ fn classify_reviewer_error(e: &anyhow::Error) -> (Option<FailureReason>, Option<
     {
         (Some(call.kind.failure_reason()), None)
     } else {
-        (Some(FailureReason::NetworkError), None)
+        // Not shown to be the network: a malformed answer, an incomplete
+        // response, a decode failure. The detail line says which.
+        (Some(FailureReason::Other), None)
     }
 }
 
@@ -875,6 +877,59 @@ mod tests {
         assert_eq!(
             r.failure_reason, None,
             "a truncation is not a network failure"
+        );
+    }
+
+    /// #761: a failure the client typed keeps its kind and its message all
+    /// the way to the cell, even under `.context(..)`; one it did not type
+    /// (a malformed answer) is `other`, not a network error it was never
+    /// shown to be.
+    #[test]
+    fn reviewer_failures_keep_their_kind_and_detail() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        struct Failing(fn() -> anyhow::Error);
+        impl LlmReviewer for Failing {
+            fn review(&self, _: &str, _: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                Err((self.0)())
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill("correctness", None, Severity::High),
+            model: "test-model".to_owned(),
+            file_path: "a.rs".to_owned(),
+            file_sha256: "sha".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let run = |f: fn() -> anyhow::Error| {
+            execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
+        };
+
+        let r = run(|| {
+            anyhow::Error::new(LlmCallError {
+                kind: LlmErrorKind::Auth,
+                status: Some(401),
+                message: "Invalid proxy server token passed".to_owned(),
+                context: "API Error",
+            })
+            .context("reviewing a.rs")
+        });
+        assert_eq!(r.failure_reason, Some(FailureReason::ProviderAuth));
+        assert!(
+            r.failure_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("API Error (401): Invalid proxy server token")),
+            "{:?}",
+            r.failure_detail
+        );
+
+        let r = run(|| anyhow::anyhow!("Unexpected API response structure: no content"));
+        assert_eq!(r.failure_reason, Some(FailureReason::Other));
+        assert!(
+            r.failure_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("Unexpected API response structure"))
         );
     }
 

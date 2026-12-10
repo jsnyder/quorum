@@ -1823,15 +1823,9 @@ fn report_failed_skill_cells(
             (Some(class), _) => format!("{}/{} ({class})", c.skill_name, c.actual_model),
             // A budget cap and a transport failure call for opposite actions
             // (raise the cap vs. re-run), so the reason is part of the label.
-            (None, Some(reason)) => format!(
-                "{}/{} ({})",
-                c.skill_name,
-                c.actual_model,
-                serde_json::to_value(reason)
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{reason:?}"))
-            ),
+            (None, Some(reason)) => {
+                format!("{}/{} ({})", c.skill_name, c.actual_model, reason.as_str())
+            }
             (None, None) => format!("{}/{}", c.skill_name, c.actual_model),
         })
         .collect();

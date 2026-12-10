@@ -347,6 +347,32 @@ pub enum FailureReason {
     Other,
     /// The endpoint refused the call because the key's budget is spent.
     ProviderBudget,
+    /// The endpoint rejected the key (HTTP 401/403).
+    ProviderAuth,
+    /// The endpoint refused the request as sent (any other 4xx).
+    ProviderRejected,
+    /// The endpoint failed (5xx) after quorum's retries.
+    ProviderServerError,
+}
+
+impl FailureReason {
+    /// The serialized name, used wherever a reason is shown (stderr,
+    /// `_meta.incomplete`, `stats --skills`), so all of them match the log.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ModelTimeout => "model_timeout",
+            Self::ModelRateLimit => "model_rate_limit",
+            Self::BudgetCapHit => "budget_cap_hit",
+            Self::CapabilityDenied => "capability_denied",
+            Self::NetworkError => "network_error",
+            Self::Other => "other",
+            Self::ProviderBudget => "provider_budget",
+            Self::ProviderAuth => "provider_auth",
+            Self::ProviderRejected => "provider_rejected",
+            Self::ProviderServerError => "provider_server_error",
+        }
+    }
 }
 
 /// Integrator decision for a finding cluster.
@@ -989,11 +1015,29 @@ mod tests {
             FailureReason::CapabilityDenied,
             FailureReason::NetworkError,
             FailureReason::Other,
+            FailureReason::ProviderBudget,
+            FailureReason::ProviderAuth,
+            FailureReason::ProviderRejected,
+            FailureReason::ProviderServerError,
         ];
         for variant in variants {
             let json = serde_json::to_string(&variant).unwrap();
             let deserialized: FailureReason = serde_json::from_str(&json).unwrap();
             assert_eq!(variant, deserialized, "failed roundtrip for {json}");
+            assert_eq!(json, format!("\"{}\"", variant.as_str()));
+        }
+    }
+
+    /// #761 added variants; rows written before it must still read, under
+    /// the names they were written with.
+    #[test]
+    fn failure_reasons_written_before_761_still_deserialize() {
+        for (raw, want) in [
+            ("\"network_error\"", FailureReason::NetworkError),
+            ("\"model_timeout\"", FailureReason::ModelTimeout),
+            ("\"budget_cap_hit\"", FailureReason::BudgetCapHit),
+        ] {
+            assert_eq!(serde_json::from_str::<FailureReason>(raw).unwrap(), want);
         }
     }
 

@@ -789,6 +789,29 @@ fn http_error(context: &'static str, status: reqwest::StatusCode, raw_body: &str
     .into()
 }
 
+/// #761: a call that got no HTTP answer, typed as a timeout or a network
+/// failure. The message carries reqwest's source chain ("connection
+/// refused", "operation timed out"), which its `Display` alone drops.
+fn transport_error(what: &str, e: &reqwest::Error) -> anyhow::Error {
+    let mut message = format!("{what}: {e}");
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        message.push_str(&format!(": {s}"));
+        source = s.source();
+    }
+    quorum::llm_error::LlmCallError {
+        kind: if e.is_timeout() {
+            quorum::llm_error::LlmErrorKind::Timeout
+        } else {
+            quorum::llm_error::LlmErrorKind::Network
+        },
+        status: None,
+        message: sanitize_error_body(&message),
+        context: "transport error",
+    }
+    .into()
+}
+
 impl OpenAiClient {
     /// Build a client. Reads `BaseUrlPolicy::from_env()` for URL validation
     /// (#119). For tests or callers building policy from non-env sources,
@@ -1052,10 +1075,9 @@ impl OpenAiClient {
                 Err(e) => {
                     let transient = is_transient_transport_error(&e);
                     if !transient || attempt == MAX_RETRIES {
-                        return Err(anyhow::anyhow!(
-                            "transport error after {} attempt(s): {}",
-                            attempt + 1,
-                            e
+                        return Err(transport_error(
+                            &format!("after {} attempt(s)", attempt + 1),
+                            &e,
                         ));
                     }
                     let backoff = apply_jitter(compute_backoff(attempt), jitter_unit());
@@ -1065,7 +1087,7 @@ impl OpenAiClient {
                         backoff,
                         std::time::Instant::now(),
                     ) {
-                        anyhow::bail!("transport error and retry budget exhausted: {e}");
+                        return Err(transport_error("retry budget exhausted", &e));
                     }
                     tracing::warn!(
                         error = %e,
@@ -3218,6 +3240,61 @@ mod tests {
         assert!(
             total <= 1,
             "deadline already exceeded after first send; expected at most 1 hit, got {total}"
+        );
+    }
+
+    /// #761: a call that got no answer at all is typed too, so the skill
+    /// audit can tell a refused connection (network) from a client timeout,
+    /// and neither from a provider's refusal.
+    #[tokio::test]
+    async fn transport_failures_are_typed_network_or_timeout() {
+        use quorum::llm_error::{LlmCallError, LlmErrorKind};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Nothing listens on a port just released.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut refused = build_test_client(&format!("http://127.0.0.1:{port}"));
+        refused.set_overall_retry_deadline_for_test(Duration::from_millis(1));
+        let e = refused
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("nothing is listening");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped transport error: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::Network, None),
+            "{e:#}"
+        );
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(5)))
+            .mount(&server)
+            .await;
+        let mut slow = build_test_client(&server.uri());
+        slow.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        slow.set_overall_retry_deadline_for_test(Duration::from_millis(1));
+        let e = slow
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("the client times out");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped transport error: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::Timeout, None),
+            "{e:#}"
         );
     }
 
