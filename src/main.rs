@@ -3416,11 +3416,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     if let Some(model) = loaded_model {
         // #748: the stacker was removed. A model file that still has one
         // loads (P(real) decides as before) and the run says, once, how to
-        // drop it: not silent, not blocking.
+        // drop it: not silent, not blocking. Not when the calibrator is off:
+        // nothing reads the model then (CodeRabbit on #819).
         if model
             .real_score
             .as_ref()
             .is_some_and(|r| r.retired_decision.is_some())
+            && !quorum::calibrator::calibrator_disabled(&calibrator_config)
         {
             eprintln!("{}", quorum::real_score::RETIRED_STACKER_NOTE);
         }
@@ -7530,18 +7532,32 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     let has_logistic = composite_model
         .as_ref()
         .is_some_and(|m| m.logistic_model.is_some() || m.real_score.is_some());
+    // #748: with no model of its own (no eligible feedback), this run would
+    // leave the deployed file alone, removed stacker included. Rewrite it
+    // as it is: `[real_score.decision]` is never serialized (CodeRabbit on
+    // #819).
+    let legacy_rewrite = deployed_model.as_ref().filter(|m| {
+        composite_model.is_none()
+            && m.real_score
+                .as_ref()
+                .is_some_and(|r| r.retired_decision.is_some())
+    });
+    let model_out = composite_model.as_ref().or(legacy_rewrite);
 
     if opts.dry_run {
         eprintln!("\n(dry run -- no file written)");
-    } else if config.suppress.is_none() && config.boost.is_none() && !has_logistic {
+    } else if config.suppress.is_none()
+        && config.boost.is_none()
+        && !has_logistic
+        && legacy_rewrite.is_none()
+    {
         eprintln!("\nNo thresholds computed (insufficient data). Existing config preserved.");
     } else {
         // Serialize and check everything, then stage both files before
         // replacing either (#757): a failure before the renames leaves the
         // deployed pair as it was. See `write_all_atomic` for what a failed
         // rename can still do.
-        let Some(files) =
-            state_file_or_report(calibrate_outputs(&qhome, composite_model.as_ref(), &config))
+        let Some(files) = state_file_or_report(calibrate_outputs(&qhome, model_out, &config))
         else {
             return 3;
         };
@@ -7551,6 +7567,12 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         };
         for (path, _) in &files {
             eprintln!("Wrote {}", path.display());
+        }
+        if legacy_rewrite.is_some() {
+            eprintln!(
+                "Real score: rewrote calibrator_model.toml without the removed decision stacker \
+                 ([real_score.decision]); nothing else in it changed"
+            );
         }
         if config.suppress.is_none() && config.boost.is_none() {
             eprintln!(

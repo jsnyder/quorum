@@ -47,7 +47,8 @@ pub struct RealScoreModel {
     pub retired_decision: Option<serde::de::IgnoredAny>,
 }
 
-/// Printed once per review whose model file still has `[real_score.decision]`.
+/// Printed once per review whose model file still has `[real_score.decision]`,
+/// unless the calibrator is disabled.
 pub const RETIRED_STACKER_NOTE: &str = "note: calibrator_model.toml has a decision stacker \
      ([real_score.decision]); the decision stacker was removed in this version and is ignored, \
      findings are scored by P(real) alone. Run `quorum calibrate` to drop it from the model file.";

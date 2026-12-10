@@ -276,3 +276,75 @@ threshold = 0.4
         "{stderr}"
     );
 }
+
+/// With no eligible feedback `calibrate` computes no model of its own, but a
+/// deployed model that still has `[real_score.decision]` is rewritten without
+/// it, and nothing else changes (CodeRabbit on #819).
+#[test]
+fn calibrate_without_feedback_still_drops_the_removed_stacker() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("feedback.jsonl"), "").unwrap();
+    std::fs::write(dir.path().join("calibrator_traces.jsonl"), "").unwrap();
+    std::fs::write(
+        dir.path().join("calibrator_model.toml"),
+        r#"word_lor = { sentinel = 1.5 }
+family_fp_rate = {}
+language_fp_rate = {}
+[meta]
+computed_at = "2026-06-10"
+feedback_count = 1
+global_fp_rate = 0.2
+[weights]
+score = 0.5
+word_lor = 1.0
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+[real_score]
+computed_at = "2026-12-01"
+n_samples = 5000
+n_false = 1500
+intercept = 1.0
+threshold = 0.5
+[real_score.weights]
+"rule=noisy-rule" = -3.0
+[real_score.decision]
+model = "luna-test"
+prompt_version = 2
+n_samples = 400
+w_real = 0.5
+w_dec_real = 1.0
+w_dec_act = 0.5
+intercept = 0.0
+threshold = 0.4
+"#,
+    )
+    .unwrap();
+    let out = support::quorum_with_quorum_home(dir.path())
+        .arg("calibrate")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let text = std::fs::read_to_string(dir.path().join("calibrator_model.toml")).unwrap();
+    let model: toml::Value = toml::from_str(&text).unwrap();
+    let rs = &model["real_score"];
+    assert!(
+        rs.get("decision").is_none() && !text.contains("luna-test"),
+        "removed stacker kept: {text}"
+    );
+    assert_eq!(rs["computed_at"].as_str(), Some("2026-12-01"), "{text}");
+    assert_eq!(
+        rs["weights"]["rule=noisy-rule"].as_float(),
+        Some(-3.0),
+        "{text}"
+    );
+    assert_eq!(
+        model["word_lor"]["sentinel"].as_float(),
+        Some(1.5),
+        "{text}"
+    );
+    assert!(
+        stderr.contains("without the removed decision stacker"),
+        "{stderr}"
+    );
+}

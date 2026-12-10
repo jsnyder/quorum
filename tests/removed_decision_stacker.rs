@@ -58,8 +58,8 @@ struct Run {
 }
 
 /// Reviews two files with `--axes correctness` against the recorded
-/// `rust_unwrap_finding` answer, with `model_toml` deployed.
-fn review(model_toml: &str) -> Run {
+/// `rust_unwrap_finding` answer, with `model_toml` deployed and `env` set.
+fn review(model_toml: &str, env: &[(&str, &str)]) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let files: Vec<_> = ["a.rs", "b.rs"]
         .iter()
@@ -92,6 +92,7 @@ fn review(model_toml: &str) -> Run {
             "correctness",
         ])
         .args(&files)
+        .envs(env.iter().copied())
         .output()
         .unwrap()
     });
@@ -120,8 +121,12 @@ fn review(model_toml: &str) -> Run {
 #[test]
 fn a_model_with_the_removed_stacker_scores_by_p_real_alone() {
     for intercept in [3.0, -3.0] {
-        let old = review(&model(intercept, true));
-        let new = review(&model(intercept, false));
+        let old = review(&model(intercept, true), &[]);
+        let new = review(&model(intercept, false), &[]);
+        // Both runs must complete: two failed runs (exit 3) would also agree
+        // on the code and on zero findings (CodeRabbit on #819).
+        assert!(matches!(old.code, Some(0..=2)), "{}", old.stderr);
+        assert!(matches!(new.code, Some(0..=2)), "{}", new.stderr);
         assert_eq!(old.code, new.code, "exit changed:\n{}", old.stderr);
         assert_eq!(old.kept, new.kept, "findings changed:\n{}", old.stderr);
         // sigmoid(3) keeps both files' finding; sigmoid(-3) disputes them.
@@ -142,7 +147,7 @@ fn a_model_with_the_removed_stacker_scores_by_p_real_alone() {
 /// naming the fix, and none for a model without the section.
 #[test]
 fn the_removed_stacker_is_announced_once_per_run() {
-    let old = review(&model(3.0, true));
+    let old = review(&model(3.0, true), &[]);
     assert!(matches!(old.code, Some(0..=2)), "{}", old.stderr);
     assert_eq!(old.stderr.matches(NOTE).count(), 1, "{}", old.stderr);
     assert!(
@@ -150,6 +155,16 @@ fn the_removed_stacker_is_announced_once_per_run() {
         "{}",
         old.stderr
     );
-    let new = review(&model(3.0, false));
+    let new = review(&model(3.0, false), &[]);
     assert_eq!(new.stderr.matches(NOTE).count(), 0, "{}", new.stderr);
+}
+
+/// With the calibrator off nothing reads the model's score, so the note
+/// (which says how to fix the model file for calibration) is not printed
+/// (CodeRabbit on #819).
+#[test]
+fn no_note_when_the_calibrator_is_disabled() {
+    let off = review(&model(3.0, true), &[("QUORUM_DISABLE_CALIBRATOR", "1")]);
+    assert!(matches!(off.code, Some(0..=2)), "{}", off.stderr);
+    assert_eq!(off.stderr.matches(NOTE).count(), 0, "{}", off.stderr);
 }
