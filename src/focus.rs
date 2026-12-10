@@ -24,25 +24,16 @@ pub const MAX_KEPT_FRACTION: f64 = 0.6;
 pub const MAX_HUNK_LINES: usize = 400;
 pub const MAX_HUNK_BYTES: usize = 64 * 1024;
 
-/// What follows the code to say what changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChangeNote {
-    /// The file's unified-diff hunks.
-    Hunks,
-    /// Only the changed line numbers: the diff's ranges name lines in this
-    /// file, but no hunk text could be cut out for it.
-    LineList,
-}
-
 /// The shape of a view, and what it says about the change. A new file is
 /// always whole and never followed by a diff, so that is a variant of its
 /// own rather than a flag that could contradict the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewKind {
-    /// The enclosing functions of the change, omitted regions marked.
-    Focused(ChangeNote),
-    /// Every line of the file.
-    Whole(ChangeNote),
+    /// The enclosing functions of the change, omitted regions marked,
+    /// then the file's hunks.
+    Focused,
+    /// Every line of the file, then the file's hunks.
+    Whole,
     /// Every line of a file the diff creates, then a note saying so.
     NewFile,
 }
@@ -51,29 +42,18 @@ impl ViewKind {
     /// The name the `<code_to_review>` metadata and the base prompt use.
     pub fn as_str(self) -> &'static str {
         match self {
-            ViewKind::Focused(_) => "focused",
-            ViewKind::Whole(_) | ViewKind::NewFile => "whole",
+            ViewKind::Focused => "focused",
+            ViewKind::Whole | ViewKind::NewFile => "whole",
         }
     }
 
     /// The file's hunks follow the code.
     pub fn diff_follows(self) -> bool {
-        matches!(
-            self,
-            ViewKind::Focused(ChangeNote::Hunks) | ViewKind::Whole(ChangeNote::Hunks)
-        )
+        matches!(self, ViewKind::Focused | ViewKind::Whole)
     }
 
     pub fn new_file(self) -> bool {
         self == ViewKind::NewFile
-    }
-
-    /// The diff named changed lines but no hunk text was found for them.
-    pub fn hunks_missing(self) -> bool {
-        matches!(
-            self,
-            ViewKind::Focused(ChangeNote::LineList) | ViewKind::Whole(ChangeNote::LineList)
-        )
     }
 }
 
@@ -96,7 +76,7 @@ pub struct FocusedView {
     pub regions: usize,
     pub kind: ViewKind,
     /// Byte offset in `text` where the code ends and what changed (hunks,
-    /// new-file note or changed line numbers) begins; `text.len()` when
+    /// or new-file note) begins; `text.len()` when
     /// nothing follows. A reader with a byte budget cuts the code and
     /// keeps the change (#787).
     pub change_start: usize,
@@ -116,7 +96,7 @@ impl FocusedView {
     /// A whole view cut at a line cap. A focused view keeps fewer lines
     /// than the file by design, which is not a cut (#787).
     pub fn is_capped(&self) -> bool {
-        !matches!(self.kind, ViewKind::Focused(_)) && self.kept_lines < self.total_lines
+        self.kind != ViewKind::Focused && self.kept_lines < self.total_lines
     }
 }
 
@@ -192,7 +172,7 @@ fn focus_source(
     source: &str,
     changed: &[(u32, u32)],
     function_spans: &[(u32, u32)],
-    hunks: Option<&str>,
+    hunks: &str,
 ) -> Option<FocusedView> {
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len();
@@ -227,12 +207,7 @@ fn focus_source(
         ));
     }
     let change_start = text.len();
-    push_change_note(&mut text, changed, hunks);
-    let note = if hunks.is_some() {
-        ChangeNote::Hunks
-    } else {
-        ChangeNote::LineList
-    };
+    push_change_note(&mut text, hunks);
     Some(FocusedView {
         text,
         first_line: ranges[0].0,
@@ -240,7 +215,7 @@ fn focus_source(
         kept_lines: kept,
         total_lines: total,
         regions: ranges.len(),
-        kind: ViewKind::Focused(note),
+        kind: ViewKind::Focused,
         change_start,
     })
 }
@@ -248,34 +223,12 @@ fn focus_source(
 const DIFF_HEADER: &str = "\n===== unified diff for this file (- removed, + added) =====\n";
 const NEW_FILE_NOTE: &str = "\n===== new file: every line above is added =====\n";
 
-/// Append what changed after the code: the hunks when there are any, else
-/// the changed line numbers, so no view passes for one without a change.
-fn push_change_note(text: &mut String, changed: &[(u32, u32)], hunks: Option<&str>) {
-    match hunks {
-        Some(h) => {
-            text.push_str(DIFF_HEADER);
-            text.push_str(h);
-            if !h.ends_with('\n') {
-                text.push('\n');
-            }
-        }
-        None if !changed.is_empty() => {
-            let list = changed
-                .iter()
-                .map(|&(s, e)| {
-                    if s == e {
-                        s.to_string()
-                    } else {
-                        format!("{s}-{e}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            text.push_str(&format!(
-                "\n===== changed lines (no diff text found for this file): {list} =====\n"
-            ));
-        }
-        None => {}
+/// Append the file's hunks after the code.
+fn push_change_note(text: &mut String, hunks: &str) {
+    text.push_str(DIFF_HEADER);
+    text.push_str(hunks);
+    if !hunks.ends_with('\n') {
+        text.push('\n');
     }
 }
 
@@ -283,13 +236,13 @@ fn push_change_note(text: &mut String, changed: &[(u32, u32)], hunks: Option<&st
 /// view when [`focus_source`] renders one, otherwise the whole file,
 /// numbered, followed by the same diff section. For a new file the hunks
 /// would repeat every line with a `+`, so a one-line note replaces them.
-/// When the diff's ranges name changed lines but no hunk text was found,
-/// the changed line numbers follow instead ([`ViewKind::hunks_missing`]);
-/// the caller announces that. The hunks are already bounded by
-/// [`hunks_for_file`].
+/// The hunks are already bounded by [`hunks_for_file`].
 ///
-/// `None` only when the diff says nothing about the file: no changed line
-/// and no hunk text.
+/// `None` when the diff has no hunk for the file (it does not name it, or
+/// names it only in a binary or empty section). Changed lines always come
+/// with hunk text: both are read off one parse, and the hunk cap always
+/// keeps at least the first `@@` line (#787 removed the heading that could
+/// outgrow it).
 ///
 /// `whole_cap` bounds the lines of code a whole view shows (see
 /// [`whole_view`]); a focused view is already cut to the change.
@@ -300,34 +253,20 @@ pub fn diff_view(
     hunks: Option<&FileHunks>,
     whole_cap: Option<usize>,
 ) -> Option<FocusedView> {
-    let hunk_text = hunks.map(|h| h.text.as_str());
-    if let Some(view) = focus_source(source, changed, function_spans, hunk_text) {
-        return Some(view);
-    }
-    whole_view(source, changed, hunks, whole_cap)
+    let hunks = hunks?;
+    focus_source(source, changed, function_spans, &hunks.text)
+        .or_else(|| Some(whole_view(source, hunks, whole_cap)))
 }
 
-/// The whole file, numbered, followed by what changed: the hunks, the
-/// new-file note, or the changed line numbers, exactly as [`diff_view`]'s
-/// fallback renders them. For a reader that must see every line (the
+/// The whole file, numbered, followed by what changed: the hunks or the
+/// new-file note, exactly as [`diff_view`]'s fallback renders them. For a reader that must see every line (the
 /// judge rules on findings anywhere in the file, #767).
 ///
 /// With `cap`, only the first `cap` lines of code are shown, then a marker
 /// for the rest; what changed still follows in full (the hunks are bounded
 /// by [`hunks_for_file`]). `kept_lines < total_lines` tells the caller the
 /// view was cut, so it can say so (#767).
-///
-/// `None` only when the diff says nothing about the file.
-pub fn whole_view(
-    source: &str,
-    changed: &[(u32, u32)],
-    hunks: Option<&FileHunks>,
-    cap: Option<usize>,
-) -> Option<FocusedView> {
-    let hunk_text = hunks.map(|h| h.text.as_str());
-    if changed.is_empty() && hunks.is_none() {
-        return None;
-    }
+pub fn whole_view(source: &str, hunks: &FileHunks, cap: Option<usize>) -> FocusedView {
     let total = source.lines().count();
     let shown = cap.map_or(total, |c| total.min(c.max(1)));
     let mut text = if shown < total {
@@ -353,18 +292,14 @@ pub fn whole_view(
         number_lines(source)
     };
     let change_start = text.len();
-    let kind = match hunks {
-        Some(h) if h.creates_file => {
-            text.push_str(NEW_FILE_NOTE);
-            ViewKind::NewFile
-        }
-        Some(_) => ViewKind::Whole(ChangeNote::Hunks),
-        None => ViewKind::Whole(ChangeNote::LineList),
+    let kind = if hunks.creates_file {
+        text.push_str(NEW_FILE_NOTE);
+        ViewKind::NewFile
+    } else {
+        push_change_note(&mut text, &hunks.text);
+        ViewKind::Whole
     };
-    if kind != ViewKind::NewFile {
-        push_change_note(&mut text, changed, hunk_text);
-    }
-    Some(FocusedView {
+    FocusedView {
         text,
         first_line: 1,
         last_line: u32::try_from(shown.max(1)).unwrap_or(u32::MAX),
@@ -374,7 +309,7 @@ pub fn whole_view(
         regions: usize::from(total > 0),
         kind,
         change_start,
-    })
+    }
 }
 
 /// One file's part of a diff, as [`hunks_for_file`] cuts it out.
@@ -491,22 +426,13 @@ fn redacted_hunks(hunks: &[&crate::diff::Hunk], source: &str) -> Result<Vec<Vec<
     let old_red = crate::redact::redact_keeping_lines(&old_raw.join("\n"));
     let old_red: Vec<&str> = old_red.split('\n').collect();
     let pick = |red: &[&str], i: usize| red.get(i).copied().unwrap_or("[REDACTED]").to_string();
-    // A redacted old line, if it is what git put after an `@@` line as the
-    // hunk's heading (the nearest preceding line that looks like a
-    // definition: inside a key, a key line), must not go out there either.
-    let redacted_old: std::collections::HashSet<&str> = old_raw
-        .iter()
-        .zip(&old_red)
-        .filter(|(raw, red)| raw != red)
-        .map(|(raw, _)| raw.trim())
-        .collect();
 
     Ok(hunks
         .iter()
         .zip(&sources)
         .map(|(hunk, from)| {
             let mut lines = Vec::with_capacity(hunk.lines.len());
-            lines.push(header_without_secret(&hunk.lines[0], &redacted_old));
+            lines.push(hunk_header(&hunk.lines[0]));
             for (line, f) in hunk.lines.iter().skip(1).zip(from) {
                 lines.push(match *f {
                     LineFrom::Both(n, o) => {
@@ -528,17 +454,14 @@ fn redacted_hunks(hunks: &[&crate::diff::Hunk], source: &str) -> Result<Vec<Vec<
         .collect())
 }
 
-/// The `@@` line with its heading replaced when the heading is a line the
-/// old file's redaction took.
-fn header_without_secret(header: &str, redacted_old: &std::collections::HashSet<&str>) -> String {
-    let Some(close) = header.get(2..).and_then(|r| r.find("@@")).map(|i| i + 2) else {
-        return header.to_string();
-    };
-    let heading = header[close + 2..].trim();
-    if !heading.is_empty() && redacted_old.contains(heading) {
-        format!("{} [REDACTED]", &header[..close + 2])
-    } else {
-        header.to_string()
+/// The `@@ -a,b +c,d @@` line without git's heading. The heading is the
+/// nearest definition-like line, truncated to 80 bytes: inside a key it is
+/// a key line no redaction pattern can recognise once cut (#767). It is only
+/// a hint, and the view already shows enclosing functions, so it never goes out.
+fn hunk_header(header: &str) -> String {
+    match header.get(2..).and_then(|r| r.find("@@")) {
+        Some(i) => header[..i + 4].to_string(),
+        None => header.to_string(),
     }
 }
 
@@ -586,6 +509,18 @@ fn cap_hunks(hunks: &[Vec<String>], creates_file: bool) -> Option<FileHunks> {
 
 #[cfg(test)]
 mod tests {
+    /// Git truncates the heading after `@@` to 80 bytes, so no exact match
+    /// against redacted lines can catch a key line it took (#767). The
+    /// heading is only a hint; it never goes out.
+    #[test]
+    fn a_hunk_heading_never_goes_out() {
+        let key_prefix =
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKjMzEfYyjiWA4R4/M2";
+        let header = format!("@@ -52,1 +52,1 @@ {key_prefix}");
+        let out = super::hunk_header(&header);
+        assert_eq!(out, "@@ -52,1 +52,1 @@", "the heading must be dropped");
+    }
+
     use super::*;
 
     fn numbered(n: usize) -> String {
@@ -613,7 +548,13 @@ mod tests {
     #[test]
     fn focus_numbers_lines_absolutely_and_marks_omissions() {
         let src = numbered(100);
-        let v = focus_source(&src, &[(50, 51)], &[(45, 55)], None).unwrap();
+        let v = focus_source(
+            &src,
+            &[(50, 51)],
+            &[(45, 55)],
+            "@@ -50,1 +50,1 @@\n-old\n+line 50\n",
+        )
+        .unwrap();
         assert!(v.text.contains("... lines 1-44 omitted (unchanged) ..."));
         assert!(v.text.contains(" 45| line 45"));
         assert!(v.text.contains(" 55| line 55"));
@@ -629,9 +570,11 @@ mod tests {
     fn focus_falls_back_to_whole_file_when_most_of_it_is_kept() {
         let src = numbered(100);
         // 70 of 100 lines would be kept: above the fraction, so no view.
-        assert!(focus_source(&src, &[(1, 70)], &[], None).is_none());
+        assert!(
+            focus_source(&src, &[(1, 70)], &[], "@@ -50,1 +50,1 @@\n-old\n+line 50\n").is_none()
+        );
         // Nothing changed: nothing to focus.
-        assert!(focus_source(&src, &[], &[], None).is_none());
+        assert!(focus_source(&src, &[], &[], "@@ -50,1 +50,1 @@\n-old\n+line 50\n").is_none());
     }
 
     #[test]
@@ -641,7 +584,7 @@ mod tests {
             &src,
             &[(50, 50)],
             &[],
-            Some("@@ -50,1 +50,1 @@\n-old\n+line 50\n"),
+            "@@ -50,1 +50,1 @@\n-old\n+line 50\n",
         )
         .unwrap();
         let code_end = v
@@ -755,7 +698,7 @@ mod tests {
         let src = numbered(100);
         let hunks = "@@ -1,70 +1,70 @@\n-old 1\n+line 1\n";
         let v = diff_view(&src, &[(1, 70)], &[], Some(&edit(hunks)), None).expect("a view");
-        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!(v.kind, ViewKind::Whole);
         assert!(v.text.contains("  1| line 1\n"), "{}", v.text);
         assert!(v.text.contains("100| line 100\n"), "{}", v.text);
         assert!(!v.text.contains("omitted"), "{}", v.text);
@@ -800,7 +743,7 @@ mod tests {
         let src = numbered(20);
         let hunks = "@@ -10,2 +9,0 @@\n-gone 1\n-gone 2\n";
         let v = diff_view(&src, &[], &[], Some(&edit(hunks)), None).expect("a view");
-        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!(v.kind, ViewKind::Whole);
         assert!(v.kind.diff_follows() && !v.kind.new_file());
         assert!(v.text.ends_with(hunks), "{}", v.text);
     }
@@ -810,11 +753,8 @@ mod tests {
         let src = numbered(100);
         let hunks = "@@ -50,1 +50,1 @@\n-old\n+line 50\n";
         let v = diff_view(&src, &[(50, 50)], &[(45, 55)], Some(&edit(hunks)), None).unwrap();
-        assert_eq!(v.kind, ViewKind::Focused(ChangeNote::Hunks));
-        assert_eq!(
-            Some(v),
-            focus_source(&src, &[(50, 50)], &[(45, 55)], Some(hunks))
-        );
+        assert_eq!(v.kind, ViewKind::Focused);
+        assert_eq!(Some(v), focus_source(&src, &[(50, 50)], &[(45, 55)], hunks));
     }
 
     /// A change that empties the file: the view has no line to show, so it
@@ -824,7 +764,7 @@ mod tests {
     fn emptied_file_view_claims_no_region() {
         let hunks = "@@ -1,2 +0,0 @@\n-a\n-b\n";
         let v = diff_view("", &[], &[], Some(&edit(hunks)), None).expect("a view");
-        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!(v.kind, ViewKind::Whole);
         assert_eq!((v.regions, v.kept_lines, v.total_lines), (0, 0, 0));
         assert!(v.text.ends_with(hunks), "{}", v.text);
     }
@@ -832,7 +772,9 @@ mod tests {
     #[test]
     fn diff_view_is_none_when_the_diff_says_nothing_about_the_file() {
         assert!(diff_view(&numbered(10), &[], &[], None, None).is_none());
-        assert!(whole_view(&numbered(10), &[], None, None).is_none());
+        // Changed lines with no hunk cannot come out of one parse; with no
+        // hunk there is nothing to say, whatever the ranges.
+        assert!(diff_view(&numbered(10), &[(2, 3)], &[], None, None).is_none());
     }
 
     /// A key line for the fixtures: base64-shaped and distinctive.
@@ -930,7 +872,7 @@ mod tests {
     fn whole_view_cap_keeps_a_blank_line_at_the_boundary() {
         let src = "a\n\nb\n";
         let hunks = "@@ -3,1 +3,1 @@\n-old\n+b\n";
-        let v = whole_view(src, &[(3, 3)], Some(&edit(hunks)), Some(2)).unwrap();
+        let v = whole_view(src, &edit(hunks), Some(2));
         assert!(
             v.text.starts_with("1| a\n2| \n... lines 3-3 omitted"),
             "{:?}",
@@ -945,12 +887,12 @@ mod tests {
     fn whole_view_cap_cuts_the_code_and_keeps_the_change() {
         let src = numbered(10);
         let hunks = "@@ -9,1 +9,1 @@\n-old\n+line 9\n";
-        let v = whole_view(&src, &[(9, 9)], Some(&edit(hunks)), Some(3)).unwrap();
+        let v = whole_view(&src, &edit(hunks), Some(3));
         assert!(v.text.contains("3| line 3\n") && !v.text.contains("| line 4\n"));
         assert!(v.text.contains("... lines 4-10 omitted"), "{}", v.text);
         assert!(v.text.ends_with(hunks), "{}", v.text);
         assert_eq!((v.last_line, v.kept_lines, v.total_lines), (3, 3, 10));
-        let uncut = whole_view(&src, &[(9, 9)], Some(&edit(hunks)), Some(10)).unwrap();
+        let uncut = whole_view(&src, &edit(hunks), Some(10));
         assert_eq!(uncut.kept_lines, uncut.total_lines);
     }
 
@@ -962,16 +904,14 @@ mod tests {
         let src = numbered(100);
         let hunks = "@@ -50,1 +50,1 @@\n-old\n+line 50\n";
         let focused = diff_view(&src, &[(50, 50)], &[(45, 55)], Some(&edit(hunks)), None).unwrap();
-        assert_eq!(focused.kind, ViewKind::Focused(ChangeNote::Hunks));
-        let v = whole_view(&src, &[(50, 50)], Some(&edit(hunks)), None).expect("a view");
-        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!(focused.kind, ViewKind::Focused);
+        let v = whole_view(&src, &edit(hunks), None);
+        assert_eq!(v.kind, ViewKind::Whole);
         assert!(v.text.contains("  1| line 1\n") && v.text.contains("100| line 100\n"));
         assert!(!v.text.contains("omitted"), "{}", v.text);
         assert!(v.text.ends_with(hunks), "{}", v.text);
-        let created_view = whole_view(&src, &[(1, 100)], Some(&created(hunks)), None).unwrap();
+        let created_view = whole_view(&src, &created(hunks), None);
         assert_eq!(created_view.kind, ViewKind::NewFile);
-        let listed = whole_view(&src, &[(50, 50)], None, None).unwrap();
-        assert_eq!(listed.kind, ViewKind::Whole(ChangeNote::LineList));
     }
 
     fn edit(text: &str) -> FileHunks {
@@ -1050,36 +990,8 @@ mod tests {
         let src = numbered(2);
         let hunks = "@@ -0,0 +1 @@\n+line 1\n";
         let v = diff_view(&src, &[(1, 1)], &[], Some(&edit(hunks)), None).expect("a view");
-        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!(v.kind, ViewKind::Whole);
         assert!(v.text.ends_with(hunks), "{}", v.text);
-    }
-
-    /// The diff names changed lines in the file, but no hunk text could be
-    /// cut out for it (nothing of it fit the cap). The view must not
-    /// pass for one without a change: it lists the changed lines instead,
-    /// and says the diff text is missing.
-    #[test]
-    fn changed_lines_without_hunk_text_are_listed_in_place_of_the_diff() {
-        let whole = diff_view(&numbered(10), &[(2, 3), (7, 7)], &[], None, None).expect("a view");
-        assert_eq!(whole.kind, ViewKind::Whole(ChangeNote::LineList));
-        assert!(whole.kind.hunks_missing() && !whole.kind.diff_follows());
-        assert!(
-            whole.text.ends_with(
-                "\n===== changed lines (no diff text found for this file): 2-3, 7 =====\n"
-            ),
-            "{}",
-            whole.text
-        );
-        let focused =
-            diff_view(&numbered(100), &[(50, 50)], &[(45, 55)], None, None).expect("a view");
-        assert_eq!(focused.kind, ViewKind::Focused(ChangeNote::LineList));
-        assert!(
-            focused
-                .text
-                .ends_with("\n===== changed lines (no diff text found for this file): 50 =====\n"),
-            "{}",
-            focused.text
-        );
     }
 
     /// The cap used to stop at the first line over it and say only how many

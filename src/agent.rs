@@ -221,7 +221,7 @@ const DIFF_CUT_NOTE: &str =
     "\n... (truncated: size limit reached; the diff after the code is cut too)";
 
 /// [`wrap_code_with_budget`] for a diff view (#787): `tail` (the hunks,
-/// new-file note or changed line numbers) is reserved and kept whole, and
+/// or new-file note) is reserved and kept whole, and
 /// only `code` before it is cut, with the cut stated. Cutting the tail
 /// would drop the diff while the view metadata still said one follows.
 /// When even the tail alone does not fit, code and tail are cut from the
@@ -387,7 +387,7 @@ fn append_assistant_tool_calls(
 
 /// A file's diff view as `--deep` sends it (#767): `code` passed to
 /// [`agent_loop`] is the view's numbered code, and `change` is what follows
-/// it (hunks, new-file note or changed line numbers), kept whole under the
+/// it (hunks or new-file note), kept whole under the
 /// byte budget (#787).
 pub struct AgentView<'a> {
     pub meta: crate::skill_prompt_defense::ViewMeta,
@@ -1424,7 +1424,7 @@ mod tests {
         assert!(out.contains("the diff after the code is cut too"), "{out}");
         let meta = crate::skill_prompt_defense::ViewMeta {
             regions: 1,
-            kind: quorum::focus::ViewKind::Whole(quorum::focus::ChangeNote::Hunks),
+            kind: quorum::focus::ViewKind::Whole,
         };
         assert!(view_preamble(Some(&meta), false).contains("The size limit cut this view"));
         assert!(!view_preamble(Some(&meta), true).contains("size limit"));

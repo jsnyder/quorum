@@ -1787,8 +1787,7 @@ fn build_review_file(
 
 /// A reviewed file's view under `--diff-file`, for a prompt that reviews
 /// the change (the axes, `--deep`): `pipeline::change_view` with the tree
-/// from the parse cache, which the pipeline filled moments ago. Says on
-/// stderr when the diff names changed lines but no hunk text was found.
+/// from the parse cache, which the pipeline filled moments ago.
 fn review_view_for(
     file_path: &std::path::Path,
     source: &str,
@@ -1810,7 +1809,7 @@ fn review_view_for(
         }),
         _ => None,
     };
-    let view = pipeline::change_view(
+    pipeline::change_view(
         file_path,
         source,
         ast.as_ref(),
@@ -1818,11 +1817,7 @@ fn review_view_for(
         // The axes and `--deep` send the whole file uncapped, as the axes
         // always have (`--deep` bounds its input by bytes itself).
         pipeline::ViewScope::Change { whole_cap: None },
-    )?;
-    if let Some(v) = &view {
-        pipeline::warn_if_hunks_missing(v, &file_path.to_string_lossy());
-    }
-    Ok(view)
+    )
 }
 
 /// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
@@ -2095,21 +2090,6 @@ mod post_to_pr_tests {
 #[cfg(test)]
 mod axes_tests {
     use super::*;
-
-    /// A file name is repository content: under review of someone else's
-    /// branch it can carry an ANSI escape that rewrites the terminal line
-    /// the warning is read on.
-    #[test]
-    fn hunks_missing_warning_neutralises_control_characters_in_the_path() {
-        let w = pipeline::hunks_missing_warning("src/\u{1b}[2K\u{1b}[1Gok.rs\nforged line");
-        assert!(!w.chars().any(char::is_control), "{w:?}");
-        // The path, neutralised; the prose around it is free to change.
-        assert!(w.starts_with("warning: "), "{w:?}");
-        assert!(
-            w.contains("src/\u{FFFD}[2K\u{FFFD}[1Gok.rs forged line"),
-            "{w:?}"
-        );
-    }
 
     fn mock_skill(name: &str) -> crate::skill_manifest::LoadedSkill {
         crate::skill_manifest::LoadedSkill {

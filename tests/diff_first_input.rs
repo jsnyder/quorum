@@ -366,7 +366,7 @@ fn new_file_is_announced_not_repeated_as_a_diff() {
 /// `+++ b/src/other.rs`. The range parser used to take it for a file header
 /// and the hunk reader (which counts hunk lengths) did not, so subject.rs's
 /// second hunk became other.rs's changed lines: other.rs was announced as
-/// having changed lines and no hunk text, and subject.rs's focused view
+/// having changed lines, and subject.rs's focused view
 /// left out the function its own diff changed. One parser now feeds both.
 #[test]
 fn a_body_line_that_looks_like_a_header_is_not_a_file() {
@@ -411,11 +411,24 @@ fn a_body_line_that_looks_like_a_header_is_not_a_file() {
             .unwrap()
     });
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("no hunk text"),
-        "no file may have changed lines without hunk text:\n{stderr}"
-    );
     let bodies = user_message_per_request(&sent);
+    // other.rs is not in the diff: it must go plain, with no view claiming
+    // changed lines (it used to be handed subject.rs's second hunk).
+    let other_bodies: Vec<&String> = bodies
+        .iter()
+        .filter(|b| filename_of(b).ends_with("other.rs"))
+        .collect();
+    assert!(
+        !other_bodies.is_empty(),
+        "other.rs was never sent:\n{stderr}"
+    );
+    for body in other_bodies {
+        assert_eq!(
+            view_of(body),
+            None,
+            "other.rs is not part of the change:\n{body}"
+        );
+    }
     let subject_bodies: Vec<&String> = bodies
         .iter()
         .filter(|b| filename_of(b).ends_with("subject.rs"))
@@ -499,26 +512,29 @@ fn an_unreadable_diff_file_is_exit_3_naming_it() {
     assert!(sent.is_empty(), "no model call without the diff");
 }
 
-/// The diff names a changed line in small.rs, but no hunk text can be cut
-/// out for it: its only hunk header is longer than the hunk byte cap, so
-/// nothing of it fits. The run must say so on stderr, and the model must
-/// still get the changed line numbers rather than a view that passes for
-/// one without a change.
+/// A changed line longer than the hunk byte cap: the hunk is cut, and the
+/// model is told so by the truncation marker, never handed a diff section
+/// that silently stops. (#787 dropped git's `@@` heading, the one part of a
+/// hunk that could outgrow the cap on its own, so a diff with changed lines
+/// always yields some hunk text: the "changed lines, no hunk text" fallback
+/// this test used to pin had no remaining way to happen and was deleted.)
 #[test]
-fn changed_lines_without_hunk_text_are_announced_and_listed() {
+fn an_oversized_changed_line_is_cut_with_a_marker() {
     let tmp = tempfile::tempdir().unwrap();
     let (_subject, diff_path) = write_fixture(tmp.path());
+    let oversized = "x".repeat(70 * 1024);
     let small = tmp.path().join("src").join("small.rs");
     std::fs::write(
         &small,
-        "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+        format!(
+            "fn small(text: &str) -> i32 {{\n    text.parse::<i32>().unwrap() // {oversized}\n}}\n"
+        ),
     )
     .unwrap();
-    let oversized_context = "x".repeat(70 * 1024);
     std::fs::write(
         &diff_path,
         format!(
-            "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@ {oversized_context}\n-a\n+    text.parse::<i32>().unwrap()\n"
+            "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@\n-a\n+    text.parse::<i32>().unwrap() // {oversized}\n"
         ),
     )
     .unwrap();
@@ -534,18 +550,27 @@ fn changed_lines_without_hunk_text_are_announced_and_listed() {
             .unwrap()
     });
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("small.rs: the diff marks changed lines in this file but no hunk text"),
-        "the inconsistency must be announced:\n{stderr}"
-    );
+    assert_eq!(out.status.code().map(|c| c < 3), Some(true), "{stderr}");
     let bodies = user_message_per_request(&sent);
     assert!(!bodies.is_empty(), "the binary must have called the LLM");
     for body in bodies {
-        assert!(
-            body.contains("===== changed lines (no diff text found for this file): 2 ====="),
-            "the changed lines must reach the model:\n{body}"
+        assert_eq!(
+            view_of(&body),
+            view("whole", true, false),
+            "the view must state the diff"
         );
-        assert_eq!(view_of(&body), view("whole", false, false), "{body}");
+        let diff = body
+            .find("===== unified diff for this file")
+            .expect("the diff section must be sent");
+        let tail = &body[diff..];
+        assert!(
+            tail.contains("@@ -2,1 +2,1 @@\n-a\n"),
+            "the hunk's start must be sent"
+        );
+        assert!(
+            tail.contains("... diff truncated after 2 lines: 1 more lines in 1 hunk not shown"),
+            "the cut must be stated, not silent"
+        );
     }
 }
 

@@ -391,7 +391,7 @@ mod tests {
     fn wrap_code_to_review_states_the_focused_view_in_metadata() {
         let meta = ViewMeta {
             regions: 2,
-            kind: crate::focus::ViewKind::Focused(crate::focus::ChangeNote::Hunks),
+            kind: crate::focus::ViewKind::Focused,
         };
         let out = wrap_code_to_review("  5| x\n", "a.rs", "h", 5, 40, Some(&meta));
         let first = out.lines().nth(1).unwrap();

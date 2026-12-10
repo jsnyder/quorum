@@ -988,7 +988,6 @@ pub async fn review_file(
                     file_ctx.truncation_notice.clone(),
                 ),
                 Some(view) => {
-                    warn_if_hunks_missing(&view, &file_str);
                     // A whole view over the cap shows its first lines and
                     // the whole change; the model and the user are told.
                     // Only a capped whole view: a focused view is an
@@ -1947,7 +1946,9 @@ pub fn change_view(
     let redacted = redact::redact_keeping_lines(source);
     let source = redacted.as_str();
     Ok(match scope {
-        ViewScope::WholeFile => quorum::focus::whole_view(source, &changed, hunks.as_ref(), None),
+        ViewScope::WholeFile => hunks
+            .as_ref()
+            .map(|h| quorum::focus::whole_view(source, h, None)),
         ViewScope::Change { whole_cap } => {
             // No changed line, no span to find.
             let spans = ast
@@ -1957,31 +1958,6 @@ pub fn change_view(
             quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref(), whole_cap)
         }
     })
-}
-
-/// `changed` and `hunks` come from one `ParsedDiff` matched by the same
-/// resolver (#769), and a section with a changed range has a hunk whose
-/// `@@` line `hunks_for_file` emits first. So this fires only when that
-/// header line alone exceeds `MAX_HUNK_BYTES` (pinned by
-/// `changed_lines_without_hunk_text_are_announced_and_listed` in
-/// tests/diff_first_input.rs). Said, not hidden: the model gets the line
-/// numbers but not the edit.
-pub fn warn_if_hunks_missing(view: &quorum::focus::FocusedView, file_str: &str) {
-    if view.kind.hunks_missing() {
-        eprintln!("{}", hunks_missing_warning(file_str));
-    }
-}
-
-/// The stderr warning for a file whose changed lines have no hunk text
-/// (#762). The path is repository content,
-/// so it goes through `redact::for_log`, which neutralises control
-/// characters before they reach a terminal.
-pub(crate) fn hunks_missing_warning(file_str: &str) -> String {
-    format!(
-        "warning: {}: the diff marks changed lines in this file but no hunk text \
-         could be read for it; the model gets the changed line numbers, not the diff",
-        redact::for_log(file_str, 1024)
-    )
 }
 
 /// Whether the run's diff names this file at all (changed lines, or only

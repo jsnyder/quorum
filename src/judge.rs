@@ -1297,14 +1297,12 @@ mod tests {
         );
         let view = quorum::focus::whole_view(
             source,
-            &[(2, 2)],
-            Some(&quorum::focus::FileHunks {
+            &quorum::focus::FileHunks {
                 text: "@@ -2,1 +2,1 @@\n-    old();\n+    probe();\n".into(),
                 creates_file: false,
-            }),
+            },
             None,
-        )
-        .unwrap();
+        );
         let dir = tempfile::tempdir().unwrap();
         let cache_path = dir.path().join("cache.jsonl");
         let judge = EchoJudge::default();
