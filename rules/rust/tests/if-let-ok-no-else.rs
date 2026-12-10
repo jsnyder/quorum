@@ -35,6 +35,18 @@ fn detect(project_dir: &Path, frameworks: &mut Vec<String>) {
     {
         use_it(text);
     }
+    // One benign Ok (env::var) does not excuse a real one in the same chain.
+    if let Ok(dir) = std::env::var("CFG_DIR") // ruleid: if-let-ok-no-else
+        && let Ok(text) = fs::read_to_string(dir)
+    {
+        use_it(text);
+    }
+    // Only benign Oks: still excluded.
+    if let Ok(a) = std::env::var("A") // ok: if-let-ok-no-else
+        && let Ok(b) = std::env::var("B")
+    {
+        use_it(a + &b);
+    }
 }
 
 fn benign(s: &str) -> Result<Vec<Finding>> {

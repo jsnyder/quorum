@@ -2,7 +2,7 @@ id: if-let-ok-no-else
 language: Rust
 severity: hint
 message: "`if let Ok(..)` with no `else` runs only on success; on `Err` nothing happens and nothing is said. Check whether a caller needs to know: a config or manifest that fails to read or parse looks the same as one that is absent. Add an `else` that reports or propagates the error, or handle the cases you expect (e.g. `ErrorKind::NotFound`). Noise is expected here; the judge decides."
-note: "#760 (umbrella #759). Excluded: a branch that `return`s (a parse cascade, where falling through to the next attempt is the error path), and scrutinees whose failure is not an error worth reporting: `std::env::var` (unset), `.lock()`/`.read()`/`.write()` with no arguments (a poisoned cache lock), and `canonicalize` (falls back to the path as given). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759). Excluded: a branch that `return`s (a parse cascade, where falling through to the next attempt is the error path), and scrutinees whose failure is not an error worth reporting: `std::env::var` (unset), `.lock()`/`.read()`/`.write()` with no arguments (a poisoned cache lock), and `canonicalize` (falls back to the path as given). Each `Ok` binding is judged on its own: a let chain is excluded only when every `Ok` in it is benign. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -40,11 +40,17 @@ utils:
           - has:
               field: arguments
               regex: '^\(\s*\)$'
+  # An `Ok(..)` binding whose scrutinee is not one of the benign ones above.
+  # Judged per binding, so one benign Ok in a let chain does not excuse a
+  # real one beside it.
   ok-let:
     kind: let_condition
-    has:
-      field: pattern
-      regex: '^Ok\('
+    all:
+      - has:
+          field: pattern
+          regex: '^Ok\s*\('
+      - not:
+          has: { field: value, matches: benign-scrutinee }
 rule:
   kind: if_expression
   not:
@@ -63,17 +69,6 @@ rule:
               - kind: expression_statement
                 has:
                   kind: return_expression
-      - has:
-          field: condition
-          any:
-            - kind: let_condition
-              has: { field: value, matches: benign-scrutinee }
-            - kind: let_chain
-              has:
-                kind: let_condition
-                all:
-                  - has: { field: pattern, regex: '^Ok\(' }
-                  - has: { field: value, matches: benign-scrutinee }
   has:
     field: condition
     any:

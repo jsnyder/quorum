@@ -77,6 +77,16 @@ fn benign(path: &Path) -> anyhow::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => tracing::warn!("absent"), // ok: err-arm-warn-only
         Err(e) => return Err(e.into()),
     }
+    // An inverted guard warns on every error except NotFound.
+    match std::fs::read_to_string(path) {
+        Ok(t) => use_it(t),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!("{e}"), // ruleid: err-arm-warn-only
+        Err(_) => {}
+    }
+    // Unformatted spacing.
+    if let Err (e) = save(&model) { // ruleid: err-arm-warn-only
+        tracing::warn!(error = %e, "save failed");
+    }
     if let Err(e) = save(&model) { // ok: err-arm-warn-only
         tracing::warn!(error = %e, "save failed");
         anyhow::bail!("save failed: {e}");

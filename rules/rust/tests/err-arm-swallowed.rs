@@ -43,6 +43,18 @@ fn load_rules(roots: &[PathBuf]) -> Vec<Rule> {
             Err(_) => { continue; } // ruleid: err-arm-swallowed
         }
     }
+    // An inverted guard swallows every error except NotFound.
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => String::new(), // ruleid: err-arm-swallowed
+        Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(), // ruleid: err-arm-swallowed
+        Err(e) => return Err(e.into()),
+    };
+    // Only a bare env::var is exempt; a chained parse error is a real error.
+    let port = match std::env::var("PORT").map_err(Error::from).and_then(|v| parse(&v)) {
+        Ok(p) => Some(p),
+        Err(_) => None, // ruleid: err-arm-swallowed
+    };
     // A block that does something else is not a swallowed arm.
     match save(&model) {
         Ok(()) => {}
@@ -64,6 +76,12 @@ fn benign() {
     let base = match std::env::var("QUORUM_GITHUB_API_BASE") {
         Ok(b) => Some(b),
         Err(_) => None, // ok: err-arm-swallowed
+    };
+    // `matches!` on NotFound is the same positive check.
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(), // ok: err-arm-swallowed
+        Err(e) => return Err(e.into()),
     };
     // The error is reported.
     match save(&model) {

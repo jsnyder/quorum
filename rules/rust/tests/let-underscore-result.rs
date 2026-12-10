@@ -18,6 +18,9 @@ async fn save_async(path: &Path, body: String) {
     let _ = tx.send(Event::Saved).await; // ok: let-underscore-result
     // An HTTP request's `send()` takes no value; its Result is the response.
     let _ = client.post(url).json(&body).send().await; // ruleid: let-underscore-result
+    // A socket send borrows its buffer; a channel send moves the value.
+    let _ = socket.send(&buf); // ruleid: let-underscore-result
+    let _ = udp.send(&packet[..n]).await; // ruleid: let-underscore-result
 }
 
 fn not_results(a: &mut Vec<u8>, b: &mut Vec<u8>) {
