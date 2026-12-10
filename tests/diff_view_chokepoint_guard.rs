@@ -70,7 +70,7 @@ fn diff_views_are_built_only_in_change_view() {
     let pipeline = std::fs::read_to_string(root.join("pipeline.rs")).unwrap();
     let (start, end) = fn_span(&pipeline, "change_view");
     let mut stray = Vec::new();
-    let mut inside = 0;
+    let mut inside: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for file in &files {
         // focus.rs defines the renderers (and `diff_view` calls `whole_view`).
         if file.ends_with("focus.rs") {
@@ -99,7 +99,7 @@ fn diff_views_are_built_only_in_change_view() {
         for name in RENDERERS {
             for at in call_sites(src, name) {
                 if file.ends_with("pipeline.rs") && at > start && at < end {
-                    inside += 1;
+                    *inside.entry(name).or_default() += 1;
                 } else {
                     let line = src[..at].matches('\n').count() + 1;
                     stray.push(format!("{}:{line}: {name}", file.display()));
@@ -112,8 +112,10 @@ fn diff_views_are_built_only_in_change_view() {
         "a diff view is rendered outside pipeline::change_view; route the prompt through it:\n{}",
         stray.join("\n")
     );
+    let expected: std::collections::BTreeMap<&str, usize> =
+        RENDERERS.iter().map(|n| (*n, 1)).collect();
     assert_eq!(
-        inside, 3,
+        inside, expected,
         "change_view must call each renderer once (diff_view, whole_view, hunks_for_file)"
     );
 }

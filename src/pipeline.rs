@@ -1909,8 +1909,9 @@ pub enum ViewScope {
 /// change. `tests/diff_view_chokepoint_guard.rs` fails if another site
 /// calls the `focus` renderers.
 ///
-/// `None` without a diff, or when the diff says nothing about this file;
-/// the caller then sends the plain file, as before.
+/// `None` without a diff; the caller then sends the plain file, as before.
+/// A file the diff never mentions still gets a view (the whole file, no
+/// changed lines), so the model is told it is not part of the change.
 pub fn change_view(
     file_path: &Path,
     source: &str,
