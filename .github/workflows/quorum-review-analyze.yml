@@ -8,16 +8,22 @@ jobs:
   analyze:
     runs-on: ubuntu-latest
     steps:
+      # The PR head, not the default merge commit with main: the diff below
+      # is head against base, and since #767 quorum refuses (exit 3) a diff
+      # that does not match the files it reviews.
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
       - name: Install quorum
         run: cargo install --path . --locked
+      # Built from the two commits this run has, not `gh pr diff`, which
+      # returns the PR's diff at the time of the call: a push during the run
+      # gave a newer diff than the checked-out files, and the review exited 3
+      # (PR #804, run 48615168551).
       - name: Generate PR diff
-        run: gh pr diff ${{ github.event.pull_request.number }} > pr.diff
-        env:
-          GH_TOKEN: ${{ github.token }}
+        run: git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} > pr.diff
       - name: Run review
         # Generate findings.json for the companion "report" workflow to post as PR
         # comments. This job must SUCCEED regardless of what the review finds:
@@ -31,17 +37,27 @@ jobs:
         # the full LLM review; if unset, it cleanly falls back to AST-only. No code
         # change to switch -- just add the secrets.
         run: |
-          files=$(git diff --name-only ${{ github.event.pull_request.base.sha }}...HEAD \
+          files=$(git diff --name-only ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
             | grep -vE '(^|/)docs/|\.(md|markdown|txt|lock)$' || true)
           if [ -z "$files" ]; then
             echo "No reviewable code files changed; nothing to review."
             echo '[]' > findings.json
             exit 0
           fi
-          # The `|| true` masks the exit code (1 = warnings or an incomplete review,
-          # 3 = tool error). The signal survives in findings.json: `_meta.incomplete`
-          # names every failed axis and `quorum report` posts it ahead of the findings.
-          quorum review --json --diff-file pr.diff $files > findings.json || true
+          # Exit codes 1-2 are review results, and so is 3 when the review ran:
+          # findings.json then carries `_meta.incomplete`, which `quorum report`
+          # posts ahead of the findings. A run that stopped before reviewing
+          # (a diff that does not match, an invalid config) writes no JSON;
+          # that fails this job with quorum's reason instead of handing the
+          # report job an empty file.
+          rc=0
+          # shellcheck disable=SC2086 # $files is a list of paths, split on purpose
+          quorum review --json --diff-file pr.diff $files > findings.json 2> quorum.err || rc=$?
+          cat quorum.err >&2
+          if ! jq -e . findings.json > /dev/null 2>&1; then
+            echo "::error::quorum review exited $rc without findings JSON: $(tail -n 3 quorum.err | tr '\n' ' ')"
+            exit 1
+          fi
         env:
           QUORUM_BASE_URL: ${{ secrets.QUORUM_BASE_URL }}
           QUORUM_API_KEY: ${{ secrets.QUORUM_API_KEY }}
