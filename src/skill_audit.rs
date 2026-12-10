@@ -347,12 +347,15 @@ pub enum FailureReason {
     Other,
     /// The endpoint refused the call because the key's budget is spent.
     ProviderBudget,
-    /// The endpoint rejected the key (HTTP 401/403).
+    /// The endpoint rejected the key itself (HTTP 401).
     ProviderAuth,
     /// The endpoint refused the request as sent (any other 4xx).
     ProviderRejected,
     /// The endpoint failed (5xx) after quorum's retries.
     ProviderServerError,
+    /// The key may not use this model (a 403, or "not allowed to access
+    /// model"); a fallback model may still work (#777).
+    ProviderModelAccess,
 }
 
 impl FailureReason {
@@ -371,6 +374,7 @@ impl FailureReason {
             Self::ProviderAuth => "provider_auth",
             Self::ProviderRejected => "provider_rejected",
             Self::ProviderServerError => "provider_server_error",
+            Self::ProviderModelAccess => "provider_model_access",
         }
     }
 }
@@ -1017,6 +1021,7 @@ mod tests {
             FailureReason::Other,
             FailureReason::ProviderBudget,
             FailureReason::ProviderAuth,
+            FailureReason::ProviderModelAccess,
             FailureReason::ProviderRejected,
             FailureReason::ProviderServerError,
         ];

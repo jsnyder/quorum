@@ -20,8 +20,13 @@ pub enum LlmErrorKind {
     /// The key's spend cap or quota is used up: raise it; retrying, or
     /// falling back to another model on the same key, cannot help.
     ProviderBudget,
-    /// HTTP 401/403: the key is wrong, revoked, or not allowed this model.
+    /// The key itself is missing, wrong or revoked (HTTP 401, or a 403 that
+    /// says so): every model on it fails the same way.
     ProviderAuth,
+    /// The key is valid but may not use this model (a plain 403, or wording
+    /// like "not allowed to access model"): another model may work, so a
+    /// fallback is still tried.
+    ProviderModelAccess,
     /// Any other 4xx: the endpoint refused the request as sent (unknown
     /// model, unsupported parameter).
     ProviderRejected,
@@ -38,9 +43,10 @@ pub enum LlmErrorKind {
 
 impl LlmErrorKind {
     /// Every kind, for tests that must cover them all.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::ProviderBudget,
         Self::ProviderAuth,
+        Self::ProviderModelAccess,
         Self::ProviderRejected,
         Self::ModelRateLimit,
         Self::ModelTimeout,
@@ -112,8 +118,15 @@ pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
     if status == 408 || status == 504 || timed_out {
         return LlmErrorKind::ModelTimeout;
     }
+    // #777: a key refused for this model is not a bad key; LiteLLM sends that
+    // refusal as a 401, so the wording decides before the status does.
+    if (400..=499).contains(&status) && says_model_access_denied(&body) {
+        return LlmErrorKind::ProviderModelAccess;
+    }
     match status {
-        401 | 403 => LlmErrorKind::ProviderAuth,
+        401 => LlmErrorKind::ProviderAuth,
+        403 if says_bad_credentials(&body) => LlmErrorKind::ProviderAuth,
+        403 => LlmErrorKind::ProviderModelAccess,
         429 => LlmErrorKind::ModelRateLimit,
         500..=599 => LlmErrorKind::ProviderServerError,
         _ => LlmErrorKind::ProviderRejected,
@@ -158,6 +171,28 @@ fn error_text(body: &str) -> String {
     }
 }
 
+/// A valid key refused for this model ("not allowed to access model", "do
+/// not have access to model"). `body` is lowercase.
+fn says_model_access_denied(body: &str) -> bool {
+    body.contains("model")
+        && (body.contains("not allowed to access")
+            || body.contains("have access to")
+            || body.contains("access to model"))
+}
+
+/// The key itself is wrong, missing or expired. `body` is lowercase.
+fn says_bad_credentials(body: &str) -> bool {
+    [
+        "api key",
+        "api_key",
+        "authentication",
+        "token",
+        "credential",
+    ]
+    .iter()
+    .any(|w| body.contains(w))
+}
+
 /// A budget or quota that is used up, in any provider's words ("budget has
 /// been exceeded", "over budget", "exceeded your current quota",
 /// `insufficient_quota`). `body` is lowercase.
@@ -187,7 +222,7 @@ mod tests {
     fn status_alone_decides_the_other_http_kinds() {
         let body = r#"{"error":{"message":"nope"}}"#;
         assert_eq!(classify_http(401, body), K::ProviderAuth);
-        assert_eq!(classify_http(403, body), K::ProviderAuth);
+        assert_eq!(classify_http(403, body), K::ProviderModelAccess);
         assert_eq!(classify_http(429, body), K::ModelRateLimit);
         assert_eq!(classify_http(400, body), K::ProviderRejected);
         assert_eq!(classify_http(404, body), K::ProviderRejected);
@@ -253,6 +288,26 @@ mod tests {
         assert_eq!(
             classify_http(400, "unknown parameter: timeout"),
             K::ProviderRejected
+        );
+    }
+
+    /// #777: a key refused for one model is not a bad key. Another model on
+    /// the same key may work, so it must not read as `ProviderAuth`, which
+    /// ends the fallback chain. The wording decides, under either status:
+    /// LiteLLM sends its per-model refusal as a 401.
+    #[test]
+    fn a_key_refused_one_model_is_model_access_not_a_bad_key() {
+        let litellm = r#"{"error":{"message":"Authentication Error, key not allowed to access model. This key can only access models=['gpt-6.1-terra']. Tried to access gpt-6.1-sol","type":"auth_error","param":"None","code":"401"}}"#;
+        let openai = r#"{"error":{"message":"You do not have access to model gpt-6.1-sol in this project.","type":"invalid_request_error","code":"model_not_found"}}"#;
+        assert_eq!(classify_http(401, litellm), K::ProviderModelAccess);
+        assert_eq!(classify_http(403, openai), K::ProviderModelAccess);
+        // A bad key is a bad key under either status.
+        let bad_key = r#"{"error":{"message":"Incorrect API key provided: sk-...","type":"invalid_request_error","code":"invalid_api_key"}}"#;
+        assert_eq!(classify_http(401, bad_key), K::ProviderAuth);
+        assert_eq!(classify_http(403, bad_key), K::ProviderAuth);
+        assert_eq!(
+            classify_http(403, "Authentication failed: token expired"),
+            K::ProviderAuth
         );
     }
 

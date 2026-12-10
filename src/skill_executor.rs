@@ -366,6 +366,7 @@ fn failure_reason_for(kind: crate::llm_error::LlmErrorKind) -> FailureReason {
     match kind {
         K::ProviderBudget => FailureReason::ProviderBudget,
         K::ProviderAuth => FailureReason::ProviderAuth,
+        K::ProviderModelAccess => FailureReason::ProviderModelAccess,
         K::ProviderRejected => FailureReason::ProviderRejected,
         K::ModelRateLimit => FailureReason::ModelRateLimit,
         K::ModelTimeout => FailureReason::ModelTimeout,
@@ -1915,6 +1916,53 @@ mod tests {
             assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
             assert_eq!(*reviewer.fallback_calls.lock().unwrap(), 0, "{kind:?}");
         }
+    }
+
+    /// #777: a key refused for one model may reach another, so the fallback
+    /// is tried and its answer used, as it was before #761.
+    #[test]
+    fn a_model_access_refusal_still_tries_the_fallback() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        struct PrimaryRefused;
+        impl LlmReviewer for PrimaryRefused {
+            fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                if model == "gpt-5.4" {
+                    return Err(LlmCallError {
+                        kind: LlmErrorKind::ProviderModelAccess,
+                        status: Some(401),
+                        message: "key not allowed to access model".to_owned(),
+                        context: "API Error",
+                    }
+                    .into());
+                }
+                Ok(LlmResponse {
+                    content: make_findings_json(&["Finding"]),
+                    usage: Some(sample_usage()),
+                })
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill_with_fallbacks(
+                "security",
+                None,
+                vec!["claude-opus-4-7".to_owned()],
+                Severity::Critical,
+            ),
+            model: "gpt-5.4".to_owned(),
+            file_path: "src/main.rs".to_owned(),
+            file_sha256: "abc123".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
+        assert_eq!(r.exit_status, ExitStatus::Ok);
+        assert!(r.model_was_fallback);
+        assert_eq!(r.actual_model, "claude-opus-4-7");
+        assert!(
+            note.is_some_and(|n| n.contains("(provider_model_access)")),
+            "the recovery is announced with the kind"
+        );
     }
 
     #[test]
