@@ -287,11 +287,22 @@ pub const RESERVED_AXIS_NAMES: &[&str] = &["default", "audit"];
 /// The `name` of every embedded skill manifest, so a caller listing "all
 /// bundled axes" can be checked against what is actually shipped.
 pub fn embedded_skill_names() -> Vec<String> {
-    EMBEDDED_SKILLS
+    manifest_names(EMBEDDED_SKILLS)
+}
+
+/// Embedded manifests are compiled in, so one that does not parse is a build
+/// defect, not a runtime condition (#758). Dropping it made "all bundled
+/// axes" quietly one short; panic with the file instead.
+fn manifest_names(manifests: &[(&str, &str)]) -> Vec<String> {
+    manifests
         .iter()
-        .filter_map(|(_, body)| toml::from_str::<toml::Value>(body).ok())
-        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .map(|(file, body)| parse_embedded(file, body).name)
         .collect()
+}
+
+fn parse_embedded(file: &str, body: &str) -> SkillManifest {
+    toml::from_str(body)
+        .unwrap_or_else(|e| panic!("embedded skill manifest {file} does not parse: {e}"))
 }
 
 const EMBEDDED_SKILLS: &[(&str, &str)] = &[
@@ -320,7 +331,7 @@ fn load_embedded_skills(
     bundled_namespaces: &mut HashMap<String, String>,
 ) {
     for (filename, content) in EMBEDDED_SKILLS {
-        let manifest: SkillManifest = toml::from_str(content).expect("embedded skill must parse");
+        let manifest = parse_embedded(filename, content);
         let sha = canonical_sha256(&manifest).expect("embedded skill must hash");
         let name = manifest.name.clone();
         if let Some(ns) = manifest.calibration_namespace.clone() {
@@ -1650,5 +1661,30 @@ primary = "prompt"
                 "embedded skill {name:?} missing from load_skills output: {loaded_names:?}"
             );
         }
+    }
+
+    /// #758: an embedded manifest that does not parse is a build defect. It
+    /// used to vanish from `embedded_skill_names`, so "all bundled axes"
+    /// silently lost an axis; it must stop the program and name the file.
+    #[test]
+    #[should_panic(expected = "broken.toml")]
+    fn embedded_skill_names_panics_naming_a_manifest_that_does_not_parse() {
+        let manifests: &[(&str, &str)] = &[
+            ("correctness.toml", EMBEDDED_SKILLS[0].1),
+            ("broken.toml", "name = [unterminated"),
+        ];
+        let _ = manifest_names(manifests);
+    }
+
+    /// #758: the invariant itself. Every embedded manifest parses as a
+    /// `SkillManifest` and contributes exactly one name.
+    #[test]
+    fn every_embedded_skill_manifest_parses_and_is_named() {
+        for (file, body) in EMBEDDED_SKILLS {
+            if let Err(e) = toml::from_str::<SkillManifest>(body) {
+                panic!("embedded skill manifest {file} does not parse: {e}");
+            }
+        }
+        assert_eq!(embedded_skill_names().len(), EMBEDDED_SKILLS.len());
     }
 }

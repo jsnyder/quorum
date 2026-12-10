@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-use ast_grep_config::{GlobalRules, RuleConfig, Severity as AstSeverity, from_yaml_string};
+use ast_grep_config::{GlobalRules, RuleConfig, Severity as AstSeverity};
 use ast_grep_language::{LanguageExt, SupportLang};
 
 use crate::finding::{Finding, JudgeRequirement, PrecisionTier, Severity, Source};
@@ -33,22 +33,73 @@ pub struct RuleMetadata {
     pub skip_test_files: bool,
 }
 
+/// The `metadata` block of one YAML document, read from the same parsed
+/// document as its rule.
 #[derive(serde::Deserialize)]
-struct YamlWithMetadata {
+struct MetadataBlock {
     #[serde(default)]
     metadata: Option<RuleMetadata>,
 }
 
-/// Parse the optional `metadata` block from an ast-grep YAML rule string.
-/// Returns `RuleMetadata::default()` when the block is absent or unparseable.
-pub fn parse_rule_metadata(yaml_str: &str) -> RuleMetadata {
-    match serde_yaml::from_str::<YamlWithMetadata>(yaml_str) {
-        Ok(y) => y.metadata.unwrap_or_default(),
-        Err(e) => {
-            tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
-            RuleMetadata::default()
-        }
+/// Why a rule file did not load.
+#[derive(Debug)]
+pub enum RuleFileError {
+    /// A document is not a valid ast-grep rule.
+    Rule(String),
+    /// A document's `metadata` block is invalid (unknown precision or judge
+    /// value, wrong type). Only reported when metadata is strict.
+    Metadata(serde_yaml::Error),
+}
+
+/// Every rule in an ast-grep YAML rule file, each paired with its own
+/// document's metadata. A file may hold several rules separated by `---`,
+/// as ast-grep reads it.
+///
+/// The pair is made per document and travels together through the loader's
+/// dedupe. Metadata parsed in a second pass and joined back by key went
+/// wrong twice on #779 (Codex): keyed by id, a JavaScript and a TypeScript
+/// rule sharing an id swapped metadata; keyed by (language, id), a duplicate
+/// later in the file lent its metadata to the rule that won.
+///
+/// The rule is built by ast-grep's own `RuleConfig::deserialize` on the
+/// document, exactly as `from_yaml_string` does, so its scalar coercion is
+/// unchanged (`id: 123` is the string "123"; a detour through
+/// `serde_yaml::Value` rejected it, Codex on #779). The metadata block is
+/// read from the same document through a second document stream over the
+/// same text, advanced in lockstep, so pairing is by position, never by key.
+///
+/// An absent metadata block is `RuleMetadata::default()`. With `strict`
+/// (the user rules root, #758) an invalid block is an error; otherwise that
+/// rule gets the defaults, with a `tracing::warn`.
+///
+/// # Errors
+///
+/// [`RuleFileError::Rule`] for the first document that is not a valid rule
+/// (the whole file is rejected, as `from_yaml_string` does), and
+/// [`RuleFileError::Metadata`] for an invalid block when `strict`.
+pub fn parse_rule_documents(
+    yaml: &str,
+    globals: &GlobalRules,
+    strict: bool,
+) -> Result<Vec<(RuleConfig<SupportLang>, RuleMetadata)>, RuleFileError> {
+    use serde::Deserialize;
+    let rule_err = |e: &dyn std::fmt::Display| RuleFileError::Rule(e.to_string());
+    let mut out = Vec::new();
+    let rule_docs = serde_yaml::Deserializer::from_str(yaml);
+    let metadata_docs = serde_yaml::Deserializer::from_str(yaml);
+    for (rule_doc, metadata_doc) in rule_docs.zip(metadata_docs) {
+        let rule = RuleConfig::deserialize(rule_doc, globals).map_err(|e| rule_err(&e))?;
+        let metadata = match MetadataBlock::deserialize(metadata_doc) {
+            Ok(block) => block.metadata.unwrap_or_default(),
+            Err(e) if strict => return Err(RuleFileError::Metadata(e)),
+            Err(e) => {
+                tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
+                RuleMetadata::default()
+            }
+        };
+        out.push((rule, metadata));
     }
+    Ok(out)
 }
 
 /// Maximum size for a single ast-grep YAML rule file. Files exceeding this
@@ -138,6 +189,42 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
     }
 }
 
+/// The paths in `dir`. With `strict`, an entry that cannot be read is an
+/// error; otherwise it is skipped (bundled and project roots).
+fn dir_entries(dir: &Path, strict: bool) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let entries = std::fs::read_dir(dir)?;
+    if strict {
+        entries.map(|e| e.map(|e| e.path())).collect()
+    } else {
+        Ok(entries.flatten().map(|e| e.path()).collect())
+    }
+}
+
+/// Say on stderr, once per file per process, that a user rule is skipped
+/// because a bundled or project rule already has its id (#145, #758).
+/// `load_rules` runs once per reviewed file, so without the once this would
+/// repeat for every file.
+fn note_shadowed_user_rule(path: &Path, id: &str) {
+    static NOTED: std::sync::Mutex<Option<HashSet<std::path::PathBuf>>> =
+        std::sync::Mutex::new(None);
+    let mut noted = NOTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if noted
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf())
+    {
+        eprintln!(
+            "note: user rule {} is skipped: a bundled or project rule already uses id `{id}`. \
+             Give it a different id to run both.",
+            path.display()
+        );
+    }
+}
+
+/// The rules [`load_rules`] found, with each rule's metadata keyed by id.
+pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>);
+
 /// Load ast-grep rules from bundled `rules/<lang>/`, the project's
 /// `rules/<lang>/`, and the user rules root `<user_rules_dir>/<lang>/`.
 ///
@@ -146,11 +233,30 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
 /// `~/.quorum`) via `state_dir::user_rules_dir`, and tests pass a temp dir or
 /// `None`. `None` loads no user rules.
 ///
-/// Skips malformed rules with a warning. Returns sorted rule list for deterministic ordering.
+/// Returns the rules sorted by id, for deterministic ordering.
+///
+/// Bundled and project roots are lenient: a rule file that cannot be read, a
+/// symlink, or a duplicate id is skipped (a malformed rule with a note on
+/// stderr).
+///
+/// # Errors
+///
+/// The user rules root is strict (#758): it is the user's configuration, so
+/// anything under it that would be skipped is an error naming the path. That
+/// covers a root that is a symlink, not a directory, or unreadable; a
+/// language directory that is a symlink or unreadable; and a rule file that
+/// cannot be read (symlink, non-regular file, over the size cap), does not
+/// parse, or reuses the id of another user rule. A missing root is fine and
+/// loads no user rules.
+///
+/// A user rule that reuses a bundled or project rule's id is not an error:
+/// the first-seen rule wins (#145) and a note on stderr names the skipped
+/// file. A directory that is both the project's `rules/` and the user root
+/// is loaded once.
 pub fn load_rules(
     project_dir: &Path,
     user_rules_dir: Option<&Path>,
-) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
+) -> anyhow::Result<LoadedRules> {
     let mut rules = Vec::new();
     let mut metadata_map: HashMap<String, RuleMetadata> = HashMap::new();
     // Dedup key is `(language, id)` — bundled rules legitimately reuse ids
@@ -159,6 +265,14 @@ pub fn load_rules(
     // ast-grep would double-fire and the user-vs-bundled override semantics
     // would be ambiguous (#145).
     let mut seen_ids: HashSet<(SupportLang, String)> = HashSet::new();
+    // #758: ids loaded from the user root alone. A user rule reusing a
+    // bundled or project id keeps the #145 outcome (first seen wins, with a
+    // note); two user rules with one id is an error.
+    let mut user_ids: HashSet<(SupportLang, String)> = HashSet::new();
+    // Roots already loaded, by canonical path: project `rules/` and the user
+    // root can be one directory (QUORUM_HOME inside the project), and loading
+    // it twice made every rule in it a "duplicate" of itself.
+    let mut loaded_roots: HashSet<std::path::PathBuf> = HashSet::new();
     let globals = GlobalRules::default();
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -169,16 +283,53 @@ pub fn load_rules(
         .chain(user_rules_dir)
         .collect();
 
+    // Strictness is decided before roots are deduplicated (Codex on #779):
+    // when the project's `rules/` is the user root under another spelling
+    // (QUORUM_HOME at the project, reviewed as `src/x.rs`), the project pass
+    // comes first and the user pass is then skipped as already loaded, so
+    // that directory must be loaded as the user root. A root that is itself
+    // a symlink is never matched this way; the symlink checks below decide it.
+    let is_symlink =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let user_canonical = user_rules_dir
+        .filter(|u| !is_symlink(u))
+        .and_then(|u| std::fs::canonicalize(u).ok());
+
     for rules_dir in roots {
+        let is_user_root = user_rules_dir == Some(rules_dir)
+            || (user_canonical.is_some()
+                && !is_symlink(rules_dir)
+                && std::fs::canonicalize(rules_dir).ok() == user_canonical);
+        let unreadable = |e: std::io::Error| {
+            anyhow::anyhow!(
+                "cannot read the user rules directory {}: {e}. Fix its permissions, \
+                 or move it aside to review without user rules.",
+                rules_dir.display()
+            )
+        };
         // #120: top-level rules-root check. symlink_metadata does NOT follow
         // symlinks, unlike is_dir(). Without this, a symlink at the rules
         // root itself (e.g. ~/.quorum/rules -> /etc/) bypasses every other
         // guard. Codex review of the #120 plan flagged this gap.
         let rules_meta = match std::fs::symlink_metadata(rules_dir) {
             Ok(m) => m,
-            Err(_) => continue, // not present is fine
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // #758: any other error on the user root (permission denied, a
+            // path component that is a file) dropped every user rule silently.
+            Err(e) if is_user_root => return Err(unreadable(e)),
+            Err(_) => continue,
         };
         if rules_meta.file_type().is_symlink() {
+            // #758: the #120 guard still refuses to descend, but for the
+            // user root it says so and fails rather than dropping every
+            // user rule behind a hidden tracing::warn.
+            if is_user_root {
+                anyhow::bail!(
+                    "refusing the user rules directory {}: it is a symlink, and user rules \
+                     are read only from a real directory (#120). Replace it with a directory.",
+                    rules_dir.display()
+                );
+            }
             tracing::warn!(
                 path = %rules_dir.display(),
                 "ast-grep: skipping symlinked rules root"
@@ -186,18 +337,45 @@ pub fn load_rules(
             continue;
         }
         if !rules_meta.file_type().is_dir() {
+            if is_user_root {
+                anyhow::bail!(
+                    "the user rules path {} is not a directory. Replace it with a directory \
+                     of <language>/*.yml rules, or remove it.",
+                    rules_dir.display()
+                );
+            }
             continue;
         }
-        let Ok(lang_entries) = std::fs::read_dir(rules_dir) else {
+        // After the symlink check, so a symlinked user root is still refused
+        // rather than matched to the directory it points at.
+        if let Ok(canonical) = std::fs::canonicalize(rules_dir)
+            && !loaded_roots.insert(canonical)
+        {
             continue;
+        }
+        let lang_dirs = match dir_entries(rules_dir, is_user_root) {
+            Ok(entries) => entries,
+            // #758: a root that stats but cannot be listed (mode 000) is the
+            // common form of "unreadable".
+            Err(e) if is_user_root => return Err(unreadable(e)),
+            Err(_) => continue,
         };
-        for lang_entry in lang_entries.flatten() {
-            let lang_dir = lang_entry.path();
+        // #758: under the user root, everything that would be skipped is an
+        // error naming the path. Those are the user's rules; a hidden
+        // tracing::warn dropped them with no signal.
+        let refuse = |path: &Path, why: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "cannot load user rules from {}: {why}. Fix or remove it.",
+                path.display()
+            )
+        };
+        for lang_dir in lang_dirs {
             // #120: per-lang-dir symlink check. Same threat model: a symlink
             // at ~/.quorum/rules/python -> /etc/ssh/ would let read_to_string
             // exfiltrate target content if we naively descended.
             let lang_meta = match std::fs::symlink_metadata(&lang_dir) {
                 Ok(m) => m,
+                Err(e) if is_user_root => return Err(refuse(&lang_dir, &e)),
                 Err(e) => {
                     tracing::warn!(
                         path = %lang_dir.display(),
@@ -208,21 +386,30 @@ pub fn load_rules(
                 }
             };
             if lang_meta.file_type().is_symlink() {
+                if is_user_root {
+                    return Err(refuse(
+                        &lang_dir,
+                        &"it is a symlink, and user rules are read only from real directories (#120)",
+                    ));
+                }
                 tracing::warn!(
                     path = %lang_dir.display(),
                     "ast-grep: skipping symlinked lang directory"
                 );
                 continue;
             }
+            // A plain file beside the language dirs (README, .DS_Store) is
+            // not a rule and is ignored under every root.
             if !lang_meta.file_type().is_dir() {
                 continue;
             }
-            let Ok(rule_entries) = std::fs::read_dir(&lang_dir) else {
-                continue;
+            let rule_entries = match dir_entries(&lang_dir, is_user_root) {
+                Ok(entries) => entries,
+                Err(e) if is_user_root => return Err(refuse(&lang_dir, &e)),
+                Err(_) => continue,
             };
             let mut rule_files: Vec<_> = rule_entries
-                .flatten()
-                .map(|e| e.path())
+                .into_iter()
                 .filter(|p| {
                     p.extension()
                         .and_then(|e| e.to_str())
@@ -235,6 +422,7 @@ pub fn load_rules(
             for rule_path in rule_files {
                 let yaml = match read_rule_file(&rule_path) {
                     Ok(y) => y,
+                    Err(e) if is_user_root => return Err(refuse(&rule_path, &e)),
                     Err(e) => {
                         tracing::warn!(
                             path = %rule_path.display(),
@@ -244,17 +432,42 @@ pub fn load_rules(
                         continue;
                     }
                 };
-                let meta = parse_rule_metadata(&yaml);
-                match from_yaml_string::<SupportLang>(&yaml, &globals) {
+                // Each document's rule and metadata come from one parse and
+                // stay paired through the dedupe below (Codex on #779). #758
+                // (CodeRabbit on #779): under the user root an invalid
+                // metadata block is an error; defaulting it loaded the rule
+                // without the judge requirement it asked for.
+                match parse_rule_documents(&yaml, &globals, is_user_root) {
                     Ok(parsed) => {
-                        for rule in parsed {
+                        for (rule, meta) in parsed {
                             // #145: dedupe by rule id across bundled+user trees.
                             // Bundled rules are scanned first (`[&bundled_dir, &user_dir]`),
                             // so a user rule colliding with a bundled id is dropped here
                             // and a structured warning surfaces the shadow attempt. This
                             // prevents both silent-shadow bugs and double-fire on every
                             // match (one finding per duplicate rule).
-                            if !seen_ids.insert((rule.language, rule.id.clone())) {
+                            let key = (rule.language, rule.id.clone());
+                            // #758: two user rules with one id is an error;
+                            // only one of them could ever run.
+                            if is_user_root && !user_ids.insert(key.clone()) {
+                                return Err(refuse(
+                                    &rule_path,
+                                    &format!(
+                                        "rule id `{}` is used by another user rule for {}; \
+                                         give one of them a different id",
+                                        rule.id,
+                                        lang_name(&rule.language)
+                                    ),
+                                ));
+                            }
+                            if !seen_ids.insert(key) {
+                                // #758: a user copy of a bundled or project
+                                // rule keeps the #145 outcome, but is said
+                                // out loud: a tracing::warn is hidden.
+                                if is_user_root {
+                                    note_shadowed_user_rule(&rule_path, &rule.id);
+                                    continue;
+                                }
                                 tracing::warn!(
                                     rule_id = %rule.id,
                                     language = ?rule.language,
@@ -265,11 +478,20 @@ pub fn load_rules(
                             }
                             let meta_key =
                                 format!("ast-grep:{}/{}", lang_name(&rule.language), rule.id);
-                            metadata_map.insert(meta_key, meta.clone());
+                            metadata_map.insert(meta_key, meta);
                             rules.push(rule);
                         }
                     }
-                    Err(e) => {
+                    Err(RuleFileError::Metadata(e)) => {
+                        return Err(refuse(
+                            &rule_path,
+                            &format!("its metadata block is invalid: {e}"),
+                        ));
+                    }
+                    Err(RuleFileError::Rule(e)) if is_user_root => {
+                        return Err(refuse(&rule_path, &format!("the rule does not parse: {e}")));
+                    }
+                    Err(RuleFileError::Rule(e)) => {
                         eprintln!(
                             "ast-grep: skipping malformed rule {}: {}",
                             rule_path.display(),
@@ -282,7 +504,7 @@ pub fn load_rules(
     }
 
     rules.sort_by(|a, b| a.id.cmp(&b.id));
-    (rules, metadata_map)
+    Ok((rules, metadata_map))
 }
 
 /// Returns the set of ast-grep languages compatible with a file extension.
@@ -414,10 +636,59 @@ mod tests {
         home: &Path,
     ) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
         let user = home.join(".quorum").join("rules");
-        load_rules(project_dir, Some(&user))
+        load_rules(project_dir, Some(&user)).expect("load_rules in a test")
+    }
+
+    /// The error `load_rules` returns for `user_root`, which must name it.
+    fn user_rules_error(project_dir: &Path, user_root: &Path) -> String {
+        let Err(e) = load_rules(project_dir, Some(user_root)) else {
+            panic!("load_rules must fail for {}", user_root.display());
+        };
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains(&user_root.display().to_string()),
+            "the error must name the user rules path; got: {msg}"
+        );
+        msg
     }
 
     use super::*;
+    use ast_grep_config::from_yaml_string;
+
+    /// The metadata of the single rule in `yaml`, parsed strictly.
+    fn metadata_of(yaml: &str) -> RuleMetadata {
+        let Ok(mut docs) = parse_rule_documents(yaml, &GlobalRules::default(), true) else {
+            panic!("the rule and its metadata must parse");
+        };
+        assert_eq!(docs.len(), 1);
+        docs.remove(0).1
+    }
+
+    /// #758: only NotFound on the user rules root means "no user rules".
+    /// A root under a regular file fails `symlink_metadata` with ENOTDIR,
+    /// which used to drop every user rule with no signal.
+    #[test]
+    fn user_rules_root_stat_error_other_than_not_found_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let root = file.join("rules");
+
+        let Err(err) = load_rules(tmp.path(), Some(&root)) else {
+            panic!("an unreadable user rules root must be an error");
+        };
+        assert!(
+            err.to_string()
+                .contains("cannot read the user rules directory"),
+            "got: {err}"
+        );
+
+        let missing = tmp.path().join("no-such-rules");
+        assert!(
+            load_rules(tmp.path(), Some(&missing)).is_ok(),
+            "a missing user rules root loads no user rules"
+        );
+    }
 
     /// The silent-failure candidates of #759/#760. Recall rules: the judge
     /// decides whether a discarded error matters, so each is speculative.
@@ -664,6 +935,230 @@ rule:
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"good-rule"), "should keep good rule");
         assert!(!ids.contains(&"bad"), "should skip bad rule");
+    }
+
+    /// #758: under the user root a rule that does not parse is the user's
+    /// configuration failing, not something to skip.
+    #[test]
+    fn load_rules_refuses_malformed_user_rule() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(user_ts.join("bad.yml"), "not: valid: yaml: rule:").unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(err.contains("bad.yml"), "got: {err}");
+    }
+
+    fn ts_rule(id: &str, metadata: &str) -> String {
+        format!(
+            "id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+             rule:\n  pattern: eval($$$A)\n{metadata}"
+        )
+    }
+
+    /// CodeRabbit on #779: a user rule whose metadata block is invalid had
+    /// the whole block defaulted (precision high, judge skip), so it loaded
+    /// without the judge requirement it asked for. Under the user root that
+    /// is an error naming the file.
+    #[test]
+    fn load_rules_refuses_user_rule_with_invalid_metadata() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(
+            user_ts.join("odd.yml"),
+            ts_rule(
+                "odd-meta",
+                "metadata:\n  precision: nonsense\n  judge: required\n",
+            ),
+        )
+        .unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(
+            err.contains("odd.yml") && err.contains("metadata"),
+            "got: {err}"
+        );
+    }
+
+    /// Valid user metadata is applied; absent metadata keeps the defaults;
+    /// outside the user root an invalid block still defaults, as before.
+    #[test]
+    fn rule_metadata_is_applied_defaulted_or_lenient_by_root() {
+        let project = tempfile::tempdir().unwrap();
+        let project_ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&project_ts).unwrap();
+        std::fs::write(
+            project_ts.join("lenient.yml"),
+            ts_rule("project-odd", "metadata:\n  judge: sometimes\n"),
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(
+            user_ts.join("judged.yml"),
+            ts_rule(
+                "user-judged",
+                "metadata:\n  precision: speculative\n  judge: required\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(user_ts.join("plain.yml"), ts_rule("user-plain", "")).unwrap();
+
+        let Ok((_, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("valid and absent metadata must load");
+        };
+        let judged = &meta["ast-grep:typescript/user-judged"];
+        assert_eq!(judged.judge, JudgeRequirement::Required);
+        assert_eq!(judged.precision, PrecisionTier::Speculative);
+        let plain = &meta["ast-grep:typescript/user-plain"];
+        assert_eq!(plain.judge, JudgeRequirement::Skip);
+        assert_eq!(plain.precision, PrecisionTier::High);
+        let project_odd = &meta["ast-grep:typescript/project-odd"];
+        assert_eq!(project_odd.judge, JudgeRequirement::Skip);
+    }
+
+    /// Codex on #779: rules are built by ast-grep's own deserializer, so its
+    /// scalar coercion is unchanged. Going through `serde_yaml::Value` first
+    /// rejected an unquoted numeric id (`id: 123`), which ast-grep reads as
+    /// the string "123": project rules were skipped, user rules exited 3.
+    #[test]
+    fn a_numeric_rule_id_loads_as_ast_grep_reads_it() {
+        let rule = |id: &str| {
+            format!(
+                "id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\nmetadata:\n  skip_test_files: true\n"
+            )
+        };
+        let project = tempfile::tempdir().unwrap();
+        let project_ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&project_ts).unwrap();
+        std::fs::write(project_ts.join("num.yml"), rule("123")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(user_ts.join("num.yml"), rule("456")).unwrap();
+
+        let Ok((rules, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("a numeric rule id must load, as it does in ast-grep");
+        };
+        for id in ["123", "456"] {
+            assert!(rules.iter().any(|r| r.id == id), "rule {id} must load");
+            assert!(
+                meta[&format!("ast-grep:typescript/{id}")].skip_test_files,
+                "rule {id} keeps its own metadata"
+            );
+        }
+    }
+
+    /// Codex on #779: with the same (language, id) twice in one file, the
+    /// first rule is kept (#145) but metadata parsed in a second pass and
+    /// joined back by key came from the last document, so the discarded
+    /// duplicate's `skip_test_files: true` silenced the rule that won. Each
+    /// document is parsed once into its (rule, metadata) pair.
+    #[test]
+    fn a_duplicate_rule_in_one_file_does_not_lend_its_metadata_to_the_winner() {
+        let project = tempfile::tempdir().unwrap();
+        let ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&ts).unwrap();
+        let first = ts_rule("twice-in-file", "");
+        let second = ts_rule("twice-in-file", "metadata:\n  skip_test_files: true\n");
+        std::fs::write(ts.join("dup.yml"), format!("{first}---\n{second}")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+
+        let (rules, meta) = load_with_home(project.path(), home.path());
+
+        assert_eq!(rules.iter().filter(|r| r.id == "twice-in-file").count(), 1);
+        assert!(
+            !meta["ast-grep:typescript/twice-in-file"].skip_test_files,
+            "the first document's rule won, so its (absent) metadata applies"
+        );
+        let findings = scan_file("eval(x);\n", "ts", &rules, &meta, "tests/a.test.ts");
+        assert!(
+            findings.iter().any(|f| f.title.contains("twice-in-file")),
+            "the winning rule still fires in test files"
+        );
+    }
+
+    /// Codex on #779: one id may name a rule per language (#145 dedupes by
+    /// language and id), so metadata keyed by id alone let the last document
+    /// overwrite the first, and both rules got it. Each keeps its own, under
+    /// the lenient (project) and strict (user) parsers alike.
+    #[test]
+    fn same_id_rules_in_two_languages_keep_their_own_metadata() {
+        let file = |id: &str| {
+            format!(
+                "id: {id}\nlanguage: JavaScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\n\
+                 ---\n\
+                 id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\nmetadata:\n  skip_test_files: true\n"
+            )
+        };
+        let project = tempfile::tempdir().unwrap();
+        let project_js = project.path().join("rules").join("javascript");
+        std::fs::create_dir_all(&project_js).unwrap();
+        std::fs::write(project_js.join("both.yml"), file("shared-proj")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_js = home.path().join("rules").join("javascript");
+        std::fs::create_dir_all(&user_js).unwrap();
+        std::fs::write(user_js.join("both.yml"), file("shared-user")).unwrap();
+
+        let Ok((_, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("same-id rules in two languages must load");
+        };
+        for id in ["shared-proj", "shared-user"] {
+            assert!(
+                !meta[&format!("ast-grep:javascript/{id}")].skip_test_files,
+                "{id}: the JavaScript rule has no metadata and must not get TypeScript's"
+            );
+            assert!(
+                meta[&format!("ast-grep:typescript/{id}")].skip_test_files,
+                "{id}: the TypeScript rule keeps its own metadata"
+            );
+        }
+    }
+
+    /// Codex on #779: a rule file may hold several rules separated by `---`
+    /// (ast-grep reads every document). Metadata was parsed as one document,
+    /// so such a user file failed with exit 3 even with no metadata at all.
+    /// Each document's metadata belongs to its own rule.
+    #[test]
+    fn a_multi_document_user_rule_file_loads_each_rule_with_its_own_metadata() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        let first = ts_rule("multi-eval", "metadata:\n  judge: required\n");
+        let second = "id: multi-alert\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                      rule:\n  pattern: alert($$$A)\n";
+        std::fs::write(user_ts.join("two.yml"), format!("{first}---\n{second}")).unwrap();
+
+        let Ok((rules, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("a multi-document user rule file must load");
+        };
+        assert_eq!(
+            meta["ast-grep:typescript/multi-eval"].judge,
+            JudgeRequirement::Required,
+            "the first document's metadata belongs to the first rule"
+        );
+        assert_eq!(
+            meta["ast-grep:typescript/multi-alert"].judge,
+            JudgeRequirement::Skip,
+            "the second rule has no metadata of its own"
+        );
+        let findings = scan_file("eval(x);\nalert(y);\n", "ts", &rules, &meta, "src/a.ts");
+        for id in ["multi-eval", "multi-alert"] {
+            assert!(
+                findings.iter().any(|f| f.title.contains(id)),
+                "{id} must fire; got {:?}",
+                findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -1682,23 +2177,15 @@ rule:
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_lang_directory() {
+    fn load_rules_refuses_symlinked_user_lang_directory() {
         // Adversarial: ~/.quorum/rules is a regular directory, but
         // ~/.quorum/rules/<lang> is a symlink to an arbitrary tree.
-        // Per-lang-dir symlink_metadata gate must reject.
+        // Per-lang-dir symlink_metadata gate must reject; #758: loudly.
         use std::os::unix::fs::symlink;
         use tempfile::tempdir;
 
         let project = tempdir().expect("project tempdir");
         let home = tempdir().expect("home tempdir");
-
-        // Bundled-side control.
-        let bundled_lang = project.path().join("rules").join("python");
-        std::fs::create_dir_all(&bundled_lang).unwrap();
-        std::fs::write(
-            bundled_lang.join("safe.yml"),
-            "id: safe-rule\nmessage: safe\nseverity: warning\nlanguage: python\nrule:\n  pattern: print($X)\n",
-        ).unwrap();
 
         // Adversarial: lang dir is a symlink.
         let user_rules = home.path().join(".quorum").join("rules");
@@ -1711,21 +2198,17 @@ rule:
         ).unwrap();
         symlink(&evil_target, user_rules.join("python")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
+        let err = user_rules_error(project.path(), &user_rules);
         assert!(
-            ids.contains(&"safe-rule".to_string()),
-            "bundled rule should still load"
-        );
-        assert!(
-            !ids.contains(&"evil-langlink".to_string()),
-            "rule loaded from symlinked lang directory must be rejected; ids={ids:?}"
+            err.contains(&user_rules.join("python").display().to_string())
+                && err.contains("is a symlink"),
+            "got: {err}"
         );
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_rule_file() {
+    fn load_rules_refuses_symlinked_user_rule_file() {
         // Adversarial: rules tree + lang dir are real, but a single rule
         // file inside is a symlink to content outside the rules tree.
         // O_NOFOLLOW open must reject (raw_os_error == ELOOP).
@@ -1752,21 +2235,14 @@ rule:
         ).unwrap();
         symlink(&outside, user_python.join("smuggled.yml")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"real-rule".to_string()),
-            "real rule should load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"smuggled-rule".to_string()),
-            "symlinked rule file must be rejected (O_NOFOLLOW); ids={ids:?}"
-        );
+        // O_NOFOLLOW rejects it; #758: the rejection fails the load.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        assert!(err.contains("smuggled.yml"), "got: {err}");
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_non_regular_rule_file() {
+    fn load_rules_refuses_non_regular_user_rule_file() {
         // Adversarial: a Unix socket file at the rule path. open() with
         // O_NOFOLLOW + O_NONBLOCK succeeds (sockets are not symlinks and
         // O_NONBLOCK prevents the open from hanging on FIFOs/devices) —
@@ -1798,22 +2274,18 @@ rule:
         let _listener = UnixListener::bind(&socket_path).expect("bind unix socket");
 
         // load_rules must complete (no hang on open) AND not load any
-        // rule from the socket file.
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"real-rule".to_string()),
-            "real rule should still load"
-        );
-        // No assertion on rule count — the socket has no rule id to check
-        // against by name. The PRIMARY assertion is that load_rules
-        // RETURNS within the test timeout, demonstrating no FIFO-class
-        // hang. cargo test will kill the test on hang.
+        // rule from the socket file; #758: it refuses, naming the file. The
+        // other assertion is that load_rules RETURNS within the test
+        // timeout, demonstrating no FIFO-class hang.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        // The reason varies by platform: macOS fails the open itself
+        // (EOPNOTSUPP), Linux opens it and the is_file() check rejects it.
+        assert!(err.contains("evil.yml"), "got: {err}");
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_oversized_rule_file() {
+    fn load_rules_refuses_oversized_user_rule_file() {
         // Adversarial: a 2 MiB YAML file that PARSES (block scalar with
         // x...x padding). If the size cap is removed, this loads as a real
         // rule. With the cap, read_rule_file rejects it before parse and
@@ -1840,28 +2312,24 @@ rule:
         let oversized = format!("{prefix}  {padding}\n");
         std::fs::write(user_python.join("oversized.yml"), oversized).unwrap();
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
+        // The size cap rejects it before parse; #758: the rejection fails
+        // the load rather than dropping the rule behind a tracing::warn.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
         assert!(
-            ids.contains(&"small-rule".to_string()),
-            "small rule should load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"oversized-rule".to_string()),
-            "rule file >1 MiB must be skipped; ids={ids:?}"
+            err.contains("oversized.yml") && err.contains("exceeds cap"),
+            "got: {err}"
         );
     }
 
     // ── #145: duplicate rule IDs across bundled+user dirs ──
 
     #[test]
-    fn load_rules_deduplicates_user_overriding_bundled_id() {
+    fn load_rules_keeps_the_bundled_rule_when_a_user_rule_reuses_its_id() {
         // Adversarial: a user rule shares its `id` with a bundled rule.
-        // Today the loader silently emits both — `scan_file` then double-fires
-        // on every match (one finding per duplicate rule). The bug is silent
-        // shadowing / duplication. Expected behavior: the first-seen rule
-        // wins, the duplicate is skipped with a structured warning, and the
-        // returned set has at most one rule per id.
+        // Before #145 the loader emitted both and `scan_file` double-fired.
+        // #145: the first-seen rule wins and the user's copy is skipped.
+        // #758 keeps that (a user who copied a bundled rule must not start
+        // failing every review) but says so on stderr, once per file.
         let project = tempfile::tempdir().unwrap();
         let bundled_ts = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&bundled_ts).unwrap();
@@ -1887,19 +2355,59 @@ rule:
         std::fs::write(user_ts.join("shared.yml"), user_yaml).unwrap();
 
         let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let count = rules.iter().filter(|r| r.id == "shared-id").count();
-        assert_eq!(
-            count,
-            1,
-            "duplicate rule id `shared-id` must be deduplicated; found {count} copies in {:?}",
-            rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        let kept: Vec<_> = rules.iter().filter(|r| r.id == "shared-id").collect();
+        assert_eq!(kept.len(), 1, "duplicate rule id must be deduplicated");
+        assert!(
+            matches!(kept[0].severity, AstSeverity::Warning),
+            "the first-seen (bundled) rule wins, not the user copy"
         );
+    }
+
+    /// #758: two user rules with one id is the user's configuration
+    /// contradicting itself; only one could ever run.
+    #[test]
+    fn load_rules_refuses_a_duplicate_id_within_the_user_root() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        let yaml = "id: twice\nlanguage: TypeScript\nseverity: warning\nmessage: m\nrule:\n  pattern: eval($$$A)\n";
+        std::fs::write(user_ts.join("a.yml"), yaml).unwrap();
+        std::fs::write(user_ts.join("b.yml"), yaml).unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(err.contains("b.yml") && err.contains("twice"), "got: {err}");
+    }
+
+    /// Quorum review of #758: when the project's `rules/` and the user rules
+    /// root are the same directory (QUORUM_HOME pointed at the project), its
+    /// rules were loaded twice and the second pass rejected every one of them
+    /// as a duplicate within the user root. A root already loaded is skipped.
+    #[test]
+    fn load_rules_loads_a_directory_shared_by_project_and_user_roots_once() {
+        let project = tempfile::tempdir().unwrap();
+        let ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&ts).unwrap();
+        std::fs::write(
+            ts.join("one.yml"),
+            "id: shared-root\nlanguage: TypeScript\nseverity: warning\nmessage: m\nrule:\n  pattern: eval($$$A)\n",
+        )
+        .unwrap();
+
+        // The same directory, spelled differently.
+        let user_root = project.path().join(".").join("rules");
+        let Ok((rules, _)) = load_rules(project.path(), Some(&user_root)) else {
+            panic!("a root shared by project and user must load");
+        };
+        assert_eq!(rules.iter().filter(|r| r.id == "shared-root").count(), 1);
     }
 
     #[test]
     fn load_rules_no_double_fire_on_duplicate_rule_id() {
         // Behavioral consequence of dedup: scan_file must produce exactly one
         // finding per match site, not N where N = number of rule copies.
+        // Both copies sit outside the user root, where a duplicate is still
+        // skipped (a user duplicate is an error, see above).
         let project = tempfile::tempdir().unwrap();
         let bundled_ts = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&bundled_ts).unwrap();
@@ -1911,12 +2419,9 @@ rule:
   pattern: eval($$$ARGS)
 "#;
         std::fs::write(bundled_ts.join("a.yml"), yaml).unwrap();
+        std::fs::write(bundled_ts.join("b.yml"), yaml).unwrap();
 
         let home = tempfile::tempdir().unwrap();
-        let user_ts = home.path().join(".quorum").join("rules").join("typescript");
-        std::fs::create_dir_all(&user_ts).unwrap();
-        std::fs::write(user_ts.join("b.yml"), yaml).unwrap();
-
         let (rules, metadata) = load_with_home(project.path(), home.path());
         let findings = scan_file("eval('x');", "ts", &rules, &metadata, "src/lib.rs");
         let dup_findings = findings
@@ -1965,24 +2470,18 @@ rule:
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_top_level_rules_dir() {
+    fn load_rules_refuses_symlinked_user_rules_root() {
         // Adversarial: ~/.quorum/rules itself is a symlink to /etc/. The
         // top-level rules-root check must reject the whole tree before
         // descending — without it, every subsequent guard is moot.
         // (Codex review of #120 plan flagged this gap.)
+        // #758: refused out loud. It used to be skipped behind a
+        // tracing::warn, which dropped every user rule with no signal.
         use std::os::unix::fs::symlink;
         use tempfile::tempdir;
 
         let project = tempdir().expect("project tempdir");
         let home = tempdir().expect("home tempdir");
-
-        // Bundled-side control: a real rule the loader must still find.
-        let bundled_lang = project.path().join("rules").join("python");
-        std::fs::create_dir_all(&bundled_lang).unwrap();
-        std::fs::write(
-            bundled_lang.join("safe.yml"),
-            "id: safe-rule\nmessage: safe\nseverity: warning\nlanguage: python\nrule:\n  pattern: print($X)\n",
-        ).unwrap();
 
         // Adversarial: ~/.quorum/rules is itself a symlink pointing at a
         // fully populated rules tree elsewhere. The loader must NOT descend.
@@ -1997,16 +2496,21 @@ rule:
         std::fs::create_dir_all(&user_quorum).unwrap();
         symlink(&evil_root, user_quorum.join("rules")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"safe-rule".to_string()),
-            "bundled rule should still load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"evil-toplevel".to_string()),
-            "rule loaded via symlinked top-level ~/.quorum/rules must be rejected; ids={ids:?}"
-        );
+        let err = user_rules_error(project.path(), &user_quorum.join("rules"));
+        assert!(err.contains("is a symlink"), "got: {err}");
+    }
+
+    /// #758: a regular file where the user rules directory should be was
+    /// skipped silently.
+    #[test]
+    fn load_rules_refuses_user_rules_root_that_is_a_file() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("rules");
+        std::fs::write(&root, "not a directory").unwrap();
+
+        let err = user_rules_error(project.path(), &root);
+        assert!(err.contains("is not a directory"), "got: {err}");
     }
 
     // ── Rule metadata parsing tests ──
@@ -2024,7 +2528,7 @@ metadata:
   precision: speculative
   judge: required
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = metadata_of(yaml);
         assert_eq!(meta.precision, PrecisionTier::Speculative);
         assert_eq!(meta.judge, JudgeRequirement::Required);
     }
@@ -2039,7 +2543,7 @@ message: "test"
 rule:
   pattern: "eval($X)"
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = metadata_of(yaml);
         assert_eq!(meta.precision, PrecisionTier::High);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }
@@ -2056,7 +2560,7 @@ rule:
 metadata:
   precision: medium
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = metadata_of(yaml);
         assert_eq!(meta.precision, PrecisionTier::Medium);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }

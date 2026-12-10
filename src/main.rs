@@ -135,14 +135,24 @@ fn resolved_state_dir() -> std::path::PathBuf {
 }
 
 /// Opportunistically re-link feedback entries that have `finding_id: None`
-/// against review metadata. Runs silently — no output, swallows errors.
-/// Called alongside `drain_agent_inbox` so linkage improves automatically.
+/// against review metadata. Called alongside `drain_agent_inbox` so linkage
+/// improves automatically.
+///
+/// Best-effort: a failure does not stop the command that triggered it, but
+/// it is announced on stderr as a warning with the way out (#758), and
+/// feedback.jsonl is left as it was. Success is quiet.
 fn backfill_linkage_opportunistic() {
     let home = quorum_dir();
-    let report = backfill_linkage_inner(&home);
-    let linked = report.newly_linked;
-    if linked > 0 {
-        tracing::info!(linked, "auto-backfilled feedback finding_id linkage");
+    match backfill_linkage_inner(&home) {
+        Ok(report) if report.newly_linked > 0 => {
+            let linked = report.newly_linked;
+            tracing::info!(linked, "auto-backfilled feedback finding_id linkage");
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "Warning: could not link earlier verdicts: {e:#}; run `quorum backfill-linkage` \
+             to retry."
+        ),
     }
 }
 
@@ -433,7 +443,15 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or_else(|_| std::path::PathBuf::from("."));
                         // #716: the same user rules root `review` loads.
                         let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
-                        let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
+                        // #758: unreadable user rules fail the command.
+                        let (_, meta) = match quorum::ast_grep::load_rules(&cwd, Some(&user_rules))
+                        {
+                            Ok(loaded) => loaded,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(3);
+                            }
+                        };
                         meta.keys()
                             .filter_map(|k| k.rsplit('/').next())
                             .map(String::from)
@@ -4828,7 +4846,17 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     // the local daemon on 127.0.0.1, which never redirects, and it carries no
     // credential. Reviewed with the other four clients; left on the default
     // rather than overlooked.
-    let client = match reqwest::blocking::Client::builder().no_proxy().build() {
+    //
+    // Timeout: QUORUM_HTTP_TIMEOUT when set, else reqwest's blocking default
+    // (30 s). The blocking client has one timeout, which bounds the request
+    // and every body read, so a daemon that stalls mid-body cannot hang the
+    // client (#779). There is no separate per-read setting to map
+    // QUORUM_HTTP_READ_TIMEOUT to.
+    let mut builder = reqwest::blocking::Client::builder().no_proxy();
+    if let Some(timeout) = llm_client::HttpTimeouts::total_override_from_env() {
+        builder = builder.timeout(timeout);
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(e) => {
             eprintln!("Error: Could not create daemon HTTP client: {}", e);
@@ -4918,7 +4946,30 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             }
             Ok(resp) => {
                 had_errors = true;
-                eprintln!("Error: Daemon returned {}", resp.status());
+                // #758: the daemon's error body carries the reason (for
+                // example an unreadable feedback store). The status alone
+                // left the user with nothing to act on.
+                let status = resp.status();
+                // Bounded: only the first 500 characters are shown, so a
+                // large or endless body must not be read into memory.
+                let mut body = Vec::new();
+                let reason = match std::io::Read::read_to_end(
+                    &mut std::io::Read::take(resp, 8 * 1024),
+                    &mut body,
+                ) {
+                    Ok(_) => String::from_utf8_lossy(&body).into_owned(),
+                    Err(e) => format!("(could not read the response body: {e})"),
+                };
+                let reason = reason.trim();
+                if reason.is_empty() {
+                    eprintln!("Error: Daemon returned {status}");
+                } else {
+                    eprintln!(
+                        "Error: Daemon returned {status} for {}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(reason, 500)
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("Error: Failed to connect to daemon: {}", e);
@@ -5275,6 +5326,23 @@ mod daemon_review_tests {
     }
 }
 
+/// The finding id and attribution a `quorum feedback` verdict links to, via
+/// [`review_log::ReviewLog::open_for_feedback`] and
+/// [`review_log::ReviewLog::link_verdict`] (#758).
+fn link_feedback_verdict(
+    quorum_home: &std::path::Path,
+    finding_id: Option<String>,
+    file: &str,
+    finding: &str,
+) -> anyhow::Result<(Option<String>, Option<review_log::FindingAttribution>)> {
+    review_log::ReviewLog::open_for_feedback(quorum_home)?.link_verdict(finding_id, file, finding)
+}
+
+/// What `quorum feedback` prints when linking failed; nothing was recorded.
+fn verdict_not_recorded(e: &anyhow::Error) -> String {
+    format!("Error: {e:#}\nThe verdict was not recorded.")
+}
+
 /// Core feedback logic -- testable with custom feedback path.
 /// `json`: explicit `--json` flag (when true, force JSON output even on a TTY).
 #[allow(clippy::too_many_arguments)]
@@ -5336,20 +5404,16 @@ fn run_feedback_inner(
     // in_diff, category); a flag still wins, since the person recording may
     // know better, but the default is what the review recorded rather than
     // nothing.
-    let (finding_id, attribution) = {
-        let resolved = (|| {
-            let quorum_home = quorum_home?;
-            let handle = crate::storage::initialize(quorum_home).ok()?;
-            let log = review_log::ReviewLog::with_storage(handle);
-            let fid = finding_id_override
-                .clone()
-                .or_else(|| log.resolve_finding_id(file, finding));
-            let attr = fid.as_deref().and_then(|f| log.attribution_for(f));
-            Some((fid, attr))
-        })();
-        match resolved {
-            Some(pair) => pair,
-            None => (finding_id_override, None),
+    // #758: a review log that cannot be opened or read fails the command.
+    // Both used to read as "no match", so the verdict was recorded unlinked
+    // and nothing said why. Only a lookup that ran and found nothing is None.
+    let (finding_id, attribution) = match quorum_home {
+        None => (finding_id_override, None),
+        Some(quorum_home) => {
+            match link_feedback_verdict(quorum_home, finding_id_override, file, finding) {
+                Ok(linked) => linked,
+                Err(e) => return (3, verdict_not_recorded(&e)),
+            }
         }
     };
     let attribution = attribution.unwrap_or_default();
@@ -5651,12 +5715,18 @@ fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
         };
         // Explicit --finding-id bypasses auto-resolve; otherwise fall back
         // to auto-resolution from the review log.
-        let finding_id = opts.finding_id.clone().or_else(|| {
-            let quorum_home = quorum_dir();
-            let handle = crate::storage::initialize(&quorum_home).ok()?;
-            let log = review_log::ReviewLog::with_storage(handle);
-            log.resolve_finding_id(&opts.file, &opts.finding)
-        });
+        // #758: a lookup that failed is an error, not "no match".
+        // The External path records no attribution, so only the id is kept.
+        let finding_id = match opts.finding_id.clone() {
+            Some(fid) => Some(fid),
+            None => match link_feedback_verdict(&quorum_dir(), None, &opts.file, &opts.finding) {
+                Ok((fid, _)) => fid,
+                Err(e) => {
+                    eprintln!("{}", verdict_not_recorded(&e));
+                    return 3;
+                }
+            },
+        };
         let input = feedback::ExternalVerdictInput {
             file_path: opts.file.clone(),
             finding_title: opts.finding.clone(),
@@ -5957,11 +6027,22 @@ pub struct BackfillReport {
 /// atomically rewrite `feedback.jsonl`, preserving every input line.
 ///
 /// See [`BackfillReport`] for what is counted and why.
-fn backfill_linkage_inner(quorum_home: &std::path::Path) -> BackfillReport {
+fn backfill_linkage_inner(quorum_home: &std::path::Path) -> anyhow::Result<BackfillReport> {
     backfill_linkage_with_options(quorum_home, false)
 }
 
-fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -> BackfillReport {
+/// # Errors
+///
+/// Anything that stops the backfill, before or during the rewrite (#758):
+/// the review log or the lock cannot be opened, feedback.jsonl cannot be
+/// read, a lookup fails, or the rewrite cannot be written. feedback.jsonl
+/// is left as it was. A lock held by another process and a missing
+/// feedback.jsonl are not errors: there is nothing to do.
+fn backfill_linkage_with_options(
+    quorum_home: &std::path::Path,
+    dry_run: bool,
+) -> anyhow::Result<BackfillReport> {
+    use anyhow::Context;
     use fs2::FileExt;
 
     let feedback_path = quorum_home.join("feedback.jsonl");
@@ -5970,38 +6051,45 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
         ..Default::default()
     };
 
-    let conn = match quorum::storage::initialize(quorum_home) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("error: cannot open review storage: {e}");
-            return report;
-        }
-    };
-    let log = review_log::ReviewLog::with_storage(conn);
+    // No feedback file yet (a fresh install, possibly with no state dir) is
+    // nothing to link. Checked before the lock, which cannot be created in a
+    // directory that does not exist (Codex on #779).
+    if !feedback_path
+        .try_exists()
+        .with_context(|| format!("cannot check {}", feedback_path.display()))?
+    {
+        return Ok(report);
+    }
 
     // #494: lock the sidecar, never the data file. The rewrite renames a
     // replacement over `feedback_path`, and an advisory lock held on the old
     // inode does not protect the path afterwards.
     let lock_path = quorum::file_util::sidecar_lock_path(&feedback_path);
-    let lock_file = match std::fs::OpenOptions::new()
+    let lock_file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(_) => return report,
-    };
-    if lock_file.try_lock_exclusive().is_err() {
-        return report;
+        .with_context(|| format!("cannot open the feedback lock {}", lock_path.display()))?;
+    if let Err(e) = lock_file.try_lock_exclusive() {
+        // Another process holds it: that one is doing the work. Any other
+        // lock failure must surface, as in `rewrite_traces_preserving_lines`.
+        if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return Ok(report);
+        }
+        return Err(e).with_context(|| format!("cannot lock {}", lock_path.display()));
     }
 
     let content = match std::fs::read_to_string(&feedback_path) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let _ = lock_file.unlock();
-            return report;
+            return Ok(report);
+        }
+        Err(e) => {
+            let _ = lock_file.unlock();
+            return Err(e).with_context(|| format!("cannot read {}", feedback_path.display()));
         }
     };
 
@@ -6047,40 +6135,56 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
     let parsed_total = rows.iter().filter(|r| matches!(r, Row::Parsed(_))).count();
     report.candidates = parsed_total - already_linked;
 
+    // Nothing to link: the review log is not needed, so its state cannot
+    // fail the run (quorum review of #758).
+    if report.candidates == 0 {
+        report.rows_out = report.rows_in;
+        let _ = lock_file.unlock();
+        return Ok(report);
+    }
+    let log = match review_log::ReviewLog::open_for_feedback(quorum_home) {
+        Ok(log) => log,
+        Err(e) => {
+            let _ = lock_file.unlock();
+            return Err(e);
+        }
+    };
+
     for row in &mut rows {
         let Row::Parsed(entry) = row else { continue };
         if entry.finding_id.is_some() {
             continue;
         }
-        if let Some(fid) = log.resolve_finding_id(&entry.file_path, &entry.finding_title) {
-            entry.finding_id = Some(fid);
-            report.newly_linked += 1;
+        // #758: a lookup that failed is not "no match". Stop before the
+        // rewrite rather than leave the rest of the file half-linked.
+        match log.resolve_finding_id(&entry.file_path, &entry.finding_title) {
+            Ok(Some(fid)) => {
+                entry.finding_id = Some(fid);
+                report.newly_linked += 1;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = lock_file.unlock();
+                return Err(e.context("the finding id lookup in the review log failed"));
+            }
         }
     }
-    let newly_linked = report.newly_linked;
-    let candidates = report.candidates;
-
-    if dry_run {
+    if dry_run || report.newly_linked == 0 {
         report.rows_out = report.rows_in;
         let _ = lock_file.unlock();
-        return report;
+        return Ok(report);
     }
 
-    if newly_linked > 0 {
+    // The rewrite runs under the lock; the lock is released either way.
+    let rewrite = || -> anyhow::Result<usize> {
         let tmp_path = feedback_path.with_extension("jsonl.tmp");
         let mut buf = String::new();
         let mut written = 0usize;
         for row in &rows {
             let line = match row {
-                Row::Parsed(e) => match serde_json::to_string(e) {
-                    Ok(l) => l,
-                    Err(e) => {
-                        eprintln!("error: failed to serialize feedback entry: {e}");
-                        let _ = lock_file.unlock();
-                        report.newly_linked = 0;
-                        return report;
-                    }
-                },
+                Row::Parsed(e) => {
+                    serde_json::to_string(e).context("cannot serialize a feedback entry")?
+                }
                 // #480: verbatim. A line we could not parse is still someone's
                 // verdict, and re-emitting it unchanged is the only safe move.
                 Row::Raw(raw) => raw.clone(),
@@ -6094,39 +6198,23 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
         // the loop is one line out per line in -- which is exactly why it is
         // an assertion: a future refactor that filters here would otherwise
         // drop rows as silently as the one this replaces.
-        if written != report.rows_in {
-            eprintln!(
-                "error: refusing to write {} row(s) when {} were read; \
-                 no changes made to {}",
-                written,
-                report.rows_in,
-                feedback_path.display()
-            );
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
+        anyhow::ensure!(
+            written == report.rows_in,
+            "refusing to write {written} row(s) when {} were read",
+            report.rows_in
+        );
 
-        if let Err(e) = std::fs::write(&tmp_path, &buf) {
-            eprintln!("error: failed to write {}: {e}", tmp_path.display());
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
-        if let Err(e) = std::fs::rename(&tmp_path, &feedback_path) {
-            eprintln!("error: failed to rename tmp to feedback.jsonl: {e}");
-            let _ = lock_file.unlock();
-            report.newly_linked = 0;
-            return report;
-        }
-        report.rows_out = written;
-    } else {
-        report.rows_out = report.rows_in;
-    }
-
+        std::fs::write(&tmp_path, &buf)
+            .with_context(|| format!("cannot write {}", tmp_path.display()))?;
+        std::fs::rename(&tmp_path, &feedback_path)
+            .with_context(|| format!("cannot rename {} over feedback.jsonl", tmp_path.display()))?;
+        Ok(written)
+    };
+    let written = rewrite();
     let _ = lock_file.unlock();
-    let _ = candidates;
-    report
+    report.rows_out =
+        written.with_context(|| format!("no changes made to {}", feedback_path.display()))?;
+    Ok(report)
 }
 
 /// CLI entry point for `quorum backfill-linkage`.
@@ -6150,7 +6238,13 @@ fn run_backfill_linkage(opts: cli::BackfillLinkageOpts) -> i32 {
         .count();
     drop(all_entries);
 
-    let report = backfill_linkage_with_options(&quorum_home, opts.dry_run);
+    let report = match backfill_linkage_with_options(&quorum_home, opts.dry_run) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!("Error: {e:#}\nfeedback.jsonl was not rewritten.");
+            return 3;
+        }
+    };
     let (newly_linked, candidates) = (report.newly_linked, report.candidates);
     if report.unparseable > 0 {
         eprintln!(
@@ -7787,7 +7881,7 @@ mod backfill_linkage_tests {
         )
         .unwrap();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 1, "the good row must still link");
 
         let after = std::fs::read_to_string(&fb_path).unwrap();
@@ -7814,7 +7908,7 @@ mod backfill_linkage_tests {
         let before = std::fs::read_to_string(&fb_path).unwrap();
         let before_lines: Vec<&str> = before.split('\n').collect();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 2, "both records still link");
         assert_eq!(
             report.rows_in, 3,
@@ -7846,7 +7940,7 @@ mod backfill_linkage_tests {
         std::fs::write(&fb_path, format!("{good}not json at all\n{good}")).unwrap();
 
         let before = std::fs::read_to_string(&fb_path).unwrap().lines().count();
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         let after = std::fs::read_to_string(&fb_path).unwrap().lines().count();
         assert_eq!(before, after, "row count must be preserved exactly");
         assert_eq!(report.rows_in, report.rows_out, "and reported as preserved");
@@ -7861,7 +7955,7 @@ mod backfill_linkage_tests {
         let fb_path = qhome.join("feedback.jsonl");
         let before = std::fs::read_to_string(&fb_path).unwrap();
 
-        let report = backfill_linkage_with_options(&qhome, true);
+        let report = backfill_linkage_with_options(&qhome, true).unwrap();
         assert_eq!(
             report.newly_linked, 1,
             "dry run still reports what it would do"
@@ -7904,7 +7998,7 @@ mod backfill_linkage_tests {
             .unwrap();
         sidecar.lock_exclusive().unwrap();
 
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(
             report.newly_linked, 0,
             "backfill must yield to a held sidecar lock; if it linked anyway \
@@ -7916,7 +8010,7 @@ mod backfill_linkage_tests {
 
         // And with the lock released it proceeds, so the assertion above is
         // about the lock rather than about the backfill being broken.
-        let report = backfill_linkage_inner(&qhome);
+        let report = backfill_linkage_inner(&qhome).unwrap();
         assert_eq!(report.newly_linked, 1);
     }
 
@@ -7924,7 +8018,7 @@ mod backfill_linkage_tests {
     fn backfill_linkage_links_matching_entries() {
         let (_dir, qhome) = setup_backfill_env();
 
-        let r = backfill_linkage_inner(&qhome);
+        let r = backfill_linkage_inner(&qhome).unwrap();
         let (newly_linked, candidates) = (r.newly_linked, r.candidates);
         assert_eq!(candidates, 1, "one unlinked entry");
         assert_eq!(newly_linked, 1, "should link the matching entry");
@@ -7945,16 +8039,34 @@ mod backfill_linkage_tests {
         let (_dir, qhome) = setup_backfill_env();
 
         // First run: links the entry.
-        let r1 = backfill_linkage_inner(&qhome);
+        let r1 = backfill_linkage_inner(&qhome).unwrap();
         let (linked1, cand1) = (r1.newly_linked, r1.candidates);
         assert_eq!(linked1, 1);
         assert_eq!(cand1, 1);
 
         // Second run: entry already linked, 0 newly linked.
-        let r2 = backfill_linkage_inner(&qhome);
+        let r2 = backfill_linkage_inner(&qhome).unwrap();
         let (linked2, cand2) = (r2.newly_linked, r2.candidates);
         assert_eq!(linked2, 0, "second run must link 0 — already done");
         assert_eq!(cand2, 0, "no unlinked candidates remain");
+    }
+
+    /// Quorum review of #758: with nothing to link, a review log that cannot
+    /// be opened is not the backfill's problem. Opening it first made every
+    /// `review` warn, and `backfill-linkage` exit 3, on a fresh state dir.
+    #[test]
+    fn backfill_with_no_unlinked_verdicts_does_not_open_the_review_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let qhome = dir.path().to_path_buf();
+        drop(quorum::storage::initialize(&qhome).unwrap());
+        rusqlite::Connection::open(qhome.join("quorum.db"))
+            .unwrap()
+            .pragma_update(None, "user_version", 9999)
+            .unwrap();
+
+        let report = backfill_linkage_inner(&qhome)
+            .expect("no feedback.jsonl means nothing to link, whatever the review log says");
+        assert_eq!(report.newly_linked, 0);
     }
 }
 

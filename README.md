@@ -350,7 +350,9 @@ QUORUM_ENSEMBLE_MODELS=gpt-5.4,claude       # for --ensemble mode
 CONTEXT7_API_KEY=...                         # enables framework doc injection
 
 # HTTP timeouts (v0.18.0+)
-QUORUM_HTTP_TIMEOUT=300        # total LLM request timeout, seconds (default 300)
+QUORUM_HTTP_TIMEOUT=300        # total LLM request timeout, seconds (default 300); also the
+                               # `review --daemon` client's timeout (default 30 when unset),
+                               # which bounds the request and each response-body read
 QUORUM_HTTP_READ_TIMEOUT=120   # idle/read timeout, seconds (default 120)
 
 # base_url validation (v0.18.0+)

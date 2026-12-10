@@ -173,17 +173,30 @@ impl HttpTimeouts {
 
     /// Pure form: same parse, no environment access (#497).
     pub(crate) fn from_values(total: Option<&str>, per_read: Option<&str>) -> Self {
-        fn parse(raw: Option<&str>, default_secs: u64) -> std::time::Duration {
-            raw.and_then(|s| s.trim().parse::<u64>().ok())
-                .filter(|&n| n > 0)
-                .map(std::time::Duration::from_secs)
-                .unwrap_or_else(|| std::time::Duration::from_secs(default_secs))
-        }
+        let parse = |raw: Option<&str>, default_secs: u64| {
+            parse_timeout_secs(raw).unwrap_or_else(|| std::time::Duration::from_secs(default_secs))
+        };
         Self {
             total: parse(total, DEFAULT_HTTP_TIMEOUT_SECS),
             per_read: parse(per_read, DEFAULT_HTTP_READ_TIMEOUT_SECS),
         }
     }
+
+    /// `QUORUM_HTTP_TIMEOUT` when it is set to a valid value, for clients
+    /// whose own default differs from the LLM client's (the `--daemon`
+    /// client keeps reqwest's blocking default when it is unset). Same parse
+    /// as [`Self::from_env`].
+    pub(crate) fn total_override_from_env() -> Option<std::time::Duration> {
+        parse_timeout_secs(std::env::var("QUORUM_HTTP_TIMEOUT").ok().as_deref())
+    }
+}
+
+/// A positive whole number of seconds; empty, missing, non-numeric or zero
+/// is `None` (see [`HttpTimeouts::from_env`] for why zero is rejected).
+fn parse_timeout_secs(raw: Option<&str>) -> Option<std::time::Duration> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .map(std::time::Duration::from_secs)
 }
 
 fn is_retriable(s: reqwest::StatusCode) -> bool {
