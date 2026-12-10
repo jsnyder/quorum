@@ -185,6 +185,7 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
         "yaml" | "yml" => Some(SupportLang::Yaml),
         "sh" | "bash" | "zsh" => Some(SupportLang::Bash),
         "tf" => Some(SupportLang::Hcl),
+        "go" => Some(SupportLang::Go),
         _ => None,
     }
 }
@@ -566,6 +567,7 @@ fn compatible_languages(ext: &str) -> Vec<SupportLang> {
         "yaml" | "yml" => vec![SupportLang::Yaml],
         "sh" | "bash" | "zsh" => vec![SupportLang::Bash],
         "tf" => vec![SupportLang::Hcl],
+        "go" => vec![SupportLang::Go],
         _ => vec![],
     }
 }
@@ -581,6 +583,7 @@ fn lang_name(lang: &SupportLang) -> &'static str {
         SupportLang::Bash => "bash",
         SupportLang::Yaml => "yaml",
         SupportLang::Hcl => "hcl",
+        SupportLang::Go => "go",
         _ => "unknown",
     }
 }
@@ -906,9 +909,17 @@ rule:
         assert_eq!(ext_to_language("tf"), Some(SupportLang::Hcl));
     }
 
+    /// #694: `.go` had no mapping, so all 18 bundled Go rules loaded and never
+    /// ran.
+    #[test]
+    fn ext_to_language_go() {
+        assert_eq!(ext_to_language("go"), Some(SupportLang::Go));
+        assert_eq!(compatible_languages("go"), vec![SupportLang::Go]);
+        assert_eq!(lang_name(&SupportLang::Go), "go");
+    }
+
     #[test]
     fn ext_to_language_unsupported() {
-        assert_eq!(ext_to_language("go"), None);
         assert_eq!(ext_to_language("c"), None);
         assert_eq!(ext_to_language(""), None);
     }
@@ -1702,11 +1713,10 @@ rule:
             if !lang_dir.is_dir() {
                 continue;
             }
-            let test_dir = lang_dir.join("tests");
-            if !test_dir.is_dir() {
-                continue;
-            }
             let lang_name = lang_dir.file_name().unwrap().to_str().unwrap();
+            // #694: an unknown directory used to `continue`, which skipped all
+            // of Go's fixtures while its rules never ran. A new language must
+            // be mapped here (and in `ext_to_language`) to pass.
             let ext = match lang_name {
                 "typescript" => "ts",
                 "javascript" => "js",
@@ -1715,8 +1725,16 @@ rule:
                 "yaml" => "yaml",
                 "bash" => "sh",
                 "hcl" => "tf",
-                _ => continue,
+                "go" => "go",
+                other => panic!(
+                    "rules/{other} has no file extension mapped in this test, so its \
+                     fixtures would never run; add it here and in ext_to_language"
+                ),
             };
+            let test_dir = lang_dir.join("tests");
+            if !test_dir.is_dir() {
+                continue;
+            }
 
             for fixture in std::fs::read_dir(&test_dir).unwrap() {
                 let fixture_path = fixture.unwrap().path();
@@ -1756,6 +1774,32 @@ rule:
             }
         }
         assert!(tested > 0, "should have tested at least one fixture");
+    }
+
+    /// #694 from the other side: a bundled rule whose language no reviewed
+    /// extension maps to loads and never runs. Every language with a bundled
+    /// rule must be in `compatible_languages` for some extension.
+    #[test]
+    fn every_bundled_rule_language_is_reachable_from_an_extension() {
+        const EXTS: &[&str] = &[
+            "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "yaml", "yml", "sh", "bash", "zsh",
+            "tf", "go",
+        ];
+        let empty_project = tempfile::tempdir().unwrap();
+        let (rules, _) = load_rules(empty_project.path(), None).unwrap();
+        let unreachable: Vec<String> = rules
+            .iter()
+            .filter(|r| {
+                !EXTS
+                    .iter()
+                    .any(|e| compatible_languages(e).contains(&r.language))
+            })
+            .map(|r| format!("{:?}/{}", r.language, r.id))
+            .collect();
+        assert!(
+            unreachable.is_empty(),
+            "bundled rules no extension reaches: {unreachable:?}"
+        );
     }
 
     /// The parity test above only proves a fixture fires its rule *somewhere*,
