@@ -1669,6 +1669,24 @@ fn settle_file_findings(
     sup.suppressed
 }
 
+/// What `--deep` sends for a file: its diff view and the view's metadata
+/// under `--diff-file` (#767), else the plain source.
+fn deep_input<'a>(
+    view: Option<&'a quorum::focus::FocusedView>,
+    source: &'a str,
+) -> (&'a str, Option<quorum::skill_prompt_defense::ViewMeta>) {
+    match view {
+        Some(v) => (
+            v.text.as_str(),
+            Some(quorum::skill_prompt_defense::ViewMeta {
+                regions: v.regions,
+                kind: v.kind,
+            }),
+        ),
+        None => (source, None),
+    }
+}
+
 /// A deep review's findings as a file result: `agent_loop` returns bare
 /// findings with no usage and, until #639, no `in_diff` stamp.
 fn deep_file_result(
@@ -1733,96 +1751,71 @@ fn changed_function_ranges(
 /// file or deletion-only, the whole file goes numbered with its hunks (or a
 /// new-file note) after it (#762). Without a diff, or when the diff never
 /// mentions this file, the raw file goes as before.
-#[allow(clippy::too_many_arguments)]
 fn build_review_file(
-    file_path: &std::path::Path,
     file_str: &str,
     file_sha: String,
     source: &str,
-    lang: Option<parser::Language>,
-    parse_cache: &cache::ParseCache,
-    parsed_diff: Option<&diff::ParsedDiff>,
-    diff_ranges: Option<&hydration::DiffRanges>,
+    view: Option<quorum::focus::FocusedView>,
     context: Option<String>,
 ) -> quorum::skill_executor::ReviewFile {
     use quorum::skill_executor::{FocusMeta, ReviewFile};
-    let whole = |sha: String| {
-        let mut f = ReviewFile::whole(file_str.to_owned(), sha, source.to_owned());
-        f.context = context.clone();
-        f
+    let Some(view) = view else {
+        let mut f = ReviewFile::whole(file_str.to_owned(), file_sha, source.to_owned());
+        f.context = context;
+        return f;
     };
-    let Some(diff_ranges) = diff_ranges else {
-        return whole(file_sha);
-    };
-    let changed = pipeline::diff_lines_for_file(file_path, diff_ranges).unwrap_or_default();
-    // One resolver for every `+++ b/` line of the diff, not one project-root
-    // walk per line.
-    let resolver = pipeline::ReviewPathResolver::for_diff(file_str);
-    let hunks =
-        parsed_diff.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
-    // The pipeline parsed this file moments ago; the cache makes this a
-    // lookup rather than a second parse. No changed line, no span to find.
-    let spans = lang
-        .filter(|_| !changed.is_empty())
-        .and_then(|l| {
-            parse_cache
-                .get_or_parse(source, l)
-                .ok()
-                .map(|t| hydration::function_spans(&t, l))
-        })
-        .unwrap_or_default();
-    // `diff_view`, not `focus_source`: when the focused view is not worth it
-    // (most of the file kept, a new file, a deletion-only change) the whole
-    // file still goes with its hunks or a new-file note, so the model is
-    // told what changed on every path (#762).
-    match quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref()) {
-        Some(view) => {
-            // `changed` and `hunks` come from one `ParsedDiff` matched by the
-            // same resolver (#769), and a section with a changed range has a
-            // hunk whose `@@` line `hunks_for_file` emits first. So this fires
-            // only when that header line alone exceeds `MAX_HUNK_BYTES`
-            // (pinned by `changed_lines_without_hunk_text_are_announced_and_listed`
-            // in tests/diff_first_input.rs). Said, not hidden: the model gets
-            // the line numbers but not the edit.
-            if view.kind.hunks_missing() {
-                eprintln!("{}", hunks_missing_warning(file_str));
-            }
-            tracing::info!(
-                file = %file_str,
-                kind = view.kind.as_str(),
-                kept = view.kept_lines,
-                total = view.total_lines,
-                "diff-first: sending diff view to the axes"
-            );
-            ReviewFile::focused(
-                file_str.to_owned(),
-                file_sha,
-                view.text,
-                FocusMeta {
-                    line_range: (view.first_line, view.last_line),
-                    view: quorum::skill_prompt_defense::ViewMeta {
-                        regions: view.regions,
-                        kind: view.kind,
-                    },
-                },
-                context,
-                source,
-            )
-        }
-        None => whole(file_sha),
-    }
+    tracing::info!(
+        file = %file_str,
+        kind = view.kind.as_str(),
+        kept = view.kept_lines,
+        total = view.total_lines,
+        "diff-first: sending diff view to the axes"
+    );
+    ReviewFile::focused(
+        file_str.to_owned(),
+        file_sha,
+        view.text,
+        FocusMeta {
+            line_range: (view.first_line, view.last_line),
+            view: quorum::skill_prompt_defense::ViewMeta {
+                regions: view.regions,
+                kind: view.kind,
+            },
+        },
+        context,
+        source,
+    )
 }
 
-/// The stderr warning for a file whose changed lines have no hunk text
-/// (#762). The path is repository content,
-/// so it goes through `redact::for_log`, which neutralises control
-/// characters before they reach a terminal.
-fn hunks_missing_warning(file_str: &str) -> String {
-    format!(
-        "warning: {}: the diff marks changed lines in this file but no hunk text \
-         could be read for it; the model gets the changed line numbers, not the diff",
-        quorum::redact::for_log(file_str, 1024)
-    )
+/// A reviewed file's view under `--diff-file`, for a prompt that reviews
+/// the change (the axes, `--deep`): `pipeline::change_view` with the tree
+/// from the parse cache, which the pipeline filled moments ago. Says on
+/// stderr when the diff names changed lines but no hunk text was found.
+fn review_view_for(
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+) -> Option<quorum::focus::FocusedView> {
+    pipeline_cfg.diff_ranges.as_ref()?;
+    let tree = lang.and_then(|l| parse_cache.get_or_parse(source, l).ok());
+    let ast = match (&tree, lang) {
+        (Some(t), Some(l)) => Some(pipeline::AstContext {
+            tree: t,
+            language: l,
+        }),
+        _ => None,
+    };
+    let view = pipeline::change_view(
+        file_path,
+        source,
+        ast.as_ref(),
+        pipeline_cfg,
+        pipeline::ViewScope::Change,
+    )?;
+    pipeline::warn_if_hunks_missing(&view, &file_path.to_string_lossy());
+    Some(view)
 }
 
 /// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
@@ -2101,7 +2094,7 @@ mod axes_tests {
     /// the warning is read on.
     #[test]
     fn hunks_missing_warning_neutralises_control_characters_in_the_path() {
-        let w = hunks_missing_warning("src/\u{1b}[2K\u{1b}[1Gok.rs\nforged line");
+        let w = pipeline::hunks_missing_warning("src/\u{1b}[2K\u{1b}[1Gok.rs\nforged line");
         assert!(!w.chars().any(char::is_control), "{w:?}");
         // The path, neutralised; the prose around it is free to change.
         assert!(w.starts_with("warning: "), "{w:?}");
@@ -2868,6 +2861,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // The daemon reviews whole files and is never sent the diff, so a
+    // diff-scoped review through it would neither show the model what
+    // changed nor hide findings outside the change (#767). It used to accept
+    // the flag and ignore it.
+    if opts.daemon && opts.diff_file.is_some() {
+        eprintln!(
+            "error: --diff-file is not supported with --daemon: the daemon reviews whole files and is never sent the diff. Drop --daemon for a diff-scoped review."
+        );
+        return 3;
+    }
+
     // If --daemon flag is set, send requests to running daemon
     if opts.daemon {
         // The daemon path uses reqwest::blocking and synchronous file I/O.
@@ -3124,7 +3128,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         None
     };
 
-    let parsed_diff = std::sync::Arc::new(parsed_diff);
+    let parsed_diff = parsed_diff.map(std::sync::Arc::new);
 
     // Create semaphore for parallel LLM concurrency control
     let semaphore = if opts.parallel > 1 {
@@ -3349,6 +3353,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         feedback: feedback_entries,
         feedback_store: Some(feedback_path.clone()),
         diff_ranges,
+        parsed_diff,
         framework_overrides: opts.framework.clone(),
         skip_context7: opts.skip_context7,
         fast: opts.fast,
@@ -3564,9 +3569,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     .first()
                     .map(|s| s.as_str())
                     .unwrap_or("gpt-5.4");
+                // #767: the agent gets the same diff view the axes do.
+                let view = review_view_for(file_path, &source, lang, &parse_cache, &pipeline_cfg);
+                let (code, view_meta) = deep_input(view.as_ref(), &source);
                 match agent::agent_loop(
-                    &source,
+                    code,
                     &file_path.to_string_lossy(),
+                    view_meta.as_ref(),
                     client as &dyn agent::AgentReviewer,
                     model,
                     &tool_reg,
@@ -3721,14 +3730,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             result.context_telemetry = fc.context_telemetry;
                         }
                         let files_input = vec![build_review_file(
-                            std::path::Path::new(&file_str),
                             &file_str,
                             file_sha,
                             &source,
-                            lang,
-                            &parse_cache,
-                            parsed_diff.as_ref().as_ref(),
-                            pipeline_cfg.diff_ranges.as_ref(),
+                            review_view_for(
+                                std::path::Path::new(&file_str),
+                                &source,
+                                lang,
+                                &parse_cache,
+                                &pipeline_cfg,
+                            ),
                             axes_context,
                         )];
                         let cell_results = quorum::skill_executor::execute_matrix(
@@ -3908,7 +3919,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let file_path = file_path.clone();
             let pipeline_cfg = pipeline_cfg.clone();
             let suppress_rules = suppress_rules.clone();
-            let parsed_diff = parsed_diff.clone();
             let deep = opts.deep;
             let llm_client = llm_client.clone();
             let resolved_axes = resolved_axes_arc.clone();
@@ -3955,9 +3965,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         .first()
                         .map(|s| s.as_str())
                         .unwrap_or("gpt-5.4");
+                    // #767: the agent gets the same diff view the axes do.
+                    let view =
+                        review_view_for(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
+                    let (code, view_meta) = deep_input(view.as_ref(), &source);
                     match agent::agent_loop(
-                        &source,
+                        code,
                         &file_display,
+                        view_meta.as_ref(),
                         &**client as &dyn agent::AgentReviewer,
                         model,
                         &tool_reg,
@@ -4091,18 +4106,18 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     result.context_telemetry = fc.context_telemetry;
                                 }
                                 let files_input = vec![build_review_file(
-    std::path::Path::new(&file_str),
-    &file_str,
-    file_sha,
-    &source,
-    lang,
-
-    &parse_cache,
-
-    parsed_diff.as_ref().as_ref(),
-                                    pipeline_cfg.diff_ranges.as_ref(),
-                                    axes_context,
-                                )];
+                            &file_str,
+                            file_sha,
+                            &source,
+                            review_view_for(
+                                std::path::Path::new(&file_str),
+                                &source,
+                                lang,
+                                &parse_cache,
+                                &pipeline_cfg,
+                            ),
+                            axes_context,
+                        )];
                                 let cell_results = quorum::skill_executor::execute_matrix(
                                     file_skills, &files_input, &adapter, &exec_cfg,
                                 );

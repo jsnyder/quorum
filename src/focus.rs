@@ -275,6 +275,21 @@ pub fn diff_view(
     if let Some(view) = focus_source(source, changed, function_spans, hunk_text) {
         return Some(view);
     }
+    whole_view(source, changed, hunks)
+}
+
+/// The whole file, numbered, followed by what changed: the hunks, the
+/// new-file note, or the changed line numbers, exactly as [`diff_view`]'s
+/// fallback renders them. For a reader that must see every line (the
+/// judge rules on findings anywhere in the file, #767).
+///
+/// `None` only when the diff says nothing about the file.
+pub fn whole_view(
+    source: &str,
+    changed: &[(u32, u32)],
+    hunks: Option<&FileHunks>,
+) -> Option<FocusedView> {
+    let hunk_text = hunks.map(|h| h.text.as_str());
     if changed.is_empty() && hunks.is_none() {
         return None;
     }
@@ -609,6 +624,27 @@ mod tests {
     #[test]
     fn diff_view_is_none_when_the_diff_says_nothing_about_the_file() {
         assert!(diff_view(&numbered(10), &[], &[], None).is_none());
+        assert!(whole_view(&numbered(10), &[], None).is_none());
+    }
+
+    /// #767: the judge rules on findings anywhere in the file, so it gets
+    /// the whole file even where the axes would get a focused view, with
+    /// the same change note after it.
+    #[test]
+    fn whole_view_keeps_every_line_where_diff_view_would_focus() {
+        let src = numbered(100);
+        let hunks = "@@ -50,1 +50,1 @@\n-old\n+line 50\n";
+        let focused = diff_view(&src, &[(50, 50)], &[(45, 55)], Some(&edit(hunks))).unwrap();
+        assert_eq!(focused.kind, ViewKind::Focused(ChangeNote::Hunks));
+        let v = whole_view(&src, &[(50, 50)], Some(&edit(hunks))).expect("a view");
+        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert!(v.text.contains("  1| line 1\n") && v.text.contains("100| line 100\n"));
+        assert!(!v.text.contains("omitted"), "{}", v.text);
+        assert!(v.text.ends_with(hunks), "{}", v.text);
+        let created_view = whole_view(&src, &[(1, 100)], Some(&created(hunks))).unwrap();
+        assert_eq!(created_view.kind, ViewKind::NewFile);
+        let listed = whole_view(&src, &[(50, 50)], None).unwrap();
+        assert_eq!(listed.kind, ViewKind::Whole(ChangeNote::LineList));
     }
 
     fn edit(text: &str) -> FileHunks {

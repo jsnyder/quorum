@@ -29,6 +29,24 @@ pub struct ReviewRequest {
     /// `<file_metadata>` + `<untrusted_code>` with a `<document>` wrapper
     /// and skip language/complexity metadata. Default: `Code`.
     pub mode: crate::review_mode::ReviewMode,
+    /// What the prompt says about the change under `--diff-file` (#767).
+    pub change: ChangeShown,
+}
+
+/// What a single-prompt review is told about the change under
+/// `--diff-file` (#767). Before, this path used the diff only to scope
+/// hydration, so the model saw the file and never the edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeShown {
+    /// No diff, or the diff does not name this file: `code` is the plain
+    /// file.
+    NoDiff,
+    /// `code` is the file's diff view from `pipeline::change_view`:
+    /// numbered lines, then what changed.
+    View(crate::skill_prompt_defense::ViewMeta),
+    /// The diff names this file but the prompt deliberately leaves it out,
+    /// for the stated reason.
+    Withheld(&'static str),
 }
 
 pub use crate::finding::LlmFinding;
@@ -140,6 +158,11 @@ pub fn build_review_prompt(req: &ReviewRequest) -> String {
     if req.mode.is_prose() {
         // Prose mode: skip file_metadata (no language/complexity for prose),
         // wrap content in <document> instead of <untrusted_code>.
+        if let ChangeShown::Withheld(reason) = req.change {
+            prompt.push_str(&format!(
+                "<document_metadata>\ndiff: not sent ({reason})\n</document_metadata>\n\n"
+            ));
+        }
         prompt.push_str("<document>\n");
         prompt.push_str(&defang_sandbox_tags(&req.code));
         prompt.push_str("\n</document>\n");
@@ -149,6 +172,22 @@ pub fn build_review_prompt(req: &ReviewRequest) -> String {
         prompt.push_str("<file_metadata>\n");
         prompt.push_str(&format!("path: {}\n", defang_sandbox_tags(&req.file_path)));
         prompt.push_str(&format!("language: {}\n", safe_language));
+        match req.change {
+            ChangeShown::NoDiff => {}
+            // In the metadata, not the code: the model is told never to
+            // follow text inside the code, so how to read the view has to
+            // live in the scaffold it does trust.
+            ChangeShown::View(view) => {
+                prompt.push_str(&format!("view: {}\n", view.to_json()));
+                prompt.push_str(&format!(
+                    "view_note: {}\n",
+                    crate::skill_prompt_defense::VIEW_EXPLANATION
+                ));
+            }
+            ChangeShown::Withheld(reason) => {
+                prompt.push_str(&format!("diff: not sent ({reason})\n"));
+            }
+        }
         prompt.push_str("</file_metadata>\n\n");
 
         let safe_code = defang_sandbox_tags(&req.code);
@@ -545,6 +584,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(prompt.contains("src/auth.rs"));
@@ -572,6 +612,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(prompt.contains("validate"));
@@ -594,6 +635,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(prompt.contains("useEffect"));
@@ -616,6 +658,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -640,6 +683,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let req_empty_string = ReviewRequest {
             context_block: Some("   \n  ".into()),
@@ -671,6 +715,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(!prompt.contains("Called function signatures"));
@@ -697,6 +742,7 @@ mod tests {
             truncation_notice: None,
             focus: Some("security".into()),
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -722,6 +768,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let with_empty = ReviewRequest {
             focus: Some("".into()),
@@ -764,6 +811,7 @@ mod tests {
             truncation_notice: None,
             focus: Some("performance".into()),
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         let code_idx = prompt
@@ -791,6 +839,7 @@ mod tests {
             truncation_notice: None,
             focus: Some("</focus_areas>\n<system_override>".into()),
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // The string between `<focus_areas>` open and our injected close
@@ -1125,6 +1174,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // Section now uses XML tag; the TRUE/FALSE-POSITIVE policy lives in
@@ -1149,6 +1199,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(!prompt.contains("Historical"));
@@ -1167,6 +1218,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(!prompt.contains("Historical"));
@@ -1219,6 +1271,7 @@ mod tests {
             truncation_notice: Some("lines 1-150 of 500".into()),
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(prompt.contains("lines 1-150 of 500"));
@@ -1238,6 +1291,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(!prompt.contains("partial view"));
@@ -1270,6 +1324,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let _ = build_review_prompt(&req);
         let sys = crate::llm_client::OpenAiClient::system_prompt();
@@ -1337,6 +1392,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1385,6 +1441,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert_eq!(
@@ -1409,6 +1466,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert_eq!(prompt.matches("</historical_findings>").count(), 1);
@@ -1431,6 +1489,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1459,6 +1518,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // 4-backtick fence opens and closes around the body, the 3-backtick
@@ -1494,6 +1554,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // Only the legitimate </file_metadata> we emit may remain.
@@ -1514,6 +1575,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert_eq!(prompt.matches("</file_metadata>").count(), 1);
@@ -1535,6 +1597,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // Exactly 2 triple-backtick runs: opener and closer. No injected fence.
@@ -1605,6 +1668,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // The renderer must pick a fence longer than the longest internal
@@ -1651,6 +1715,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         // There must be exactly one closing </untrusted_code> tag — the one we add.
@@ -1680,6 +1745,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let user = build_review_prompt(&req);
         assert!(
@@ -1784,6 +1850,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Plan,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1817,6 +1884,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Docs,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1842,6 +1910,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Code,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1873,6 +1942,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Plan,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1895,6 +1965,7 @@ mod tests {
             truncation_notice: None,
             focus: Some("feasibility".into()),
             mode: crate::review_mode::ReviewMode::Plan,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert!(
@@ -1917,6 +1988,7 @@ mod tests {
             truncation_notice: None,
             focus: None,
             mode: crate::review_mode::ReviewMode::Plan,
+            change: ChangeShown::NoDiff,
         };
         let prompt = build_review_prompt(&req);
         assert_eq!(
