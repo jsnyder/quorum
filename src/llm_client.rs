@@ -809,6 +809,17 @@ fn error_in_ok_body(
     }
 }
 
+/// #777: a 2xx body as JSON. A stall or a disconnect while reading it is a
+/// transport failure, typed like one (timeout or network); a body that
+/// arrived whole but is not JSON is a malformed answer (untyped: `other`).
+async fn read_json(resp: reqwest::Response) -> anyhow::Result<serde_json::Value> {
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| transport_error("reading the response body", &e))?;
+    serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("malformed response body: {e}"))
+}
+
 /// #761: a call that got no HTTP answer, typed as a timeout or a network
 /// failure. The message carries reqwest's source chain ("connection
 /// refused", "operation timed out"), which its `Display` alone drops.
@@ -969,7 +980,7 @@ impl OpenAiClient {
             return Err(http_error("Judge API Error", status, &error_text));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json = read_json(resp).await?;
         if let Some(e) = error_in_ok_body("Judge API Error", status, &json) {
             return Err(e);
         }
@@ -1016,7 +1027,7 @@ impl OpenAiClient {
             let text = read_capped_error_body(resp).await;
             return Err(http_error("Decision API Error", status, &text));
         }
-        let json: serde_json::Value = resp.json().await?;
+        let json = read_json(resp).await?;
         match error_in_ok_body("Decision API Error", status, &json) {
             Some(e) => Err(e),
             None => Ok(json),
@@ -1165,6 +1176,17 @@ impl OpenAiClient {
             if !kind.is_transient() {
                 return Err(http_error(context, status, &body));
             }
+            // #777: reading the body took time of its own; if the backoff no
+            // longer fits, end with the provider's answer now rather than
+            // sleep past the deadline.
+            if !retry_after_fits_budget(
+                started_at,
+                overall_deadline,
+                backoff,
+                std::time::Instant::now(),
+            ) {
+                return Err(http_error(context, status, &body));
+            }
             tracing::warn!(
                 status = %status,
                 attempt,
@@ -1212,7 +1234,7 @@ impl OpenAiClient {
             return Err(http_error("API Error", status, &error_text));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json = read_json(resp).await?;
         if let Some(e) = error_in_ok_body("API Error", status, &json) {
             return Err(e);
         }
@@ -1273,7 +1295,7 @@ impl OpenAiClient {
             return Err(http_error("Responses API Error", status, &error_text));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json = read_json(resp).await?;
         if let Some(e) = error_in_ok_body("Responses API Error", status, &json) {
             return Err(e);
         }
@@ -1354,7 +1376,7 @@ impl OpenAiClient {
             return Err(http_error("API Error", status, &error_text));
         }
 
-        let json: serde_json::Value = resp.json().await?;
+        let json = read_json(resp).await?;
         if let Some(e) = error_in_ok_body("API Error", status, &json) {
             return Err(e);
         }
@@ -3362,6 +3384,138 @@ mod tests {
             "{e:#}"
         );
         assert!(call.message.contains("Budget has been exceeded"), "{e:#}");
+    }
+
+    /// A loopback server wiremock cannot be: it reads each request, writes
+    /// `head` and `first` (the start of a body), waits `stall`, writes
+    /// `rest`, then drops the connection. Returns the base URL and a count
+    /// of connections served.
+    async fn stalling_server(
+        head: &'static str,
+        first: &'static str,
+        stall: Duration,
+        rest: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    // Read the whole request (headers, then Content-Length).
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let Ok(n) = conn.read(&mut buf).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text[..end]
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if req.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = conn.write_all(head.as_bytes()).await;
+                    let _ = conn.write_all(first.as_bytes()).await;
+                    tokio::time::sleep(stall).await;
+                    let _ = conn.write_all(rest.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), hits)
+    }
+
+    /// #777: a 200 whose body stalls or breaks off after the headers used
+    /// to surface as an untyped decode error (`other`). It is a transport
+    /// failure: a timeout or a network error.
+    #[tokio::test]
+    async fn a_body_that_breaks_off_after_200_headers_is_typed() {
+        use quorum::llm_error::{LlmCallError, LlmErrorKind};
+        const HEAD: &str =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n";
+
+        // Dropped after 5 of 100 promised bytes.
+        let (url, _) = stalling_server(HEAD, r#"{"cho"#, Duration::ZERO, "").await;
+        let e = build_test_client(&url)
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("the body broke off");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::NetworkError, None),
+            "{e:#}"
+        );
+
+        // Stalled past the client's timeout.
+        let (url, _) = stalling_server(HEAD, r#"{"cho"#, Duration::from_secs(5), "").await;
+        let mut slow = build_test_client(&url);
+        slow.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let e = slow
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("the body stalled");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::ModelTimeout, None),
+            "{e:#}"
+        );
+    }
+
+    /// #777: reading a 429's body takes time of its own. When it leaves too
+    /// little of the retry budget for the backoff, the call ends there with
+    /// the provider's answer, instead of sleeping past the deadline and
+    /// failing untyped at the top of the next attempt.
+    #[tokio::test]
+    async fn the_retry_budget_is_rechecked_after_reading_the_body() {
+        use quorum::llm_error::{LlmCallError, LlmErrorKind};
+        const HEAD: &str = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Type: application/json\r\nContent-Length: 41\r\n\r\n";
+        let (url, hits) = stalling_server(
+            HEAD,
+            "{",
+            Duration::from_millis(400),
+            r#""error":{"message":"slow down please"}}"#,
+        )
+        .await;
+        let mut client = build_test_client(&url);
+        // Retry-After (1 s) fits before the body is read, not after.
+        client.set_overall_retry_deadline_for_test(Duration::from_millis(1200));
+        let e = client
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("rate limited");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::ModelRateLimit, Some(429)),
+            "{e:#}"
+        );
+        assert!(call.message.contains("slow down please"), "{e:#}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// #761: a call that got no answer at all is typed too, so the skill

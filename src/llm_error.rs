@@ -107,7 +107,16 @@ pub const CLASSIFY_MAX_BYTES: usize = 16 * 1024;
 /// not one provider's exception names: quorum has no provider-specific paths.
 #[must_use]
 pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
-    let body = error_text(bounded_prefix(raw_body, CLASSIFY_MAX_BYTES)).to_ascii_lowercase();
+    let prefix = bounded_prefix(raw_body, CLASSIFY_MAX_BYTES);
+    let cut_json = prefix.len() < raw_body.len() && prefix.trim_start().starts_with('{');
+    // A JSON body cut at the bound does not parse, and its prefix need not
+    // contain the error: classify it by status alone rather than read
+    // unrelated fields as text.
+    let body = if cut_json {
+        String::new()
+    } else {
+        error_text(prefix).to_ascii_lowercase()
+    };
     if says_budget_spent(&body) {
         return LlmErrorKind::ProviderBudget;
     }
@@ -193,11 +202,31 @@ fn says_bad_credentials(body: &str) -> bool {
     .any(|w| body.contains(w))
 }
 
-/// A budget or quota that is used up, in any provider's words ("budget has
-/// been exceeded", "over budget", "exceeded your current quota",
-/// `insufficient_quota`). `body` is lowercase.
+/// A spend or billing limit that is used up, in any provider's words
+/// ("budget has been exceeded", "over budget", "exceeded your current quota
+/// ... billing", `insufficient_quota`, credits). A quota over a time window
+/// (requests or tokens per minute) is a rate limit, not this: it clears by
+/// itself, so it is retried and may fall back. `body` is lowercase.
 fn says_budget_spent(body: &str) -> bool {
-    let limit = body.contains("budget") || body.contains("quota");
+    let rate_window = [
+        "per minute",
+        "per second",
+        "per hour",
+        "per min",
+        "requests per",
+        "tokens per",
+        "rate limit",
+        "rate_limit",
+    ]
+    .iter()
+    .any(|w| body.contains(w));
+    if rate_window {
+        return false;
+    }
+    let money = ["budget", "spend", "billing", "credit", "insufficient_quota"]
+        .iter()
+        .any(|w| body.contains(w));
+    let limit = money || (body.contains("quota") && body.contains("plan"));
     let spent = body.contains("exceed")
         || body.contains("over budget")
         || body.contains("over the budget")
@@ -328,5 +357,33 @@ mod tests {
             "x".repeat(CLASSIFY_MAX_BYTES)
         );
         assert_eq!(classify_http(400, &body), K::ProviderRejected);
+    }
+
+    /// #777: a JSON body cut at the bound no longer parses, and its prefix
+    /// is metadata, not the error. Reading that prefix as text would let
+    /// unrelated words decide, so the status alone does.
+    #[test]
+    fn a_json_body_cut_at_the_bound_is_classified_by_status_alone() {
+        let body = format!(
+            r#"{{"metadata":{{"note":"team budget exceeded last month"}},"pad":"{}","error":{{"message":"bad parameter"}}}}"#,
+            "x".repeat(CLASSIFY_MAX_BYTES)
+        );
+        assert_eq!(classify_http(400, &body), K::ProviderRejected);
+    }
+
+    /// #777: a request-rate or token-rate quota is a rate limit: it clears
+    /// in seconds, so it is retried and may fall back. Only a spend or
+    /// billing limit is a spent budget.
+    #[test]
+    fn a_rate_window_quota_is_a_rate_limit_not_a_spent_budget() {
+        let gemini_rpm = r#"{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 15. Requests per minute. Please retry in 5 seconds.","status":"RESOURCE_EXHAUSTED"}}"#;
+        let tpm = r#"{"error":{"message":"Quota exceeded: tokens per minute limit of 30000 reached. Please try again in 2s.","type":"tokens","code":"rate_limit_exceeded"}}"#;
+        assert_eq!(classify_http(429, gemini_rpm), K::ModelRateLimit);
+        assert_eq!(classify_http(429, tpm), K::ModelRateLimit);
+        // Spend and billing limits stay budgets.
+        let openai_billing = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+        let credits = "Insufficient credits: your credit balance has been exceeded";
+        assert_eq!(classify_http(429, openai_billing), K::ProviderBudget);
+        assert_eq!(classify_http(402, credits), K::ProviderBudget);
     }
 }
