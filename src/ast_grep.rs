@@ -40,10 +40,21 @@ struct YamlWithMetadata {
 }
 
 /// Parse the optional `metadata` block from an ast-grep YAML rule string.
+/// An absent block is `RuleMetadata::default()`; an invalid one (unknown
+/// precision or judge value, wrong type) is an error. User rules use this
+/// directly (#758: an invalid block must not silently drop the judge
+/// requirement it asked for).
+pub fn try_parse_rule_metadata(yaml_str: &str) -> Result<RuleMetadata, serde_yaml::Error> {
+    serde_yaml::from_str::<YamlWithMetadata>(yaml_str).map(|y| y.metadata.unwrap_or_default())
+}
+
+/// Parse the optional `metadata` block from an ast-grep YAML rule string.
 /// Returns `RuleMetadata::default()` when the block is absent or unparseable.
+/// Lenient, for bundled and project rules; user rules use
+/// [`try_parse_rule_metadata`].
 pub fn parse_rule_metadata(yaml_str: &str) -> RuleMetadata {
-    match serde_yaml::from_str::<YamlWithMetadata>(yaml_str) {
-        Ok(y) => y.metadata.unwrap_or_default(),
+    match try_parse_rule_metadata(yaml_str) {
+        Ok(meta) => meta,
         Err(e) => {
             tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
             RuleMetadata::default()
@@ -381,9 +392,20 @@ pub fn load_rules(
                         continue;
                     }
                 };
-                let meta = parse_rule_metadata(&yaml);
                 match from_yaml_string::<SupportLang>(&yaml, &globals) {
                     Ok(parsed) => {
+                        // Parsed after the rule itself, so a rule that does
+                        // not parse is reported as that, not as bad metadata.
+                        // #758 (CodeRabbit on #779): under the user root an
+                        // invalid block is an error; defaulting it loaded the
+                        // rule without the judge requirement it asked for.
+                        let meta = if is_user_root {
+                            try_parse_rule_metadata(&yaml).map_err(|e| {
+                                refuse(&rule_path, &format!("its metadata block is invalid: {e}"))
+                            })?
+                        } else {
+                            parse_rule_metadata(&yaml)
+                        };
                         for rule in parsed {
                             // #145: dedupe by rule id across bundled+user trees.
                             // Bundled rules are scanned first (`[&bundled_dir, &user_dir]`),
@@ -878,6 +900,77 @@ rule:
 
         let err = user_rules_error(project.path(), &home.path().join("rules"));
         assert!(err.contains("bad.yml"), "got: {err}");
+    }
+
+    fn ts_rule(id: &str, metadata: &str) -> String {
+        format!(
+            "id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+             rule:\n  pattern: eval($$$A)\n{metadata}"
+        )
+    }
+
+    /// CodeRabbit on #779: a user rule whose metadata block is invalid had
+    /// the whole block defaulted (precision high, judge skip), so it loaded
+    /// without the judge requirement it asked for. Under the user root that
+    /// is an error naming the file.
+    #[test]
+    fn load_rules_refuses_user_rule_with_invalid_metadata() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(
+            user_ts.join("odd.yml"),
+            ts_rule(
+                "odd-meta",
+                "metadata:\n  precision: nonsense\n  judge: required\n",
+            ),
+        )
+        .unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(
+            err.contains("odd.yml") && err.contains("metadata"),
+            "got: {err}"
+        );
+    }
+
+    /// Valid user metadata is applied; absent metadata keeps the defaults;
+    /// outside the user root an invalid block still defaults, as before.
+    #[test]
+    fn rule_metadata_is_applied_defaulted_or_lenient_by_root() {
+        let project = tempfile::tempdir().unwrap();
+        let project_ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&project_ts).unwrap();
+        std::fs::write(
+            project_ts.join("lenient.yml"),
+            ts_rule("project-odd", "metadata:\n  judge: sometimes\n"),
+        )
+        .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(
+            user_ts.join("judged.yml"),
+            ts_rule(
+                "user-judged",
+                "metadata:\n  precision: speculative\n  judge: required\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(user_ts.join("plain.yml"), ts_rule("user-plain", "")).unwrap();
+
+        let Ok((_, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("valid and absent metadata must load");
+        };
+        let judged = &meta["ast-grep:typescript/user-judged"];
+        assert_eq!(judged.judge, JudgeRequirement::Required);
+        assert_eq!(judged.precision, PrecisionTier::Speculative);
+        let plain = &meta["ast-grep:typescript/user-plain"];
+        assert_eq!(plain.judge, JudgeRequirement::Skip);
+        assert_eq!(plain.precision, PrecisionTier::High);
+        let project_odd = &meta["ast-grep:typescript/project-odd"];
+        assert_eq!(project_odd.judge, JudgeRequirement::Skip);
     }
 
     #[test]

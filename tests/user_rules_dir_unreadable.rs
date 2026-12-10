@@ -79,6 +79,29 @@ fn review_clean_rs(home: &Path) -> (Option<i32>, String) {
     )
 }
 
+/// CodeRabbit on #779: an invalid metadata block in a user rule was
+/// defaulted, so a rule asking for `judge: required` loaded without it.
+#[test]
+fn a_user_rule_with_invalid_metadata_fails_the_review_with_exit_3() {
+    let home = TempDir::new().unwrap();
+    let rust = home.path().join("rules").join("rust");
+    std::fs::create_dir_all(&rust).unwrap();
+    std::fs::write(
+        rust.join("odd-meta.yml"),
+        "id: odd-meta\nlanguage: Rust\nseverity: warning\nmessage: m\n\
+         rule:\n  pattern: todo!()\nmetadata:\n  precision: nonsense\n  judge: required\n",
+    )
+    .unwrap();
+
+    let (code, stderr) = review_clean_rs(home.path());
+
+    assert_eq!(code, Some(3), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("odd-meta.yml") && stderr.contains("metadata block is invalid"),
+        "stderr:\n{stderr}"
+    );
+}
+
 /// #145 keeps the bundled rule when a user copy reuses its id (a user who
 /// copied a rule to customise it must not start failing reviews); #758 makes
 /// the skipped copy visible.
