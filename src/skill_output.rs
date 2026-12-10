@@ -43,9 +43,8 @@ impl std::error::Error for TruncatedResponse {}
 
 /// Classification of why a skill response could not be parsed into findings.
 ///
-/// Used for telemetry bucketing and retry decisions. Each variant maps to a
-/// distinct remediation path: `Truncated` allows one internal retry with a
-/// continuation prompt, while other classes are terminal drops.
+/// Used for telemetry bucketing. Every class fails the cell; none is retried
+/// (#772).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseErrorClass {
@@ -125,8 +124,7 @@ pub fn build_json_mode_params(_family: ModelFamily) -> Option<serde_json::Value>
 /// Result of attempting to parse a skill's LLM response into findings.
 ///
 /// Carries either the successfully parsed findings (with optional parse
-/// warnings for non-fatal issues), a terminal parse error, or a retryable
-/// error with a continuation prompt.
+/// warnings for non-fatal issues) or a parse error.
 #[derive(Debug, Clone)]
 pub enum SkillResponseOutcome {
     /// Parsing succeeded. `parse_warnings` captures non-fatal issues like
@@ -141,13 +139,6 @@ pub enum SkillResponseOutcome {
     ParseError {
         class: ParseErrorClass,
         raw_snippet: String,
-    },
-    /// Retryable parse failure. The caller should issue one internal retry
-    /// with `continuation_prompt` appended. Only `Truncated` uses this
-    /// path today.
-    Retry {
-        class: ParseErrorClass,
-        continuation_prompt: String,
     },
 }
 
@@ -175,32 +166,20 @@ fn snippet(raw: &str) -> String {
 
 /// Classify an LLM response, attempting to parse it into `Finding[]`.
 ///
+/// A truncated answer never reaches here: the client reports it as a
+/// [`TruncatedResponse`] error, and the cell fails as `Truncated` (#772).
+///
 /// Decision tree:
-/// 1. If `finish_reason` is `"length"`, return `Retry { Truncated, ... }`.
-/// 2. If the raw body is empty/whitespace, return `ParseError { Empty, ... }`.
-/// 3. Attempt multi-strategy JSON extraction (reusing logic from
+/// 1. If the raw body is empty/whitespace, return `ParseError { Empty, ... }`.
+/// 2. Attempt multi-strategy JSON extraction (reusing logic from
 ///    `review::parse_llm_response`'s 4-strategy fallback).
-/// 4. If extraction yields valid `Finding[]`, return `Ok`.
-/// 5. If the text is valid JSON but the wrong shape, return
+/// 3. If extraction yields valid `Finding[]`, return `Ok`.
+/// 4. If the text is valid JSON but the wrong shape, return
 ///    `ParseError { WrongSchema, ... }`.
-/// 6. Otherwise, return `ParseError { NotJson, ... }`.
+/// 5. Otherwise, return `ParseError { NotJson, ... }`.
 #[must_use]
-pub fn classify_response(
-    raw: &str,
-    finish_reason: Option<&str>,
-    model: &str,
-) -> SkillResponseOutcome {
-    // 1. Truncation check (finish_reason == "length").
-    if finish_reason == Some("length") {
-        return SkillResponseOutcome::Retry {
-            class: ParseErrorClass::Truncated,
-            continuation_prompt: "Your previous response was truncated. \
-                Please continue the JSON array from where you left off."
-                .to_owned(),
-        };
-    }
-
-    // 2. Empty check.
+pub fn classify_response(raw: &str, model: &str) -> SkillResponseOutcome {
+    // 1. Empty check.
     if raw.trim().is_empty() {
         return SkillResponseOutcome::ParseError {
             class: ParseErrorClass::Empty,
@@ -208,7 +187,7 @@ pub fn classify_response(
         };
     }
 
-    // 3. Attempt to parse as Finding[] using the same strategies as
+    // 2. Attempt to parse as Finding[] using the same strategies as
     //    review::parse_llm_response. We inline a simplified version here
     //    to avoid a circular dependency on the binary-only review module.
     //    The strategies are:
@@ -256,7 +235,7 @@ pub fn classify_response(
         };
     }
 
-    // 4-5. Classify failure: valid JSON but wrong shape vs not JSON at all.
+    // 3-5. Classify failure: valid JSON but wrong shape vs not JSON at all.
     //
     // Check the extracted text first (likely the most JSON-like portion),
     // then fall back to the full payload.
@@ -460,7 +439,7 @@ mod tests {
                      "category":"{category}","line_start":1,"line_end":2,
                      "evidence":["e1"]}}]"#
             );
-            match classify_response(&raw, None, "gpt-5.4") {
+            match classify_response(&raw, "gpt-5.4") {
                 SkillResponseOutcome::Ok { findings, .. } => {
                     assert_eq!(findings.len(), 1, "{skill}: shape must parse");
                     assert_eq!(
@@ -482,7 +461,7 @@ mod tests {
         let raw = r#"[{"title":"t","description":"d","severity":"high",
                       "category":"security","line_start":3,"line_end":3,
                       "evidence":[],"source":"whatever","made_up_field":123}]"#;
-        match classify_response(raw, None, "gpt-5.4") {
+        match classify_response(raw, "gpt-5.4") {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert_eq!(findings.len(), 1);
                 assert_eq!(
@@ -515,7 +494,7 @@ mod tests {
             "line_end": 18,
             "evidence": ["line 12 duplicates line 18"]
         }]"#;
-        match classify_response(raw, None, "gpt-5.4") {
+        match classify_response(raw, "gpt-5.4") {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert_eq!(findings.len(), 1, "skill-shaped JSON must parse");
                 assert_eq!(findings[0].severity, crate::finding::Severity::Medium);
@@ -534,7 +513,7 @@ mod tests {
     /// masked the bug, reporting exit_status=ok on 174 invocations.
     #[test]
     fn empty_array_still_parses_as_ok() {
-        match classify_response("[]", None, "gpt-5.4") {
+        match classify_response("[]", "gpt-5.4") {
             SkillResponseOutcome::Ok { findings, .. } => assert!(findings.is_empty()),
             other => panic!("expected Ok, got {other:?}"),
         }
@@ -692,31 +671,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn outcome_retry_variant() {
-        let outcome = SkillResponseOutcome::Retry {
-            class: ParseErrorClass::Truncated,
-            continuation_prompt: "continue please".into(),
-        };
-        match outcome {
-            SkillResponseOutcome::Retry {
-                class,
-                continuation_prompt,
-            } => {
-                assert_eq!(class, ParseErrorClass::Truncated);
-                assert_eq!(continuation_prompt, "continue please");
-            }
-            other => panic!("expected Retry, got {other:?}"),
-        }
-    }
-
     // -----------------------------------------------------------------------
     // classify_response: empty input
     // -----------------------------------------------------------------------
 
     #[test]
     fn classify_empty_string() {
-        let outcome = classify_response("", None, "gpt-5.4");
+        let outcome = classify_response("", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::Empty);
@@ -727,7 +688,7 @@ mod tests {
 
     #[test]
     fn classify_whitespace_only() {
-        let outcome = classify_response("   \n\t  ", None, "gpt-5.4");
+        let outcome = classify_response("   \n\t  ", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::Empty);
@@ -737,54 +698,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // classify_response: truncated (finish_reason == "length")
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn classify_truncated_finish_reason() {
-        let outcome = classify_response("[{\"partial\": true", Some("length"), "gpt-5.4");
-        match outcome {
-            SkillResponseOutcome::Retry {
-                class,
-                continuation_prompt,
-            } => {
-                assert_eq!(class, ParseErrorClass::Truncated);
-                assert!(!continuation_prompt.is_empty());
-            }
-            other => panic!("expected Retry/Truncated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_truncated_even_if_empty_body() {
-        // finish_reason takes priority over body analysis.
-        let outcome = classify_response("", Some("length"), "gpt-5.4");
-        match outcome {
-            SkillResponseOutcome::Retry { class, .. } => {
-                assert_eq!(class, ParseErrorClass::Truncated);
-            }
-            other => panic!("expected Retry/Truncated, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn classify_stop_finish_reason_does_not_trigger_truncation() {
-        let outcome = classify_response("not json at all", Some("stop"), "gpt-5.4");
-        match outcome {
-            SkillResponseOutcome::ParseError { class, .. } => {
-                assert_eq!(class, ParseErrorClass::NotJson);
-            }
-            other => panic!("expected NotJson, got {other:?}"),
-        }
-    }
-
-    // -----------------------------------------------------------------------
     // classify_response: not JSON
     // -----------------------------------------------------------------------
 
     #[test]
     fn classify_garbage_text() {
-        let outcome = classify_response("Here are my thoughts on the code...", None, "gpt-5.4");
+        let outcome = classify_response("Here are my thoughts on the code...", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, raw_snippet } => {
                 assert_eq!(class, ParseErrorClass::NotJson);
@@ -796,7 +715,7 @@ mod tests {
 
     #[test]
     fn classify_partial_json() {
-        let outcome = classify_response("[{\"title\": \"incomplete", None, "gpt-5.4");
+        let outcome = classify_response("[{\"title\": \"incomplete", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::NotJson);
@@ -811,7 +730,7 @@ mod tests {
 
     #[test]
     fn classify_valid_json_wrong_shape_object() {
-        let outcome = classify_response("{\"message\": \"no findings here\"}", None, "gpt-5.4");
+        let outcome = classify_response("{\"message\": \"no findings here\"}", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::WrongSchema);
@@ -822,7 +741,7 @@ mod tests {
 
     #[test]
     fn classify_valid_json_wrong_shape_array_of_strings() {
-        let outcome = classify_response("[\"foo\", \"bar\"]", None, "gpt-5.4");
+        let outcome = classify_response("[\"foo\", \"bar\"]", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::WrongSchema);
@@ -833,7 +752,7 @@ mod tests {
 
     #[test]
     fn classify_valid_json_wrong_shape_array_of_wrong_objects() {
-        let outcome = classify_response("[{\"name\": \"foo\", \"age\": 42}]", None, "gpt-5.4");
+        let outcome = classify_response("[{\"name\": \"foo\", \"age\": 42}]", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::ParseError { class, .. } => {
                 assert_eq!(class, ParseErrorClass::WrongSchema);
@@ -866,7 +785,7 @@ mod tests {
     #[test]
     fn classify_valid_bare_array() {
         let json = format!("[{}]", make_finding_json("SQL injection"));
-        let outcome = classify_response(&json, None, "gpt-5.4");
+        let outcome = classify_response(&json, "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok {
                 findings,
@@ -886,7 +805,7 @@ mod tests {
             "{{\"findings\": [{}]}}",
             make_finding_json("Buffer overflow")
         );
-        let outcome = classify_response(&json, None, "gpt-5.4");
+        let outcome = classify_response(&json, "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert_eq!(findings.len(), 1);
@@ -899,7 +818,7 @@ mod tests {
     #[test]
     fn classify_valid_array_in_markdown_fence() {
         let json = format!("```json\n[{}]\n```", make_finding_json("XSS"));
-        let outcome = classify_response(&json, None, "gpt-5.4");
+        let outcome = classify_response(&json, "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert_eq!(findings.len(), 1);
@@ -911,7 +830,7 @@ mod tests {
 
     #[test]
     fn classify_empty_findings_array() {
-        let outcome = classify_response("[]", None, "gpt-5.4");
+        let outcome = classify_response("[]", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert!(findings.is_empty());
@@ -922,7 +841,7 @@ mod tests {
 
     #[test]
     fn classify_empty_findings_envelope() {
-        let outcome = classify_response("{\"findings\": []}", None, "gpt-5.4");
+        let outcome = classify_response("{\"findings\": []}", "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert!(findings.is_empty());
@@ -938,7 +857,7 @@ mod tests {
             make_finding_json("Finding A"),
             make_finding_json("Finding B")
         );
-        let outcome = classify_response(&json, Some("stop"), "gpt-5.4");
+        let outcome = classify_response(&json, "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { findings, .. } => {
                 assert_eq!(findings.len(), 2);
@@ -959,7 +878,7 @@ mod tests {
         // Replace "Regex issue" with "Regex \d+ issue" (invalid \d escape).
         let broken = base.replace("Regex issue", "Regex \\d+ issue");
         let json = format!("[{}]", broken);
-        let outcome = classify_response(&json, None, "gpt-5.4");
+        let outcome = classify_response(&json, "gpt-5.4");
         match outcome {
             SkillResponseOutcome::Ok { parse_warnings, .. } => {
                 assert!(

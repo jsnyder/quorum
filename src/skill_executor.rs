@@ -510,7 +510,7 @@ pub(crate) fn execute_cell(
     );
     let duration_ms = start.elapsed().as_millis() as u64;
 
-    let (raw_content, mut usage) = match review_result {
+    let (raw_content, usage) = match review_result {
         Ok(LlmResponse { content, usage }) => (content, usage.unwrap_or_default()),
         Err(e) => {
             let classified = classify_reviewer_error(&e);
@@ -541,64 +541,18 @@ pub(crate) fn execute_cell(
     budget.record_tokens(usage.total());
 
     // Step 9: classify response
-    let outcome = classify_response(&raw_content, None, &cell.model);
-
-    // Handle Retry: one retry with continuation prompt.
-    // The tuple tracks (findings, parse_error_class, findings_dropped, exit_status, failure_reason).
-    // A failed retry call also leaves its message here for the report.
-    let mut failure_detail_text: Option<String> = None;
-    let (
-        mut findings,
-        parse_error_class,
-        findings_dropped_invalid_json,
-        exit_status,
-        failure_reason,
-    ) = match outcome {
-        SkillResponseOutcome::Ok {
-            findings,
-            parse_warnings: _,
-        } => (findings, None, 0_u32, ExitStatus::Ok, None),
-        SkillResponseOutcome::ParseError { class, .. } => {
-            (vec![], Some(class), 0, ExitStatus::Error, None)
-        }
-        SkillResponseOutcome::Retry {
-            class: _,
-            continuation_prompt,
-        } => {
-            let retry_prompt = format!("{}\n{}", assembled.user_message, continuation_prompt);
-            let retry_result =
-                reviewer.review(&retry_prompt, &cell.model, &assembled.system_message);
-            match retry_result {
-                Ok(LlmResponse {
-                    content,
-                    usage: retry_usage,
-                }) => {
-                    let ru = retry_usage.unwrap_or_default();
-                    budget.record_tokens(ru.total());
-                    usage.prompt_tokens += ru.prompt_tokens;
-                    usage.completion_tokens += ru.completion_tokens;
-                    usage.cached_tokens += ru.cached_tokens;
-                    match classify_response(&content, None, &cell.model) {
-                        SkillResponseOutcome::Ok {
-                            findings,
-                            parse_warnings: _,
-                        } => (findings, None, 0, ExitStatus::Ok, None),
-                        SkillResponseOutcome::ParseError { class, .. } => {
-                            (vec![], Some(class), 0, ExitStatus::Error, None)
-                        }
-                        SkillResponseOutcome::Retry { class, .. } => {
-                            (vec![], Some(class), 0, ExitStatus::Error, None)
-                        }
-                    }
-                }
-                Err(e) => {
-                    failure_detail_text = Some(failure_detail(&e));
-                    let (reason, class) = classify_reviewer_error(&e);
-                    (vec![], class, 0, ExitStatus::Error, reason)
-                }
+    // A reply is parsed once and never retried (#772): a truncated answer
+    // arrived above as a `TruncatedResponse` error and failed the cell there.
+    let (mut findings, parse_error_class, exit_status) =
+        match classify_response(&raw_content, &cell.model) {
+            SkillResponseOutcome::Ok {
+                findings,
+                parse_warnings: _,
+            } => (findings, None, ExitStatus::Ok),
+            SkillResponseOutcome::ParseError { class, .. } => {
+                (vec![], Some(class), ExitStatus::Error)
             }
-        }
-    };
+        };
 
     // Step 11: sanitize finding fields
     sanitize_finding_fields(&mut findings);
@@ -618,11 +572,11 @@ pub(crate) fn execute_cell(
         model_was_fallback: false,
         actual_model: cell.model.clone(),
         exit_status,
-        failure_reason,
-        failure_detail: failure_detail_text,
+        failure_reason: None,
+        failure_detail: None,
         parse_error_class,
         findings_clamped,
-        findings_dropped_invalid_json,
+        findings_dropped_invalid_json: 0,
         prompt_sha256,
         prompt_family,
     }
@@ -987,6 +941,47 @@ mod tests {
             r.failure_reason, None,
             "a truncation is not a network failure"
         );
+    }
+
+    /// #772: a truncated reply fails the cell as `Truncated` and is never
+    /// retried, so it costs exactly one call from the review's budget. The
+    /// retry that used to follow a truncation skipped the call budget; it was
+    /// unreachable and is gone, and this pins that nothing brings it back.
+    #[test]
+    fn truncated_reply_fails_the_cell_after_one_call_and_is_never_retried() {
+        struct Truncating(AtomicU64);
+        impl LlmReviewer for Truncating {
+            fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Err(crate::skill_output::TruncatedResponse {
+                    model: model.to_owned(),
+                    detail: "finish_reason=length".to_owned(),
+                }
+                .into())
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill("correctness", None, Severity::High),
+            model: "test-model".to_owned(),
+            file_path: "a.rs".to_owned(),
+            file_sha256: "sha".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let reviewer = Truncating(AtomicU64::new(0));
+        let budget = BudgetTracker::new(10, 0);
+
+        let r = execute_cell_with_fallback(&cell, &reviewer, &budget);
+
+        assert_eq!(r.exit_status, ExitStatus::Error);
+        assert_eq!(r.parse_error_class, Some(ParseErrorClass::Truncated));
+        assert_eq!(
+            reviewer.0.load(Ordering::Relaxed),
+            1,
+            "a truncated reply was retried"
+        );
+        assert_eq!(budget.snapshot().0, 1, "one call reserved, no more");
     }
 
     /// Each kind is logged under the reason of the same name, so the audit
