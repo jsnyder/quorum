@@ -61,9 +61,12 @@ pub trait LlmReviewer: Send + Sync {
 // Constants
 // ---------------------------------------------------------------------------
 
-/// The one statement of a finding's fields (#766). It matches the parser
-/// (`LlmFinding`): `confidence` is optional there, so it is optional here, and
-/// every bundled skill's own field list names exactly the required fields.
+/// The one statement of a finding's fields (#766), and every bundled skill's
+/// own field list names exactly its required fields. Against the parser
+/// (`LlmFinding`): the six scalar fields are required in both; `confidence`
+/// is optional in both; `evidence` is required here but `#[serde(default)]`
+/// in the parser, so it is requested though a response without it still
+/// parses.
 const OUTPUT_SCHEMA: &str = "Respond with a JSON array of findings. Each finding \
     has these required fields: title (string), description (string), severity \
     (critical/high/medium/low/info), category (string), line_start (u32), \
@@ -71,19 +74,17 @@ const OUTPUT_SCHEMA: &str = "Respond with a JSON array of findings. Each finding
     optional field: confidence (number 0.0-1.0, how sure you are that the \
     defect is real and reachable). Leave confidence out rather than guess.";
 
+/// How the ceiling line starts. The base prompt points at the line by this
+/// label (`"Severity ceiling" line`); a test pins the two together.
+const SEVERITY_CEILING_LABEL: &str = "Severity ceiling";
+
 /// The severity ceiling the base prompt refers to, stated in the
 /// executor-written part of the user message rather than the skill's own
 /// (advisory) instructions. `clamp_findings` still enforces it afterwards.
 fn severity_ceiling_line(max_severity: &Severity) -> String {
-    let name = match max_severity {
-        Severity::Critical => "critical",
-        Severity::High => "high",
-        Severity::Medium => "medium",
-        Severity::Low => "low",
-        Severity::Info => "info",
-    };
+    let name = max_severity.as_str();
     format!(
-        "Severity ceiling for this skill: {name}. Rate no finding above {name}; \
+        "{SEVERITY_CEILING_LABEL} for this skill: {name}. Rate no finding above {name}; \
          a higher severity is lowered to {name}."
     )
 }
@@ -2011,6 +2012,8 @@ mod tests {
     // #766: what the assembled prompt says about finding fields and severity
     // =======================================================================
 
+    use std::collections::BTreeSet;
+
     /// Records the (system, user) message pair of every call.
     struct PairCapturingReviewer {
         calls: Mutex<Vec<(String, String)>>,
@@ -2090,7 +2093,7 @@ mod tests {
 
     /// Fields of an inline list (`title (..), description, ... evidence.`):
     /// parenthesised glosses dropped, the list ends at the first full stop.
-    fn inline_fields(list: &str) -> std::collections::BTreeSet<String> {
+    fn inline_fields(list: &str) -> BTreeSet<String> {
         let unglossed = regex::Regex::new(r"\([^)]*\)")
             .unwrap()
             .replace_all(list, "");
@@ -2101,7 +2104,7 @@ mod tests {
     /// The fields a skill's own text names. Every bundled variant ends with a
     /// field list introduced by `For each ...:` or `JSON (object) per
     /// finding:`, written either as `- field: gloss` bullets or inline.
-    fn skill_named_fields(skill_text: &str) -> std::collections::BTreeSet<String> {
+    fn skill_named_fields(skill_text: &str) -> BTreeSet<String> {
         let intro =
             regex::Regex::new(r"(?m)^(For each [^:\n]*|JSON (?:object )?per finding):").unwrap();
         let m = intro
@@ -2113,7 +2116,7 @@ mod tests {
         if !same_line.trim().is_empty() {
             return inline_fields(same_line);
         }
-        let mut fields = std::collections::BTreeSet::new();
+        let mut fields = BTreeSet::new();
         for line in following.lines().take_while(|l| l.starts_with("- ")) {
             let item = &line[2..];
             let head = item.split_once(':').map_or(item, |(h, _)| h);
@@ -2123,10 +2126,7 @@ mod tests {
     }
 
     /// The common output schema's (required, optional) fields.
-    fn schema_fields() -> (
-        std::collections::BTreeSet<String>,
-        std::collections::BTreeSet<String>,
-    ) {
+    fn schema_fields() -> (BTreeSet<String>, BTreeSet<String>) {
         let after = |marker: &str| {
             let (_, rest) = OUTPUT_SCHEMA
                 .split_once(marker)
@@ -2178,24 +2178,17 @@ mod tests {
         }
     }
 
-    fn severity_name(s: &Severity) -> String {
-        serde_json::to_value(s)
-            .unwrap()
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
     /// #766: the base prompt cites "the declared ceiling for this skill", so
     /// the ceiling must actually be declared: in the executor-written part of
     /// the user message (after `</skill_instructions>`, never inside the
-    /// skill's own text), naming the manifest's `max_severity` and no
-    /// severity above it.
+    /// skill's own text), on the line the base prompt points at by its label,
+    /// naming the manifest's `max_severity` and no severity above it.
     #[test]
     fn assembled_prompt_states_the_skill_severity_ceiling() {
+        let pointer = format!("\"{SEVERITY_CEILING_LABEL}\" line after the output schema");
         assert!(
-            BASE_SYSTEM_PROMPT.contains("ceiling"),
-            "the base prompt no longer cites a ceiling; revisit this test"
+            BASE_SYSTEM_PROMPT.contains(&pointer),
+            "the base prompt must point at the sent ceiling line ({pointer:?})"
         );
         let all = [
             Severity::Info,
@@ -2211,18 +2204,17 @@ mod tests {
             let trusted = &user[user.find("</skill_instructions>").unwrap()..];
             let line = trusted
                 .lines()
-                .find(|l| l.contains("ceiling"))
+                .find(|l| l.starts_with(SEVERITY_CEILING_LABEL))
                 .unwrap_or_else(|| panic!("{name} ({model}): no ceiling sent:\n{trusted}"));
             // Whole words, so "higher" does not read as "high".
-            let words: std::collections::BTreeSet<&str> =
-                line.split(|c: char| !c.is_ascii_alphabetic()).collect();
+            let words: BTreeSet<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).collect();
             assert!(
-                words.contains(severity_name(max).as_str()),
+                words.contains(max.as_str()),
                 "{name} ({model}): ceiling line lacks {max:?}: {line}"
             );
             for above in all.iter().filter(|s| *s > max) {
                 assert!(
-                    !words.contains(severity_name(above).as_str()),
+                    !words.contains(above.as_str()),
                     "{name} ({model}): ceiling line names {above:?} above {max:?}: {line}"
                 );
             }
