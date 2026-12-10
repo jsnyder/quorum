@@ -455,44 +455,86 @@ pub fn hunks_for_file(
 
 /// `hunk`'s lines (the `@@` header first) with secrets redacted and every
 /// line kept, as [`hunks_for_file`] describes.
+///
+/// Each side is redacted as its own text (Codex on #787): the old side
+/// (context and `-` lines) and the new side (context and `+` lines),
+/// unprefixed, each through [`crate::redact::redact_keeping_lines`], and
+/// the hunk is rebuilt line by line from them with its prefixes. Redacting
+/// the hunk as one text failed twice: the `-`/`+` prefixes break the
+/// patterns' whitespace matches (a multiline `password =`), and an old value
+/// is in no file the source mask sees.
+///
+/// The source mask still adds what a hunk cannot show on its own: a line
+/// inside a key whose markers lie outside the hunk. A `+` or context line
+/// is masked when its new-side line was redacted in the file; a `-` line
+/// when the new-side line on either side of its position was, since a
+/// zero-context hunk deleting one key line has no neighbour in the hunk.
+/// A pure deletion's header names the new line *before* the gap.
 fn redacted_hunk_lines(hunk: &crate::diff::Hunk, masked: &dyn Fn(u32) -> bool) -> Vec<String> {
-    // Mask by new-side line number: ' ' and '+' lines take one each, and a
-    // '-' line sits between the new-side line before it and the one after.
-    // It is masked when either is: inside a redacted span, or on its
-    // boundary. Positional, not by neighbours in the hunk: a zero-context
-    // hunk deleting one key line has no neighbour at all (Codex on #787).
-    // A pure deletion's header names the new line *before* the gap.
-    let mut hide = vec![false; hunk.lines.len()];
+    let body = hunk.lines.iter().skip(1);
+    let side = |keep: char| -> Vec<String> {
+        let text = body
+            .clone()
+            .filter(|l| l.starts_with(' ') || l.starts_with(keep))
+            .map(|l| &l[1..])
+            .collect::<Vec<_>>()
+            .join("\n");
+        crate::redact::redact_keeping_lines(&text)
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
+    };
+    let old_side = side('-');
+    let new_side = side('+');
+    let mut out = Vec::with_capacity(hunk.lines.len());
+    out.push(hunk.lines[0].clone());
+    let (mut old_i, mut new_i) = (0usize, 0usize);
     let mut next_new = if hunk.header.new_count == 0 {
         hunk.header.new_start + 1
     } else {
         hunk.header.new_start
     };
-    for (i, line) in hunk.lines.iter().enumerate().skip(1) {
-        if line.starts_with(' ') || line.starts_with('+') {
-            hide[i] = masked(next_new);
+    for line in body {
+        let rebuilt = if let Some(rest) = line.strip_prefix(' ') {
+            // Context is on both sides: redacted on either, it is redacted.
+            let old = old_side.get(old_i).map_or(rest, String::as_str);
+            let new = new_side.get(new_i).map_or(rest, String::as_str);
+            let text = if old == rest { new } else { old };
+            let hide = masked(next_new);
+            old_i += 1;
+            new_i += 1;
             next_new += 1;
-        } else if line.starts_with('-') {
-            hide[i] = masked(next_new) || (next_new > 1 && masked(next_new - 1));
-        }
-    }
-    let joined = hunk
-        .lines
-        .iter()
-        .zip(&hide)
-        .map(|(line, &h)| {
-            if h {
-                format!("{}[REDACTED]", &line[..1])
+            if hide {
+                " [REDACTED]".to_string()
             } else {
-                line.clone()
+                format!(" {text}")
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    crate::redact::redact_keeping_lines(&joined)
-        .split('\n')
-        .map(str::to_owned)
-        .collect()
+        } else if let Some(rest) = line.strip_prefix('+') {
+            let text = new_side.get(new_i).map_or(rest, String::as_str);
+            let hide = masked(next_new);
+            new_i += 1;
+            next_new += 1;
+            if hide {
+                "+[REDACTED]".to_string()
+            } else {
+                format!("+{text}")
+            }
+        } else if let Some(rest) = line.strip_prefix('-') {
+            let text = old_side.get(old_i).map_or(rest, String::as_str);
+            let hide = masked(next_new) || (next_new > 1 && masked(next_new - 1));
+            old_i += 1;
+            if hide {
+                "-[REDACTED]".to_string()
+            } else {
+                format!("-{text}")
+            }
+        } else {
+            // `\ No newline at end of file`
+            line.clone()
+        };
+        out.push(rebuilt);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -743,6 +785,27 @@ mod tests {
         assert!(whole_view(&numbered(10), &[], None, None).is_none());
     }
 
+    /// Codex on #787: a multiline credential removed and replaced with a
+    /// line inserted before the new one. The old value is in no file the
+    /// source mask sees, and in the hunk its `-` prefixes broke the
+    /// pattern's whitespace match. Each side is redacted as its own text.
+    #[test]
+    fn a_replaced_multiline_credential_is_redacted_on_both_sides() {
+        let diff = "--- a/c.rs\n+++ b/c.rs\n@@ -10,2 +10,3 @@\n-let password =\n-    \"old-secret-value-xyz\";\n+let note = 1;\n+let password =\n+    \"new-secret-value-xyz\";\n";
+        let h = hunks_for_file(&parsed(diff), &|_| true, &|_| false)
+            .unwrap()
+            .text;
+        // Messages carry no fixture text: it is credential-shaped.
+        assert!(!h.contains("old-secret-value"), "old value survived");
+        assert!(!h.contains("new-secret-value"), "new value survived");
+        let prefixes: String = h.lines().skip(1).filter_map(|l| l.chars().next()).collect();
+        assert_eq!(prefixes, "--+++", "every line keeps its side");
+        assert!(
+            h.contains("+let note = 1;\n"),
+            "unchanged lines stay as they were"
+        );
+    }
+
     /// Codex on #787: a zero-context hunk deleting one line inside a key
     /// has no neighbour in the hunk to take the mask from. Its position
     /// (between new lines 51 and 52, both redacted) decides instead.
@@ -753,20 +816,26 @@ mod tests {
         let h = hunks_for_file(&parsed(diff), &|_| true, &inside)
             .unwrap()
             .text;
-        assert!(!h.contains("KEYBODY"), "{h}");
-        assert!(h.contains("-[REDACTED]"), "{h}");
+        assert!(
+            !h.contains("KEYBODY"),
+            "in-span deletion: key line survived"
+        );
+        assert!(h.contains("-[REDACTED]"), "in-span deletion: no mask");
         // Outside the span the line goes as it is.
         let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n > 200)
             .unwrap()
             .text;
-        assert!(h.contains("KEYBODYOLD"), "{h}");
+        assert!(h.contains("KEYBODYOLD"), "out-of-span deletion: masked");
         // With context, a deletion right after the span's last line is on
         // its boundary.
         let diff = "--- a/k.rs\n+++ b/k.rs\n@@ -101,3 +101,2 @@\n kept\n-KEYBODYOLDAb9+/Ab9+/Ab9+/Ab9+/Ab9+/Ab9+/\n kept\n";
         let h = hunks_for_file(&parsed(diff), &|_| true, &|n| n == 102)
             .unwrap()
             .text;
-        assert!(!h.contains("KEYBODY"), "{h}");
+        assert!(
+            !h.contains("KEYBODY"),
+            "boundary deletion: key line survived"
+        );
     }
 
     /// CodeRabbit on #787: a blank line at the cap was lost (the head was

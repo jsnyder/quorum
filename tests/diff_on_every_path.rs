@@ -500,6 +500,54 @@ fn deep_keeps_the_diff_when_a_large_view_is_cut() {
     );
 }
 
+/// When the diff alone outgrows `--deep`'s byte budget (here `<`, which
+/// the agent escapes to four bytes), the diff itself is cut. The request
+/// must say so instead of letting `diff_follows` promise it (quorum on
+/// #787).
+#[test]
+fn deep_says_so_when_the_diff_itself_is_cut() {
+    let (dir, _subject, diff_path) = project();
+    let big = dir.path().join("src").join("angle.rs");
+    let line = "<".repeat(150);
+    let src: String = (0..400).map(|_| format!("{line}\n")).collect();
+    std::fs::write(&big, &src).unwrap();
+    let removed: String = (0..400).map(|_| format!("-{line}>\n")).collect();
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/angle.rs b/src/angle.rs\n--- a/src/angle.rs\n+++ b/src/angle.rs\n@@ -1,400 +1,400 @@\n{removed}{added}"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, prompts) = review(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--deep".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            big.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(prompts.len(), 1, "{stderr}");
+    let prompt = &prompts[0];
+    assert!(
+        prompt.contains("\"diff_follows\":true"),
+        "the view carries hunks:\n{stderr}"
+    );
+    assert!(
+        prompt.contains("The size limit cut this view"),
+        "the request must say the diff is cut"
+    );
+    assert!(
+        prompt.contains("the diff after the code is cut too"),
+        "the cut note must name the diff"
+    );
+}
+
 /// The daemon has no diff path: it reviews whole files and never sees the
 /// patch. `--daemon --diff-file` used to accept the flag and ignore it.
 #[test]

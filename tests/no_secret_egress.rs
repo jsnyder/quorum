@@ -195,7 +195,7 @@ fn assert_no_key_body(label: &str, bodies: &[String]) {
     for b in bodies {
         assert!(
             !b.contains("KEYBODY"),
-            "{label}: private-key material reached the endpoint:\n{b}"
+            "{label}: private-key material reached the endpoint (body not printed: it holds the fixture key)"
         );
     }
 }
@@ -269,6 +269,36 @@ fn a_focused_view_inside_a_key_does_not_leave_the_process() {
     assert!(
         bodies.iter().all(|b| b.contains("focused")),
         "every request must carry the focused view, or this proves nothing"
+    );
+}
+
+/// Codex on #787: a diff that removes a multiline `password =` assignment
+/// and inserts a line before the new one. The old credential is in no file
+/// on disk, and the hunk's `-` prefixes broke the pattern; it reached the
+/// model under `--ensemble`.
+#[test]
+fn a_replaced_multiline_credential_does_not_leave_the_process() {
+    let src = "fn a() {}\nlet note = 1;\nlet password =\n    \"NEWSECRETVALUE-xyz\";\nfn b() {}\n"
+        .to_string();
+    let diff = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -2,2 +2,3 @@\n-let password =\n-    \"OLDSECRETVALUE-xyz\";\n+let note = 1;\n+let password =\n+    \"NEWSECRETVALUE-xyz\";\n";
+    let bodies = diff_review_bodies(
+        &[("c.rs", src)],
+        diff,
+        "c.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert!(!bodies.is_empty(), "no request reached the endpoint");
+    for b in &bodies {
+        assert!(
+            !b.contains("OLDSECRETVALUE") && !b.contains("NEWSECRETVALUE"),
+            "a credential reached the endpoint"
+        );
+    }
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("unified diff for this file")),
+        "the hunk must be sent, or this proves nothing"
     );
 }
 
