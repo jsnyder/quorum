@@ -1079,8 +1079,8 @@ fn an_oversized_daemon_request_without_a_diff_fails_that_file_only() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "a partial daemon failure with findings, as partial_daemon_failure_is_never_reported_clean pins; stderr:\n{stderr}"
+        Some(3),
+        "a file that failed to review is exit 3 even with findings (#753, #795); stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("over the daemon's request size limit"),
