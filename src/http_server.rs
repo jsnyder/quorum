@@ -58,6 +58,12 @@ pub struct ReviewResponse {
     /// whole-file one as diff-scoped.
     #[serde(default)]
     pub diff_applied: bool,
+    /// True when the daemon matched this file to a section of the diff
+    /// (`pipeline::diff_names_file`). The daemon resolves the path itself;
+    /// in another mount namespace it can fail to, and would stamp every
+    /// finding outside the diff. The CLI compares this with its own match.
+    #[serde(default)]
+    pub diff_names_file: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -201,24 +207,20 @@ async fn review(
             out
         }
     };
-    // #786: the diff goes through the one strict parser, and the ranges are
-    // read off that parse, as `run_review` does (#769).
-    let parsed_diff = req
-        .diff
-        .as_deref()
-        .map(crate::diff::ParsedDiff::parse)
-        .transpose()
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("malformed diff: {e}")))?;
-    let diff_ranges = parsed_diff
-        .as_ref()
-        .map(crate::diff::ParsedDiff::ranges)
-        .filter(|r| !r.is_empty());
+    // #786: parsed and ranged as `run_review` does, by the same function.
+    let (parsed_diff, diff_ranges) = match req.diff.as_deref().map(pipeline::parse_diff) {
+        Some(Ok((parsed, ranges))) => (Some(Arc::new(parsed)), ranges),
+        Some(Err(e)) => {
+            return Err((StatusCode::BAD_REQUEST, format!("malformed diff: {e}")));
+        }
+        None => (None, None),
+    };
     let pipeline_cfg = PipelineConfig {
         models,
         feedback,
         complexity_threshold: req.complexity_threshold,
         diff_ranges,
-        parsed_diff: parsed_diff.map(Arc::new),
+        parsed_diff,
         // User rules live beside the feedback log in the state dir (#716).
         user_rules_dir: state
             .feedback_store
@@ -232,14 +234,9 @@ async fn review(
     // it. Checked before any review, as `run_review` does, since the view
     // is otherwise built only when a model is configured.
     let file_path = std::path::Path::new(&req.file_path);
-    pipeline::change_view(
-        file_path,
-        &req.code,
-        None,
-        &pipeline_cfg,
-        pipeline::ViewScope::WholeFile,
-    )
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("{e}")))?;
+    pipeline::check_diff_matches(file_path, &req.code, &pipeline_cfg)
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, format!("{e}")))?;
+    let diff_names_file = pipeline::diff_names_file(file_path, &pipeline_cfg);
 
     let result = pipeline::review_source(
         file_path,
@@ -263,6 +260,7 @@ async fn review(
         findings: result.findings,
         cache_hit,
         diff_applied: req.diff.is_some(),
+        diff_names_file,
     }))
 }
 
@@ -562,12 +560,37 @@ mod tests {
             review.diff_applied,
             "the daemon must confirm it used the diff"
         );
+        assert!(
+            review.diff_names_file,
+            "the daemon must say it matched the file to the diff"
+        );
         let unwrap = review
             .findings
             .iter()
             .find(|f| f.line_start == 6)
             .unwrap_or_else(|| panic!("no finding on line 6: {:?}", review.findings));
         assert_eq!(unwrap.in_diff, Some(false));
+    }
+
+    /// A path the daemon cannot resolve to the diff's (another mount
+    /// namespace, a relative path from another cwd) is reviewed as a file
+    /// the diff does not name, and the response says so, so the CLI can
+    /// tell that from the file it matched itself.
+    #[tokio::test]
+    async fn review_endpoint_reports_a_file_it_could_not_match_to_the_diff() {
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({
+                "file_path": "not/on/this/machine/a.rs",
+                "code": DIFF_SRC,
+                "diff": DIFF_A,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let review: ReviewResponse = serde_json::from_slice(&body).unwrap();
+        assert!(review.diff_applied);
+        assert!(!review.diff_names_file);
     }
 
     /// Without a diff there is nothing to confirm.

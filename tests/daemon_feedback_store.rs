@@ -15,17 +15,15 @@ use tempfile::TempDir;
 
 /// Start the daemon with `HOME` at `home` and `QUORUM_HOME` at `quorum_home`
 /// (which need not exist).
-fn start_daemon(home: &Path, quorum_home: &Path) -> (support::daemon::Daemon, u16) {
-    let daemon = support::daemon::start(
+fn start_daemon(home: &Path, quorum_home: &Path) -> support::daemon::Daemon {
+    support::daemon::start(
         || {
             let mut cmd = support::quorum_std(home);
             cmd.env("QUORUM_HOME", quorum_home);
             cmd
         },
         home,
-    );
-    let port = daemon.port;
-    (daemon, port)
+    )
 }
 
 fn review_via_daemon(port: u16) -> Output {
@@ -55,9 +53,9 @@ fn unreadable_feedback_store_fails_the_daemon_review_with_the_reason() {
         b"\xff\xfe not utf-8\n",
     )
     .unwrap();
-    let (_daemon, port) = start_daemon(daemon_home.path(), daemon_home.path());
+    let daemon = start_daemon(daemon_home.path(), daemon_home.path());
 
-    let output = review_via_daemon(port);
+    let output = review_via_daemon(daemon.port);
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
@@ -79,13 +77,13 @@ fn a_daemon_on_a_state_dir_that_does_not_exist_yet_reviews_normally() {
     let home = TempDir::new().unwrap();
     let fresh = home.path().join("not-created-yet");
     assert!(!fresh.exists());
-    let (_daemon, port) = start_daemon(home.path(), &fresh);
+    let daemon = start_daemon(home.path(), &fresh);
     assert!(
         fresh.is_dir(),
         "the daemon creates its state dir at startup, as the CLI does"
     );
 
-    let output = review_via_daemon(port);
+    let output = review_via_daemon(daemon.port);
 
     assert_eq!(
         output.status.code(),
@@ -122,9 +120,9 @@ fn unreadable_feedback_store_fails_daemon_stats_with_the_reason() {
         b"\xff\xfe not utf-8\n",
     )
     .unwrap();
-    let (_daemon, port) = start_daemon(daemon_home.path(), daemon_home.path());
+    let daemon = start_daemon(daemon_home.path(), daemon_home.path());
 
-    let response = http_get(port, "/stats");
+    let response = http_get(daemon.port, "/stats");
 
     assert!(
         response.starts_with("HTTP/1.1 500"),
@@ -146,9 +144,9 @@ fn unreadable_feedback_store_fails_daemon_stats_with_the_reason() {
 #[test]
 fn daemon_stats_reports_the_feedback_count_of_a_readable_store() {
     let daemon_home = TempDir::new().unwrap();
-    let (_daemon, port) = start_daemon(daemon_home.path(), daemon_home.path());
+    let daemon = start_daemon(daemon_home.path(), daemon_home.path());
 
-    let response = http_get(port, "/stats");
+    let response = http_get(daemon.port, "/stats");
 
     assert!(
         response.starts_with("HTTP/1.1 200"),

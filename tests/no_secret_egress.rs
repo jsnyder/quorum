@@ -428,6 +428,12 @@ fn daemon_diff_review_sends_no_secret() {
         ],
     );
     let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+    // `assert_no_canary` checks this too; stated here because the two
+    // `.all()` checks below would pass on no bodies at all.
+    assert!(
+        !bodies.is_empty(),
+        "the daemon sent the model nothing, so this proves nothing"
+    );
     assert_no_canary("--daemon --diff-file", &bodies);
     assert!(
         bodies.iter().all(|b| !b.contains(&CANARY[3..])),

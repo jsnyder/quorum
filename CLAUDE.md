@@ -190,6 +190,9 @@ Every integration test spawns the binary through `tests/support/mod.rs`:
 | `support::with_cassette(home, name, f)` | exercises the LLM path off a recorded response (free) |
 | `support::with_cassette_status(home, status, name, f)` | the same, answered with an HTTP status (a provider error) |
 | `support::quorum_relocated(home, dir)` + `support::with_cassette_on(cmd, status, name, f)` | the binary linked into `dir`, to test files beside it (`dir/skills/`), on or off a cassette |
+| `support::with_cassette_env(status, name, f)` | the cassette server's env vars instead of a command, for a process built more than once or as a `std::process::Command` (a daemon); apply them only to a command a helper here built, after it sanitised the env |
+| `support::daemon::start(make, watch_dir)` | a `quorum daemon` from `make`, a closure returning e.g. `support::quorum_std_with_quorum_home(dir)`, on a free port, killed on drop; `.port` |
+| `support::daemon::review_on_cassette(home, name, args)` | `review --daemon <args>` against a daemon of its own on a cassette; returns the output and the daemon's model requests |
 | `support::quorum_live(home)` | real paid call; requires `QUORUM_TEST_LIVE=1` |
 
 `tests/spawn_helper_guard.rs` fails if a test reaches the binary any other way,

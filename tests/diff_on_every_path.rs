@@ -701,17 +701,20 @@ fn daemon_with_a_diff_that_does_not_match_is_exit_3() {
 
 /// A stand-in daemon on a loopback port. `/health` answers like a real
 /// one, advertising the `diff` capability only when `health_diff`; `/review`
-/// answers with no findings and never confirms the diff, as a daemon older
-/// than #786 that ignored the unknown field would. Every request is
-/// recorded until [`FakeDaemon::stop`].
+/// answers `review_reply`. Every request is recorded until
+/// [`FakeDaemon::stop`].
 struct FakeDaemon {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: std::thread::JoinHandle<Vec<String>>,
 }
 
+/// What a daemon older than #786 answers: no findings, and nothing about
+/// the `diff` field it ignored.
+const UNCONFIRMED_REVIEW: &str = r#"{"findings":[],"cache_hit":false}"#;
+
 impl FakeDaemon {
-    fn start(health_diff: bool) -> Self {
+    fn start(health_diff: bool, review_reply: &'static str) -> Self {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -746,7 +749,7 @@ impl FakeDaemon {
                         r#"{{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0{diff}}}"#
                     )
                 } else {
-                    r#"{"findings":[],"cache_hit":false}"#.to_owned()
+                    review_reply.to_owned()
                 };
                 write!(
                     reader.get_mut(),
@@ -791,7 +794,7 @@ fn review_on_fake_daemon(daemon: &FakeDaemon) -> std::process::Output {
 /// sent `/review`, the request that would run the model.
 #[test]
 fn a_daemon_without_the_diff_capability_is_exit_3_before_any_review() {
-    let daemon = FakeDaemon::start(false);
+    let daemon = FakeDaemon::start(false, UNCONFIRMED_REVIEW);
     let out = review_on_fake_daemon(&daemon);
     let seen = daemon.stop();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -811,7 +814,7 @@ fn a_daemon_without_the_diff_capability_is_exit_3_before_any_review() {
 /// refused (exit 3), not shown as a diff-scoped review.
 #[test]
 fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
-    let daemon = FakeDaemon::start(true);
+    let daemon = FakeDaemon::start(true, UNCONFIRMED_REVIEW);
     let out = review_on_fake_daemon(&daemon);
     let seen = daemon.stop();
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -824,6 +827,26 @@ fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
     assert!(
         review.contains("\"diff\":") && review.contains("unwrap_or(0)"),
         "the request carries the diff: {review}"
+    );
+}
+
+/// A daemon that applied the diff but could not match the file to it (it
+/// resolves the path in another mount namespace, say) stamped every finding
+/// outside the diff, and the CLI would hide them all. This client matched
+/// the file, so the disagreement is exit 3, not an empty review.
+#[test]
+fn a_daemon_that_did_not_match_the_file_to_the_diff_is_exit_3() {
+    let daemon = FakeDaemon::start(
+        true,
+        r#"{"findings":[],"cache_hit":false,"diff_applied":true,"diff_names_file":false}"#,
+    );
+    let out = review_on_fake_daemon(&daemon);
+    daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("did not match") && stderr.contains("subject.rs"),
+        "{stderr}"
     );
 }
 
