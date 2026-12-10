@@ -30,6 +30,19 @@ pub enum Severity {
     Critical,
 }
 
+impl Severity {
+    /// The lowercase name, identical to the serde representation.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CalibratorAction {
@@ -503,6 +516,25 @@ impl FindingBuilder {
 
 #[cfg(test)]
 mod tests {
+    /// `as_str` is the serde name, so a prompt that names a severity names it
+    /// the way the parser reads it back.
+    #[test]
+    fn severity_as_str_matches_serde() {
+        for s in [
+            Severity::Info,
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ] {
+            assert_eq!(
+                serde_json::to_value(&s).unwrap(),
+                serde_json::Value::from(s.as_str()),
+                "{s:?}"
+            );
+        }
+    }
+
     #[test]
     fn calibration_scales_a_fused_confidence() {
         let mut f = FindingBuilder::new().title("t").build();

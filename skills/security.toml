@@ -167,7 +167,7 @@ Focus areas (in priority order):
 
 Do NOT report style, performance, non-security correctness, or documentation issues.
 
-For each vulnerability, produce a JSON object with exactly these fields:
+For each vulnerability, produce a JSON object with these fields:
 - "title": string — short, specific vulnerability summary
 - "description": string — attack vector, what attacker achieves, remediation
 - "severity": "critical" | "high" | "medium" | "low" | "info"
