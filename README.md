@@ -91,9 +91,11 @@ The **Advises** column is a coverage hint, not execution: quorum detects whether
 
 ## ast-grep Custom Rules
 
-quorum integrates [ast-grep](https://ast-grep.github.io/) as an extensible pattern engine. 20 bundled rules ship in `rules/` covering common patterns from feedback analysis of 1,666 confirmed true positives.
+quorum integrates [ast-grep](https://ast-grep.github.io/) as an extensible pattern engine. 88 bundled rules ship in `rules/` covering common patterns from feedback analysis of 1,666 confirmed true positives.
 
 ### Bundled rules
+
+A selection; every bundled rule is in `rules/<language>/`, listed per language in CLAUDE.md.
 
 | Rule | Language | What it catches |
 |------|----------|----------------|

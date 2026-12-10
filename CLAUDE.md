@@ -109,7 +109,7 @@ The base_url validator (`src/llm_client.rs::validate_base_url`) requires HTTPS b
 
 The **Advises** column is a coverage hint, not execution: quorum detects whether a linter is configured for the languages in a review and tells you when one is missing. It does not run linters or ingest their findings -- that path existed but had no caller and was deleted in #525. Run your linters from your own toolchain or CI.
 
-### ast-grep custom rules (82 bundled)
+### ast-grep custom rules (88 bundled)
 
 Bundled rules live in `rules/<language>/`. Users can add custom rules to `<state dir>/rules/<language>/` (`$QUORUM_HOME/rules/...` when set, else `~/.quorum/rules/...`; e.g. `~/.quorum/rules/typescript/my-rule.yml`). Both directories are scanned automatically when ast-grep is in PATH. The pipeline never derives the user rules root or the judge cache path itself: they are `PipelineConfig.user_rules_dir` / `judge_cache_path`, set by the CLI from the state dir and left `None` (no user rules, no persistent cache) in unit tests (#558).
 
@@ -117,7 +117,7 @@ Bundled rules by language:
 - **Python** (25): assert-in-prod-code, bare-except-pass, bare-except-with-logic, bind-all-interfaces, blocking-call-in-async, broad-exception-catch, db-connection-no-context-manager, eval-exec-non-literal, fastapi-unbounded-pagination, flask-debug-true, flask-unsafe-form-access, insecure-file-permissions, md5-usage, mutation-during-iteration, naive-url-blacklist, non-threadsafe-singleton, open-no-encoding, requests-verify-false, resource-no-context-manager, sqlalchemy-raw-query, subprocess-no-check, subprocess-shell-true, unreachable-except-clause, urlopen-no-context-manager, use-sys-exit
 - **TypeScript** (19): as-any-cast, bare-catch, console-log-non-test, cors-wildcard-origin, eval-non-literal, json-parse-as-type, non-literal-regexp, non-null-assertion, nullish-coalescing-preferred, path-traversal-join, promise-async-executor, sql-template-injection, sync-in-async, tautological-length, tls-reject-unauthorized-false, ts-regex-word-merge, ts-test-fixed-wait, ts-weak-crypto-random, unsafe-url-concat
 - **JavaScript** (3): bind-all-interfaces, bind-in-event-listener, console-log-artifact
-- **Rust** (9): block-on-in-async, builder-unwrap-or-default, expect-empty-message, handle-block-on-no-flavor-check, ignored-io-result, silent-error-conversion, string-byte-slice, unwrap-after-infallible, unwrap-on-duration-since
+- **Rust** (15): block-on-in-async, builder-unwrap-or-default, err-arm-swallowed, err-arm-warn-only, expect-empty-message, filter-map-ok, handle-block-on-no-flavor-check, if-let-ok-no-else, ignored-io-result, let-underscore-result, silent-error-conversion, string-byte-slice, unwrap-after-infallible, unwrap-on-duration-since, unwrap-or-default-on-fallible. The six silent-failure rules (#760) are `precision: speculative`: candidates the judge decides on, withheld without `--judge`
 - **Bash** (3): predictable-tmp, toctou-lock-touch, unsafe-grep-variable
 - **YAML** (3): float-zero-fallback, ha-jinja-loop-scoped-reassignment, ha-template-none-fallback
 - **Go** (18): bare-error-format, bind-all-interfaces, defer-in-loop, empty-error-check, error-sprintf, errors-new-fmt, exec-command-variable, http-body-not-closed, ignored-error-return, init-side-effects, mutex-copy, nil-map-assign, range-loop-variable-capture, sql-string-concat, string-byte-slice-in-loop, sync-pool-non-pointer, tls-insecure-skip, waitgroup-add-in-goroutine

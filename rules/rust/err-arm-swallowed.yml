@@ -1,0 +1,65 @@
+id: err-arm-swallowed
+language: Rust
+severity: hint
+message: "This `Err` arm does nothing, or returns an empty default (`None`, `{}`, `continue`, an empty collection), so the error is discarded. Check whether a caller needs to know: a permission error or a corrupt file that reads as \"absent\" makes the run look clean when it is not. Handle the cases you expect (e.g. `ErrorKind::NotFound`) and report or propagate the rest. Noise is expected here; the judge decides."
+note: "#760 (umbrella #759). An arm is exempt only when its whole guard is exactly one positive NotFound test (`e.kind() == ErrorKind::NotFound`, reversed, or `matches!(e.kind(), ErrorKind::NotFound)`): the missing-file case is usually the documented default. Any other guard (negated, compound, parenthesised) still matches and goes to the judge. Matches on a bare `std::env::var(..)` are exempt too (unset is not an error; a chained `.and_then(..)` is not exempt). An optional `return` before the default counts, and so does a block holding only that default (`{ None }`, `{ return Vec::new(); }`). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+rule:
+  kind: match_arm
+  not:
+    any:
+      - matches: in-test-code
+      # A whitelist, not a blacklist of negations: exempt only when the whole
+      # guard is exactly one positive NotFound test (`x.kind() == NotFound`,
+      # reversed, or `matches!(x.kind(), NotFound)`). Anything else (negation
+      # in any spelling, `||`, `&&`, parentheses) goes to the judge. Kept
+      # identical to err-arm-warn-only's copy.
+      - has:
+          field: pattern
+          has:
+            field: condition
+            regex: '^\s*\w+\.kind\(\)\s*==\s*((std::)?io::)?(ErrorKind::)?NotFound\s*$|^\s*((std::)?io::)?(ErrorKind::)?NotFound\s*==\s*\w+\.kind\(\)\s*$|^\s*matches!\(\s*\w+\.kind\(\)\s*,\s*((std::)?io::)?(ErrorKind::)?NotFound\s*\)\s*$'
+      # A bare `env::var(..)` scrutinee only; a chained `.and_then(..)` can
+      # carry a real error.
+      - inside:
+          kind: match_block
+          inside:
+            kind: match_expression
+            has:
+              field: value
+              kind: call_expression
+              has:
+                field: function
+                regex: '^(std::)?env::var(_os)?$'
+  all:
+    - has:
+        field: pattern
+        regex: '^Err\b'
+    - has:
+        field: value
+        any:
+          - regex: '^(return\s+)?(\{\s*\}|\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))$'
+          # The same default as the block's only content, after any line
+          # comments: `{ None }`, `{ return Vec::new(); }`, `{ continue; }`.
+          - kind: block
+            regex: '^\{(\s|//[^\n]*\n)*((return\s+)?(\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))|return)\s*;?\s*\}$'
