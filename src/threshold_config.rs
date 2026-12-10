@@ -62,13 +62,9 @@ impl ThresholdConfig {
     /// [`StateFileError::Read`], [`StateFileError::Parse`] or
     /// [`StateFileError::Invalid`], naming `path`.
     pub fn load_from(path: &Path) -> Result<Option<Self>, StateFileError> {
-        let Some(content) = crate::calibrator_files::read_optional(path)? else {
+        let Some(config) = crate::calibrator_files::load_toml::<Self>(path)? else {
             return Ok(None);
         };
-        let config = Self::from_toml(&content).map_err(|source| StateFileError::Parse {
-            path: path.to_path_buf(),
-            source,
-        })?;
         config
             .validate()
             .map_err(|reason| StateFileError::Invalid {

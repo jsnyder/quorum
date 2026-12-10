@@ -103,15 +103,7 @@ impl CalibratorModel {
     ///
     /// [`StateFileError::Read`] or [`StateFileError::Parse`], naming `path`.
     pub fn load_from(path: &std::path::Path) -> Result<Option<Self>, StateFileError> {
-        let Some(content) = crate::calibrator_files::read_optional(path)? else {
-            return Ok(None);
-        };
-        Self::from_toml(&content)
-            .map(Some)
-            .map_err(|source| StateFileError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })
+        crate::calibrator_files::load_toml(path)
     }
 
     /// Normalize a finding title into a pattern family.
@@ -368,7 +360,11 @@ mod tests {
     fn written_model_loads_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("calibrator_model.toml");
-        crate::calibrator_files::write_atomic(&path, &make_model().to_toml().unwrap()).unwrap();
+        crate::calibrator_files::write_all_atomic(&[(
+            path.clone(),
+            make_model().to_toml().unwrap(),
+        )])
+        .unwrap();
         let loaded = CalibratorModel::load_from(&path).unwrap().unwrap();
         assert_eq!(loaded.word_lor.len(), 5);
     }

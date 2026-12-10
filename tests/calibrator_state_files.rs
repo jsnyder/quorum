@@ -69,6 +69,34 @@ fn absent_calibrator_files_review_as_before() {
     assert!(!stderr.contains("calibrator_"), "stderr: {stderr}");
 }
 
+/// Where a user lands after deleting a damaged model as the load error tells
+/// them to: composite thresholds with no model to score against. Not an
+/// error (it is the recovery path), but announced on stderr, not just traced.
+#[test]
+fn composite_thresholds_without_a_model_are_announced_on_stderr() {
+    let qhome = tempfile::tempdir().unwrap();
+    std::fs::write(
+        qhome.path().join("calibrator_thresholds.toml"),
+        "composite_model = true\n\n[suppress]\nprecision_target = 0.9\nthreshold = -1.0\n\n\
+         [boost]\nprecision_target = 0.9\nthreshold = 2.0\n",
+    )
+    .unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let out = review(qhome.path(), &clean_file(src.path()));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    for needle in [
+        "calibrator_thresholds.toml",
+        "calibrator_model.toml",
+        "quorum calibrate",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "stderr must mention {needle}: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn calibrate_fails_on_a_damaged_deployed_model_and_leaves_it_alone() {
     let qhome = tempfile::tempdir().unwrap();
