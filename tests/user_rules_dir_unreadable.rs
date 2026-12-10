@@ -138,3 +138,40 @@ fn an_unreadable_user_rules_language_dir_fails_the_review_with_exit_3() {
         "stderr must name the language dir; got:\n{stderr}"
     );
 }
+
+/// Codex on #779: with QUORUM_HOME at the project, the project's `rules/` is
+/// also the user rules root. The project pass loaded it leniently and the
+/// shared-root dedupe then skipped the user pass, so a malformed user rule
+/// was skipped and the review exited 0. The shared root is the user's, and
+/// gets the user root's strictness.
+#[test]
+fn a_project_rules_dir_that_is_the_user_root_is_loaded_strictly() {
+    let project = TempDir::new().unwrap();
+    std::fs::write(
+        project.path().join("Cargo.toml"),
+        "[package]\nname = \"p\"\n",
+    )
+    .unwrap();
+    let rust_rules = project.path().join("rules").join("rust");
+    std::fs::create_dir_all(&rust_rules).unwrap();
+    std::fs::write(rust_rules.join("bad.yml"), "not: valid: yaml: rule:").unwrap();
+    let src = project.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::copy("tests/fixtures/rust/clean.rs", src.join("lib.rs")).unwrap();
+
+    // Run from the project with a relative path, as a user would: the
+    // project root is then `.`, and `./rules` is the user root spelled
+    // differently.
+    let out = support::quorum_with_quorum_home(project.path())
+        .current_dir(project.path())
+        .args(["review", "--json", "src/lib.rs"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("cannot load user rules") && stderr.contains("bad.yml"),
+        "stderr:\n{stderr}"
+    );
+}

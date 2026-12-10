@@ -232,8 +232,23 @@ pub fn load_rules(
         .chain(user_rules_dir)
         .collect();
 
+    // Strictness is decided before roots are deduplicated (Codex on #779):
+    // when the project's `rules/` is the user root under another spelling
+    // (QUORUM_HOME at the project, reviewed as `src/x.rs`), the project pass
+    // comes first and the user pass is then skipped as already loaded, so
+    // that directory must be loaded as the user root. A root that is itself
+    // a symlink is never matched this way; the symlink checks below decide it.
+    let is_symlink =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let user_canonical = user_rules_dir
+        .filter(|u| !is_symlink(u))
+        .and_then(|u| std::fs::canonicalize(u).ok());
+
     for rules_dir in roots {
-        let is_user_root = user_rules_dir == Some(rules_dir);
+        let is_user_root = user_rules_dir == Some(rules_dir)
+            || (user_canonical.is_some()
+                && !is_symlink(rules_dir)
+                && std::fs::canonicalize(rules_dir).ok() == user_canonical);
         let unreadable = |e: std::io::Error| {
             anyhow::anyhow!(
                 "cannot read the user rules directory {}: {e}. Fix its permissions, \
