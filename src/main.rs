@@ -2020,8 +2020,10 @@ mod axes_tests {
     fn hunks_missing_warning_neutralises_control_characters_in_the_path() {
         let w = hunks_missing_warning("src/\u{1b}[2K\u{1b}[1Gok.rs\nforged line");
         assert!(!w.chars().any(char::is_control), "{w:?}");
+        // The path, neutralised; the prose around it is free to change.
+        assert!(w.starts_with("warning: "), "{w:?}");
         assert!(
-            w.starts_with("warning: src/\u{FFFD}[2K\u{FFFD}[1Gok.rs forged line: the diff marks"),
+            w.contains("src/\u{FFFD}[2K\u{FFFD}[1Gok.rs forged line"),
             "{w:?}"
         );
     }

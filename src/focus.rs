@@ -343,16 +343,27 @@ pub fn hunks_for_file(diff: &str, matches: &dyn Fn(&str) -> bool) -> Option<File
         let in_hunk = old_left > 0 || new_left > 0;
         let mut is_header = false;
         if !in_hunk {
+            // Every section boundary ends the previous file: `diff --git`,
+            // a `--- ` old-side header (plain `diff -u` has nothing else),
+            // and a `+++ ` that names no `b/` file (`+++ /dev/null` for a
+            // deletion). Without this, a deleted file's hunks were appended
+            // to the file before it.
             if line.starts_with("diff --git ") {
+                in_file = false;
                 section_creates = false;
                 continue;
             }
-            if line.starts_with("new file mode ") || line == "--- /dev/null" {
+            if line.starts_with("new file mode ") {
                 section_creates = true;
                 continue;
             }
-            if let Some(path) = line.strip_prefix("+++ b/") {
-                in_file = matches(path);
+            if line.starts_with("--- ") {
+                in_file = false;
+                section_creates |= line == "--- /dev/null";
+                continue;
+            }
+            if let Some(header) = line.strip_prefix("+++ ") {
+                in_file = header.strip_prefix("b/").is_some_and(matches);
                 creates_file |= in_file && section_creates;
                 section_creates = false;
                 continue;
@@ -704,6 +715,26 @@ mod tests {
         let two = format!("{git_new}{}", prepend.replace("x.rs", "y.rs"));
         assert!(!hunks_for_file(&two, &|p| p == "y.rs").unwrap().creates_file);
         assert!(hunks_for_file(&two, &|p| p == "x.rs").unwrap().creates_file);
+    }
+
+    /// CodeRabbit on #773: `in_file` survived into the next file's section
+    /// when that file was deleted (`+++ /dev/null` is no `+++ b/` line), so
+    /// the deleted file's hunks were sent as a.rs's diff. Every section
+    /// boundary ends the previous file, with or without `diff --git`.
+    #[test]
+    fn hunks_for_file_stops_at_a_deleted_files_section() {
+        let own = "@@ -1,1 +1,1 @@\n-a\n+b\n";
+        let git = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{own}diff --git a/z.rs b/z.rs\ndeleted file mode 100644\n--- a/z.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-z1\n-z2\n"
+        );
+        let plain = format!(
+            "--- a/a.rs\n+++ b/a.rs\n{own}--- a/z.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-z1\n-z2\n"
+        );
+        for (name, diff) in [("git", git), ("plain", plain)] {
+            let h = hunks_for_file(&diff, &|p| p == "a.rs").unwrap();
+            assert_eq!(h.text, own, "{name}: only a.rs's own hunks");
+            assert!(!h.creates_file, "{name}");
+        }
     }
 
     /// Codex on #773: a prepend-only `-U0` change on the whole-file

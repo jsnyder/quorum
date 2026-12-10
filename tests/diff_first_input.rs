@@ -43,8 +43,12 @@ fn write_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 /// The user message of each request the binary sent, one string per request.
 /// The whole prompt per request, system then user: the file-stable part
 /// (context, code) is the system message and the axis is the user message.
+/// Fails when no request was sent or one carried no prompt text, so a
+/// caller's `for body in ...` loop cannot pass by running zero times or
+/// over an empty body.
 fn user_message_per_request(sent: &[serde_json::Value]) -> Vec<String> {
-    sent.iter()
+    let bodies: Vec<String> = sent
+        .iter()
         .map(|req| {
             req["messages"]
                 .as_array()
@@ -55,7 +59,13 @@ fn user_message_per_request(sent: &[serde_json::Value]) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
-        .collect()
+        .collect();
+    assert!(!bodies.is_empty(), "the binary sent no LLM request");
+    assert!(
+        bodies.iter().all(|b| !b.trim().is_empty()),
+        "a request carried no system or user text: {sent:?}"
+    );
+    bodies
 }
 
 /// Every prompt the binary sent, concatenated.
@@ -82,13 +92,31 @@ fn filename_of(body: &str) -> String {
 
 /// The metadata's `view` as (`kind`, `diff_follows`, `new_file`), read from
 /// the parsed JSON so the assertion does not depend on key order.
-fn view_of(body: &str) -> (String, bool, bool) {
-    let v = &metadata_of(body)["view"];
-    (
-        v["kind"].as_str().unwrap_or("<none>").to_string(),
-        v["diff_follows"].as_bool().unwrap_or(false),
-        v["new_file"].as_bool().unwrap_or(false),
-    )
+/// `None` when the metadata has no `view`; a `view` missing a field, or
+/// holding one of the wrong type, fails the test rather than reading as
+/// `false`.
+fn view_of(body: &str) -> Option<(String, bool, bool)> {
+    let meta = metadata_of(body);
+    let v = meta.get("view")?;
+    let field = |k: &str| {
+        v.get(k)
+            .unwrap_or_else(|| panic!("view metadata lacks {k:?}: {v}"))
+    };
+    let flag = |k: &str| {
+        field(k)
+            .as_bool()
+            .unwrap_or_else(|| panic!("view {k:?} is not a bool: {v}"))
+    };
+    let kind = field("kind")
+        .as_str()
+        .unwrap_or_else(|| panic!("view \"kind\" is not a string: {v}"))
+        .to_string();
+    Some((kind, flag("diff_follows"), flag("new_file")))
+}
+
+/// What `view_of` returns for a view of `kind` with these flags.
+fn view(kind: &str, diff_follows: bool, new_file: bool) -> Option<(String, bool, bool)> {
+    Some((kind.to_string(), diff_follows, new_file))
 }
 
 #[test]
@@ -113,7 +141,7 @@ fn diff_file_sends_the_focused_view_not_the_whole_file() {
     for body in user_message_per_request(&sent) {
         assert_eq!(
             view_of(&body),
-            ("focused".to_string(), true, false),
+            view("focused", true, false),
             "the metadata must state the focused view:\n{body}"
         );
         assert!(
@@ -208,9 +236,9 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
             "{name}: diff section presence:\n{body}"
         );
         let expected = if name == "deletion-only" {
-            ("whole".to_string(), true, false)
+            view("whole", true, false)
         } else {
-            ("<none>".to_string(), false, false)
+            None
         };
         assert_eq!(
             view_of(&body),
@@ -258,7 +286,7 @@ fn whole_file_fallback_still_sends_the_diff() {
     for body in review_with_diff(&small, &diff_path) {
         assert_eq!(
             view_of(&body),
-            ("whole".to_string(), true, false),
+            view("whole", true, false),
             "the metadata must state a whole view with a diff:\n{body}"
         );
         let code = body
@@ -295,7 +323,7 @@ fn new_file_is_announced_not_repeated_as_a_diff() {
     for body in review_with_diff(&fresh, &diff_path) {
         assert_eq!(
             view_of(&body),
-            ("whole".to_string(), false, true),
+            view("whole", false, true),
             "the metadata must state a new file:\n{body}"
         );
         assert!(
@@ -357,11 +385,7 @@ fn changed_lines_without_hunk_text_are_announced_and_listed() {
             body.contains("===== changed lines (no diff text found for this file): 2 ====="),
             "the changed lines must reach the model:\n{body}"
         );
-        assert_eq!(
-            view_of(&body),
-            ("whole".to_string(), false, false),
-            "{body}"
-        );
+        assert_eq!(view_of(&body), view("whole", false, false), "{body}");
     }
 }
 
