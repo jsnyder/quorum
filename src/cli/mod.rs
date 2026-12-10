@@ -139,6 +139,9 @@ pub fn validate_k(s: &str) -> Result<usize, String> {
 }
 
 /// Validate `--parallel` for `quorum review`. Range: 1..=64.
+/// `review --parallel` when not given.
+pub const DEFAULT_PARALLEL: usize = 4;
+
 pub fn validate_parallel(s: &str) -> Result<usize, String> {
     let n: usize = s
         .parse()
@@ -683,7 +686,7 @@ pub struct ReviewOpts {
     pub skip_context7: bool,
 
     /// Max concurrent LLM calls (default: 4, range: 1..=64)
-    #[arg(long, default_value = "4", value_parser = validate_parallel)]
+    #[arg(long, default_value_t = DEFAULT_PARALLEL, value_parser = validate_parallel)]
     pub parallel: usize,
 
     /// Enable structured tracing to ~/.quorum/trace.jsonl (also: QUORUM_TRACE=1)

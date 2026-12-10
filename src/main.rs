@@ -2933,6 +2933,22 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // `#[arg(required = true, num_args = 1..)]` on `ReviewOpts.files`
     // (issue #89). The redundant handler-level guard was removed.
 
+    // If --daemon flag is set, send requests to running daemon. First, before
+    // tracing is set up: every flag the daemon does not honour (`--trace`,
+    // `--mode plan|docs` and `--axes` among them) is refused there (#792).
+    if opts.daemon {
+        // The daemon path uses reqwest::blocking and synchronous file I/O.
+        // Keep it off Tokio's runtime so its blocking client can shut down
+        // without panicking in an asynchronous context.
+        return match tokio::task::spawn_blocking(move || run_review_via_daemon(&opts)).await {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("Error: daemon review worker failed: {}", e);
+                3
+            }
+        };
+    }
+
     // Initialize structured tracing if --trace flag or QUORUM_TRACE=1 env var
     let trace_enabled = opts.trace
         || std::env::var("QUORUM_TRACE")
@@ -2950,12 +2966,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         None
     };
 
-    // Prose review modes are not yet supported with --daemon or --deep.
-    if opts.mode.is_prose() && (opts.daemon || opts.deep) {
+    // Prose review modes are not yet supported with --deep. (With --daemon
+    // they are refused with the daemon's other flags, #792.)
+    if opts.mode.is_prose() && opts.deep {
         eprintln!(
-            "error: --mode {} is not supported with {} yet",
-            opts.mode,
-            if opts.daemon { "--daemon" } else { "--deep" }
+            "error: --mode {} is not supported with --deep yet",
+            opts.mode
         );
         return 3;
     }
@@ -2967,26 +2983,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             opts.mode,
         );
         return 3;
-    }
-
-    // --axes is not supported with --daemon (daemon has its own review path).
-    if opts.daemon && !opts.axes.is_empty() {
-        eprintln!("error: --axes is not supported with --daemon");
-        return 3;
-    }
-
-    // If --daemon flag is set, send requests to running daemon
-    if opts.daemon {
-        // The daemon path uses reqwest::blocking and synchronous file I/O.
-        // Keep it off Tokio's runtime so its blocking client can shut down
-        // without panicking in an asynchronous context.
-        return match tokio::task::spawn_blocking(move || run_review_via_daemon(&opts)).await {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("Error: daemon review worker failed: {}", e);
-                3
-            }
-        };
     }
 
     // Warn on mode/extension mismatch (advisory, never blocks the review).
@@ -5042,19 +5038,115 @@ async fn run_daemon(opts: cli::DaemonOpts) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
-    // The daemon holds one long-lived LLM client, so a per-request cache
-    // bypass cannot be honoured. Reject rather than accept-and-ignore: a flag
-    // that silently does nothing is the failure mode this release exists to
-    // remove.
-    if opts.no_cache {
-        eprintln!(
-            "error: --no-cache is not supported with --daemon.\n\
-             The daemon shares one LLM client across requests, so cache bypass \
-             is a process-level setting.\n\
-             Start the daemon with QUORUM_BYPASS_PROXY_CACHE=1, or drop --daemon \
-             for a one-off uncached review."
+/// #792: every review flag the user set that `--daemon` would not honour.
+///
+/// The daemon reviews with its own process-level configuration; the client
+/// sends it only the file, `--model`, `--complexity-threshold` and the diff.
+/// A flag outside that set used to be dropped without a word (`--judge` ran
+/// no judge), so `run_review` refuses the run when this is non-empty.
+///
+/// The destructuring below is exhaustive on purpose: do not add `..`. A new
+/// `ReviewOpts` field then fails to compile here until it is classified as
+/// honoured by the daemon path or refused.
+fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
+    let cli::ReviewOpts {
+        // Honoured: read by `run_review_via_daemon` or sent to the daemon.
+        files: _,
+        json: _,
+        no_color: _,
+        daemon: _,
+        daemon_port: _,
+        model: _,
+        complexity_threshold: _,
+        diff_file: _,
+        show_out_of_diff: _,
+        // Not read by any path, the local one included, so refusing it here
+        // would wrongly blame the daemon.
+        provenance: _,
+        // Refused: the daemon path does not read them.
+        ensemble,
+        reasoning_effort,
+        deep,
+        compact,
+        show_suppressed,
+        framework,
+        skip_context7,
+        parallel,
+        // The review runs in the daemon process, so the client's trace file
+        // would get none of the pipeline's spans.
+        trace,
+        fast,
+        caller,
+        mode,
+        axes,
+        // The daemon shares one LLM client, so cache bypass is a
+        // process-level setting (QUORUM_BYPASS_PROXY_CACHE at daemon start).
+        no_cache,
+        judge,
+        judge_model,
+        github_pr,
+        github_token,
+        github_repo,
+    } = opts;
+
+    let mode_flag = match mode {
+        review_mode::ReviewMode::Code => None,
+        review_mode::ReviewMode::Plan => Some("--mode plan"),
+        review_mode::ReviewMode::Docs => Some("--mode docs"),
+        review_mode::ReviewMode::Tests => Some("--mode tests"),
+        review_mode::ReviewMode::Release => Some("--mode release"),
+    };
+    [
+        (*deep, "--deep"),
+        (*ensemble, "--ensemble"),
+        (!axes.is_empty(), "--axes"),
+        (*judge, "--judge"),
+        (judge_model.is_some(), "--judge-model"),
+        (reasoning_effort.is_some(), "--reasoning-effort"),
+        (!framework.is_empty(), "--framework"),
+        (*skip_context7, "--skip-context7"),
+        (*fast, "--fast"),
+        (*parallel != cli::DEFAULT_PARALLEL, "--parallel"),
+        (*no_cache, "--no-cache"),
+        (*compact, "--compact"),
+        (*show_suppressed, "--show-suppressed"),
+        (*trace, "--trace"),
+        (caller.is_some(), "--caller"),
+        (github_pr.is_some(), "--github-pr"),
+        (github_token.is_some(), "--github-token"),
+        (github_repo.is_some(), "--github-repo"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .chain(mode_flag)
+    .collect()
+}
+
+/// The refusal for [`daemon_ignored_flags`]: one message naming them all,
+/// and the way out.
+fn daemon_ignored_flags_message(flags: &[&str]) -> String {
+    let mut msg = format!(
+        "error: --daemon does not honour {}: the daemon reviews with its own configuration and would ignore {}.\n\
+         To use {}, drop --daemon; to review through the daemon, drop {}.",
+        flags.join(", "),
+        if flags.len() == 1 { "it" } else { "them" },
+        if flags.len() == 1 { "it" } else { "them" },
+        if flags.len() == 1 { "it" } else { "them" },
+    );
+    if flags.contains(&"--no-cache") {
+        msg.push_str(
+            "\nFor --no-cache: the daemon shares one LLM client across requests, so start it \
+             with QUORUM_BYPASS_PROXY_CACHE=1 to bypass the proxy cache.",
         );
+    }
+    msg
+}
+
+fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
+    // #792: refused before any request, rather than accepted and ignored.
+    let ignored = daemon_ignored_flags(opts);
+    if !ignored.is_empty() {
+        eprintln!("{}", daemon_ignored_flags_message(&ignored));
         return 3;
     }
 
@@ -5428,6 +5520,89 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         3
     } else {
         output::compute_exit_code(&all_findings)
+    }
+}
+
+#[cfg(test)]
+mod daemon_ignored_flags_tests {
+    use super::{cli, daemon_ignored_flags, daemon_ignored_flags_message};
+    use clap::Parser;
+
+    fn ignored(extra: &[&str]) -> Vec<&'static str> {
+        let mut args = vec!["quorum", "--daemon"];
+        args.extend_from_slice(extra);
+        args.push("f.rs");
+        daemon_ignored_flags(&cli::ReviewOpts::try_parse_from(args).unwrap())
+    }
+
+    /// Every flag the daemon path does not read, set, is named; one set
+    /// flag names only itself.
+    #[test]
+    fn each_refused_flag_is_named() {
+        let cases: &[(&[&str], &str)] = &[
+            (&["--judge"], "--judge"),
+            (&["--judge-model", "m"], "--judge-model"),
+            (&["--deep"], "--deep"),
+            (&["--ensemble"], "--ensemble"),
+            (&["--axes", "security"], "--axes"),
+            (&["--reasoning-effort", "high"], "--reasoning-effort"),
+            (&["--framework", "home-assistant"], "--framework"),
+            (&["--skip-context7"], "--skip-context7"),
+            (&["--fast"], "--fast"),
+            (&["--parallel", "2"], "--parallel"),
+            (&["--no-cache"], "--no-cache"),
+            (&["--compact"], "--compact"),
+            (&["--show-suppressed"], "--show-suppressed"),
+            (&["--trace"], "--trace"),
+            (&["--caller", "x"], "--caller"),
+            (&["--github-pr", "1"], "--github-pr"),
+            (&["--github-token", "t"], "--github-token"),
+            (&["--github-repo", "o/r"], "--github-repo"),
+            (&["--mode", "plan"], "--mode plan"),
+            (&["--mode", "docs"], "--mode docs"),
+            (&["--mode", "tests"], "--mode tests"),
+            (&["--mode", "release"], "--mode release"),
+        ];
+        for (args, flag) in cases {
+            assert_eq!(ignored(args), vec![*flag], "args: {args:?}");
+        }
+    }
+
+    /// The flags the daemon path honours, and defaults spelled out, refuse
+    /// nothing.
+    #[test]
+    fn honoured_flags_and_defaults_are_not_refused() {
+        assert!(ignored(&[]).is_empty());
+        assert!(
+            ignored(&[
+                "--json",
+                "--no-color",
+                "--daemon-port",
+                "9000",
+                "--model",
+                "a,b",
+                "--complexity-threshold",
+                "10",
+                "--diff-file",
+                "d.patch",
+                "--show-out-of-diff",
+                "--mode",
+                "code",
+                "--parallel",
+                "4",
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn message_names_every_flag_and_the_way_out() {
+        let msg = daemon_ignored_flags_message(&["--judge", "--deep"]);
+        assert!(msg.contains("--judge, --deep"), "{msg}");
+        assert!(msg.contains("drop --daemon"), "{msg}");
+        assert!(!msg.contains("QUORUM_BYPASS_PROXY_CACHE"), "{msg}");
+        let msg = daemon_ignored_flags_message(&["--no-cache"]);
+        assert!(msg.contains("QUORUM_BYPASS_PROXY_CACHE=1"), "{msg}");
     }
 }
 
