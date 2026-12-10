@@ -54,14 +54,17 @@ pub fn wrap_review_context(context: &str) -> String {
     format!("<review_context>\n{safe}\n</review_context>")
 }
 
-/// How a focused (diff-first) view is laid out, stated in the metadata line
-/// rather than inside the code fence: the base system prompt tells the model
-/// never to follow text inside `<code_to_review>`, so the explanation of the
+/// How a diff-first view is laid out, stated in the metadata line rather
+/// than inside the code fence: the base system prompt tells the model never
+/// to follow text inside `<code_to_review>`, so the explanation of the
 /// numbering has to live in the scaffold the model does trust.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewMeta {
     pub regions: usize,
-    pub diff_follows: bool,
+    /// An excerpt or the whole file, and what follows it to say what
+    /// changed (#762). `diff_follows` and `new_file` in the metadata are
+    /// read off this, so they cannot contradict each other.
+    pub kind: crate::focus::ViewKind,
 }
 
 /// Wrap source code in `<code_to_review>...</code_to_review>` tags with a
@@ -84,8 +87,8 @@ pub fn wrap_code_to_review(
         "line_range": [line_start, line_end],
         "numbered_lines": true,
     });
-    // A focused view arrives numbered by `focus_source`; a whole file is
-    // numbered here, so every caller of this wrapper (the axes, the judge)
+    // A diff view arrives numbered by `focus::diff_view`; a plain whole
+    // file is numbered here, so every caller of this wrapper (the axes, the judge)
     // gets the same `N| ` form and the flag above is true by construction
     // (#652). Without it the model counts lines itself from inside the
     // fence and anchors findings a few lines early.
@@ -99,10 +102,11 @@ pub fn wrap_code_to_review(
     };
     if let Some(v) = view {
         metadata["view"] = serde_json::json!({
-            "kind": "focused",
+            "kind": v.kind.as_str(),
             "numbered_lines": true,
             "regions": v.regions,
-            "diff_follows": v.diff_follows,
+            "diff_follows": v.kind.diff_follows(),
+            "new_file": v.kind.new_file(),
         });
     }
     // Use a dynamic fence length: if the code itself contains backtick runs,
@@ -361,7 +365,7 @@ mod tests {
     fn wrap_code_to_review_states_the_focused_view_in_metadata() {
         let meta = ViewMeta {
             regions: 2,
-            diff_follows: true,
+            kind: crate::focus::ViewKind::Focused(crate::focus::ChangeNote::Hunks),
         };
         let out = wrap_code_to_review("  5| x\n", "a.rs", "h", 5, 40, Some(&meta));
         let first = out.lines().nth(1).unwrap();
@@ -376,6 +380,25 @@ mod tests {
             !plain.contains("\"view\""),
             "no view metadata for a whole file"
         );
+    }
+
+    /// #762: the whole-file view under a diff arrives numbered with its
+    /// hunks (or the new-file note) after the code; the metadata must say
+    /// which, and the code must not be numbered a second time.
+    #[test]
+    fn wrap_code_to_review_states_a_whole_view_and_a_new_file() {
+        let meta = ViewMeta {
+            regions: 1,
+            kind: crate::focus::ViewKind::NewFile,
+        };
+        let out = wrap_code_to_review("1| x\n", "a.rs", "h", 1, 1, Some(&meta));
+        let first = out.lines().nth(1).unwrap();
+        let v: serde_json::Value = serde_json::from_str(first).unwrap();
+        assert_eq!(v["view"]["kind"], "whole");
+        assert_eq!(v["view"]["new_file"], true);
+        assert_eq!(v["view"]["diff_follows"], false);
+        assert!(out.contains("\n1| x\n"), "{out}");
+        assert!(!out.contains("1| 1| x"), "numbered twice: {out}");
     }
 
     /// The axis's `<skill_instructions>` follow the code, so a forged opener

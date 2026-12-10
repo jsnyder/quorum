@@ -43,8 +43,12 @@ fn write_fixture(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
 /// The user message of each request the binary sent, one string per request.
 /// The whole prompt per request, system then user: the file-stable part
 /// (context, code) is the system message and the axis is the user message.
+/// Fails when no request was sent or one carried no prompt text, so a
+/// caller's `for body in ...` loop cannot pass by running zero times or
+/// over an empty body.
 fn user_message_per_request(sent: &[serde_json::Value]) -> Vec<String> {
-    sent.iter()
+    let bodies: Vec<String> = sent
+        .iter()
         .map(|req| {
             req["messages"]
                 .as_array()
@@ -55,24 +59,59 @@ fn user_message_per_request(sent: &[serde_json::Value]) -> Vec<String> {
                 .collect::<Vec<_>>()
                 .join("\n")
         })
-        .collect()
+        .collect();
+    assert!(!bodies.is_empty(), "the binary sent no LLM request");
+    assert!(
+        bodies.iter().all(|b| !b.trim().is_empty()),
+        "a request carried no system or user text: {sent:?}"
+    );
+    bodies
 }
 
-/// Every prompt the binary sent, concatenated.
-fn user_messages(sent: &[serde_json::Value]) -> String {
-    user_message_per_request(sent).join("\n")
-}
-
-/// The `filename` the `<code_to_review>` metadata line names, per request.
-fn filename_of(body: &str) -> String {
+/// The `<code_to_review>` metadata line, parsed; `Null` when absent.
+fn metadata_of(body: &str) -> serde_json::Value {
     let start = body
         .find("<code_to_review>\n")
         .map(|i| i + "<code_to_review>\n".len());
     let line = start.and_then(|i| body[i..].lines().next()).unwrap_or("");
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| v["filename"].as_str().map(str::to_string))
+    serde_json::from_str(line).unwrap_or(serde_json::Value::Null)
+}
+
+/// The `filename` the `<code_to_review>` metadata line names, per request.
+fn filename_of(body: &str) -> String {
+    metadata_of(body)["filename"]
+        .as_str()
         .unwrap_or_default()
+        .to_string()
+}
+
+/// The metadata's `view` as (`kind`, `diff_follows`, `new_file`), read from
+/// the parsed JSON so the assertion does not depend on key order.
+/// `None` when the metadata has no `view`; a `view` missing a field, or
+/// holding one of the wrong type, fails the test rather than reading as
+/// `false`.
+fn view_of(body: &str) -> Option<(String, bool, bool)> {
+    let meta = metadata_of(body);
+    let v = meta.get("view")?;
+    let field = |k: &str| {
+        v.get(k)
+            .unwrap_or_else(|| panic!("view metadata lacks {k:?}: {v}"))
+    };
+    let flag = |k: &str| {
+        field(k)
+            .as_bool()
+            .unwrap_or_else(|| panic!("view {k:?} is not a bool: {v}"))
+    };
+    let kind = field("kind")
+        .as_str()
+        .unwrap_or_else(|| panic!("view \"kind\" is not a string: {v}"))
+        .to_string();
+    Some((kind, flag("diff_follows"), flag("new_file")))
+}
+
+/// What `view_of` returns for a view of `kind` with these flags.
+fn view(kind: &str, diff_follows: bool, new_file: bool) -> Option<(String, bool, bool)> {
+    Some((kind.to_string(), diff_follows, new_file))
 }
 
 #[test]
@@ -95,8 +134,9 @@ fn diff_file_sends_the_focused_view_not_the_whole_file() {
     // Every axis is a separate request; each one must carry the complete
     // focused payload, not just the union of them.
     for body in user_message_per_request(&sent) {
-        assert!(
-            body.contains("\"view\":{\"diff_follows\":true,\"kind\":\"focused\""),
+        assert_eq!(
+            view_of(&body),
+            view("focused", true, false),
             "the metadata must state the focused view:\n{body}"
         );
         assert!(
@@ -129,15 +169,14 @@ fn without_a_diff_the_whole_file_still_goes() {
             .output()
             .unwrap()
     });
-    let body = user_messages(&sent);
-    assert!(
-        body.contains("SENTINEL_FAR_AWAY_BODY"),
-        "whole file expected:\n{body}"
-    );
-    assert!(
-        !body.contains("\"kind\":\"focused\""),
-        "no focus without a diff:\n{body}"
-    );
+    // Per request: every axis must get the whole file, not just one of them.
+    for body in user_message_per_request(&sent) {
+        assert!(
+            body.contains("SENTINEL_FAR_AWAY_BODY"),
+            "whole file expected:\n{body}"
+        );
+        assert_eq!(view_of(&body), None, "no view without a diff:\n{body}");
+    }
 }
 
 /// A deletion-only hunk (`+N,0`) leaves no new-side lines to focus on; the
@@ -168,19 +207,174 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
                 .output()
                 .unwrap()
         });
-        let body = user_messages(&sent);
+        let expected = if name == "deletion-only" {
+            view("whole", true, false)
+        } else {
+            None
+        };
+        // Per request, so one axis carrying the hunk cannot stand in for
+        // the others (quorum review of #773).
+        for body in user_message_per_request(&sent) {
+            assert!(
+                body.contains("SENTINEL_FAR_AWAY_BODY"),
+                "{name}: whole file expected:\n{body}"
+            );
+            // The deletion is the change, so its hunk goes with the file
+            // (#762); a file the diff never names has nothing to show.
+            let shows_diff = body.contains("===== unified diff for this file")
+                && body.contains("\n-gone\n-gone\n-gone\n");
+            assert_eq!(
+                shows_diff,
+                name == "deletion-only",
+                "{name}: diff section presence:\n{body}"
+            );
+            assert_eq!(
+                view_of(&body),
+                expected,
+                "{name}: a deletion-only change is a whole view under the diff; an unmentioned file is plain:\n{body}"
+            );
+        }
+    }
+}
+
+/// Run a `--diff-file` review of `file` and return each request's prompt.
+fn review_with_diff(file: &Path, diff: &Path) -> Vec<String> {
+    let home = tempfile::tempdir().unwrap();
+    let (_out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(diff)
+            .arg(file)
+            .output()
+            .unwrap()
+    });
+    assert!(!sent.is_empty(), "the binary must have called the LLM");
+    user_message_per_request(&sent)
+}
+
+/// #762: a small file whose change keeps most of it takes the whole-file
+/// fallback. The model must still be told what changed: the whole file,
+/// numbered, then the same diff section the focused view carries.
+#[test]
+fn whole_file_fallback_still_sends_the_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let small = tmp.path().join("src").join("small.rs");
+    std::fs::write(
+        &small,
+        "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -1,3 +1,3 @@\n fn small(text: &str) -> i32 {\n-    text.parse::<i32>().unwrap_or(0)\n+    text.parse::<i32>().unwrap()\n }\n",
+    )
+    .unwrap();
+    for body in review_with_diff(&small, &diff_path) {
+        assert_eq!(
+            view_of(&body),
+            view("whole", true, false),
+            "the metadata must state a whole view with a diff:\n{body}"
+        );
+        let code = body
+            .find("2|     text.parse::<i32>().unwrap()")
+            .unwrap_or_else(|| panic!("the whole file, numbered:\n{body}"));
+        let diff = body
+            .find("===== unified diff for this file (- removed, + added) =====")
+            .unwrap_or_else(|| panic!("the diff section must be sent:\n{body}"));
+        assert!(diff > code, "the diff follows the code:\n{body}");
         assert!(
-            !sent.is_empty(),
-            "{name}: the binary must have called the LLM"
+            body[diff..].contains("-    text.parse::<i32>().unwrap_or(0)"),
+            "the removed line must reach the model:\n{body}"
+        );
+    }
+}
+
+/// A new file is all `+` lines: the request says the file is new instead of
+/// sending every line twice.
+#[test]
+fn new_file_is_announced_not_repeated_as_a_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let fresh = tmp.path().join("src").join("fresh.rs");
+    std::fs::write(
+        &fresh,
+        "fn fresh(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/fresh.rs b/src/fresh.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/fresh.rs\n@@ -0,0 +1,3 @@\n+fn fresh(text: &str) -> i32 {\n+    text.parse::<i32>().unwrap()\n+}\n",
+    )
+    .unwrap();
+    for body in review_with_diff(&fresh, &diff_path) {
+        assert_eq!(
+            view_of(&body),
+            view("whole", false, true),
+            "the metadata must state a new file:\n{body}"
         );
         assert!(
-            body.contains("SENTINEL_FAR_AWAY_BODY"),
-            "{name}: whole file expected:\n{body}"
+            body.contains("2|     text.parse::<i32>().unwrap()"),
+            "{body}"
         );
         assert!(
-            !body.contains("\"kind\":\"focused\""),
-            "{name}: no focused view expected:\n{body}"
+            body.contains("===== new file: every line above is added ====="),
+            "the new-file note must be sent:\n{body}"
         );
+        assert!(
+            !body.contains("+    text.parse::<i32>().unwrap()"),
+            "the file must not be repeated as a diff:\n{body}"
+        );
+    }
+}
+
+/// The two diff readers disagree: an added line `++ b/src/small.rs` renders
+/// as `+++ b/src/small.rs`, which the range parser takes for a file header
+/// and the hunk reader (which counts hunk lengths) does not. The ranges
+/// then name a changed line in small.rs that has no hunk text. The run must
+/// say so on stderr, and the model must still get the changed line numbers
+/// rather than a view that passes for one without a change.
+#[test]
+fn changed_lines_without_hunk_text_are_announced_and_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let small = tmp.path().join("src").join("small.rs");
+    std::fs::write(
+        &small,
+        "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,1 +1,2 @@\n fn x() {}\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@\n-a\n+b\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(&small)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("small.rs: the diff marks changed lines in this file but no hunk text"),
+        "the inconsistency must be announced:\n{stderr}"
+    );
+    let bodies = user_message_per_request(&sent);
+    assert!(!bodies.is_empty(), "the binary must have called the LLM");
+    for body in bodies {
+        assert!(
+            body.contains("===== changed lines (no diff text found for this file): 2 ====="),
+            "the changed lines must reach the model:\n{body}"
+        );
+        assert_eq!(view_of(&body), view("whole", false, false), "{body}");
     }
 }
 

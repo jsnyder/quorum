@@ -166,15 +166,16 @@ pub struct SkillExecutorConfig {
 // CellSpec
 // ---------------------------------------------------------------------------
 
-/// One file as presented to the skill matrix: either the whole source
-/// (`line_range: None`) or a diff-first focused view whose numbered lines
-/// span `line_range` (see `focus::focus_source`).
+/// One file as presented to the skill matrix: either the raw source
+/// (`focus: None`, numbered at wrap time) or a diff-first view, already
+/// numbered, whose lines span `line_range` (see `focus::diff_view`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewFile {
     pub path: String,
     pub sha256: String,
     pub code: String,
-    /// Present when `code` is a focused view rather than the whole file.
+    /// Present when `code` is a diff-first view (focused, or whole with the
+    /// change after it) rather than the raw source.
     pub focus: Option<FocusMeta>,
     /// Rendered context sections for the file (see
     /// `pipeline::render_context_for_axes`), shown to every axis before the
@@ -185,13 +186,13 @@ pub struct ReviewFile {
     pub is_test: bool,
 }
 
-/// What the scaffold needs to say about a focused view.
+/// What the scaffold needs to say about a diff-first view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusMeta {
     /// First and last absolute line present in the view.
     pub line_range: (u32, u32),
-    pub regions: usize,
-    pub diff_follows: bool,
+    /// What the `<code_to_review>` metadata states about the view.
+    pub view: crate::skill_prompt_defense::ViewMeta,
 }
 
 impl ReviewFile {
@@ -207,7 +208,7 @@ impl ReviewFile {
         }
     }
 
-    /// A focused view of `source` (see `focus::focus_source`). `is_test` is
+    /// A diff-first view of `source` (see `focus::diff_view`). `is_test` is
     /// decided from the whole source, not the view: the `#[cfg(test)]` line
     /// may sit outside the kept regions.
     pub fn focused(
@@ -273,7 +274,7 @@ pub struct CellSpec {
     pub file_path: String,
     pub file_sha256: String,
     pub code: String,
-    /// Present when `code` is a focused view rather than the whole file.
+    /// Present when `code` is a diff-first view rather than the raw source.
     pub focus: Option<FocusMeta>,
     /// Rendered context sections shared by every axis for this file.
     pub context: Option<String>,
@@ -414,10 +415,7 @@ pub(crate) fn execute_cell(
         .focus
         .map(|f| f.line_range)
         .unwrap_or((1, cell.code.lines().count().max(1) as u32));
-    let view = cell.focus.map(|f| crate::skill_prompt_defense::ViewMeta {
-        regions: f.regions,
-        diff_follows: f.diff_follows,
-    });
+    let view = cell.focus.map(|f| f.view);
     let wrapped_code = wrap_code_to_review(
         &cell.code,
         &cell.file_path,
