@@ -4815,7 +4815,21 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             }
             Ok(resp) => {
                 had_errors = true;
-                eprintln!("Error: Daemon returned {}", resp.status());
+                // #758: the daemon's error body carries the reason (for
+                // example an unreadable feedback store). The status alone
+                // left the user with nothing to act on.
+                let status = resp.status();
+                let reason = resp.text().unwrap_or_default();
+                let reason = reason.trim();
+                if reason.is_empty() {
+                    eprintln!("Error: Daemon returned {status}");
+                } else {
+                    eprintln!(
+                        "Error: Daemon returned {status} for {}: {}",
+                        file_path.display(),
+                        quorum::redact::for_log(reason, 500)
+                    );
+                }
             }
             Err(e) => {
                 eprintln!("Error: Failed to connect to daemon: {}", e);

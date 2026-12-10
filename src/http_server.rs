@@ -120,7 +120,14 @@ async fn review(
 
     let cache_before = state.parse_cache.stats().hits;
 
-    let feedback = state.feedback_store.load_all().unwrap_or_default();
+    // #758: an unreadable store is an error, not "no feedback". Defaulting
+    // to empty gave an uncalibrated review that looked like a normal one.
+    let feedback = state.feedback_store.load_all().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Could not load feedback store: {e:#}"),
+        )
+    })?;
     // Bound the caller-supplied override. This array multiplies LLM calls --
     // one review pass per model -- so accepting it unvalidated turns a single
     // HTTP request into arbitrary API spend. Cap the count and the identifier
