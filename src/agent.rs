@@ -235,6 +235,13 @@ fn wrap_view_with_budget(code: &str, tail: &str, budget: usize) -> (String, bool
         return (wrap_code_with_budget(code, budget), true);
     }
     let escaped_tail = escape_for_xml_wrap(tail);
+    // A view that fits is sent whole: the cut note's room is only reserved
+    // when something is cut. Escaped as one text, so a closing tag split
+    // across code and tail cannot form.
+    let whole = escape_for_xml_wrap(&format!("{code}{tail}"));
+    if wrapper_overhead + whole.len() <= budget {
+        return (format!("{CODE_OPEN_TAG}{whole}{CODE_CLOSE_TAG}"), true);
+    }
     let reserved = wrapper_overhead + escaped_tail.len() + CODE_TRUNC_NOTE.len();
     if budget < reserved {
         if budget < wrapper_overhead {
@@ -1397,6 +1404,18 @@ mod tests {
     /// #787: the view's change section is kept whole and the code before it
     /// is cut, within the budget; a tail that cannot fit falls back to
     /// cutting the whole text.
+    #[test]
+    fn wrap_view_with_budget_sends_a_view_that_fits_whole() {
+        // The tail alone plus the cut note is over budget, but the whole
+        // view fits: nothing is cut, so the diff is not reported cut
+        // (quorum CI on #787).
+        let tail = "\n===== diff =====\n-a\n+b\n";
+        let whole = super::CODE_OPEN_TAG.len() + super::CODE_CLOSE_TAG.len() + tail.len() + 2;
+        let (out, tail_whole) = super::wrap_view_with_budget("x\n", tail, whole);
+        assert!(tail_whole, "a view that fits must not be reported cut");
+        assert!(out.contains("+b") && out.contains("x\n"), "{out}");
+    }
+
     #[test]
     fn wrap_view_with_budget_keeps_the_tail_and_cuts_the_code() {
         let code = "x".repeat(1000);
