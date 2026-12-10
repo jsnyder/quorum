@@ -385,7 +385,13 @@ fn load_embedded_skills(
 /// load with the path. They were skipped with a `tracing::warn`, so a broken
 /// override silently fell back to the built-in. A missing directory is fine.
 pub fn load_skills(bundled_dir: &Path, user_dir: &Path) -> anyhow::Result<Vec<LoadedSkill>> {
-    load_skills_impl(bundled_dir, user_dir, true)
+    load_skills_impl(Some(bundled_dir), user_dir, true)
+}
+
+/// [`load_skills`] when the binary's directory is unknown (#781): the
+/// built-in and user skills only, with no directory standing in for it.
+pub fn load_skills_without_beside_binary(user_dir: &Path) -> anyhow::Result<Vec<LoadedSkill>> {
+    load_skills_impl(None, user_dir, true)
 }
 
 /// Test/introspection seam: loads only filesystem skills, excluding
@@ -400,11 +406,11 @@ pub(crate) fn load_skills_dirs_only(
     bundled_dir: &Path,
     user_dir: &Path,
 ) -> anyhow::Result<Vec<LoadedSkill>> {
-    load_skills_impl(bundled_dir, user_dir, false)
+    load_skills_impl(Some(bundled_dir), user_dir, false)
 }
 
 fn load_skills_impl(
-    bundled_dir: &Path,
+    bundled_dir: Option<&Path>,
     user_dir: &Path,
     include_embedded: bool,
 ) -> anyhow::Result<Vec<LoadedSkill>> {
@@ -419,13 +425,15 @@ fn load_skills_impl(
 
     // Phase 1: the directory beside the binary. Adds skills; may not replace
     // an embedded one with different content.
-    load_from_dir(
-        bundled_dir,
-        SkillOrigin::BesideBinary,
-        &mut skills_by_name,
-        &mut bundled_namespaces,
-        None,
-    )?;
+    if let Some(bundled_dir) = bundled_dir {
+        load_from_dir(
+            bundled_dir,
+            SkillOrigin::BesideBinary,
+            &mut skills_by_name,
+            &mut bundled_namespaces,
+            None,
+        )?;
+    }
 
     // Phase 2: user skills. Check namespace collisions against bundled.
     load_from_dir(
