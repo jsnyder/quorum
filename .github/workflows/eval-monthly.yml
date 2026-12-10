@@ -2,8 +2,10 @@ name: Monthly eval
 
 # Runs eval/axes against the latest release binary and posts the scorecard
 # on the review-quality umbrella (#737), so precision drift shows up within a
-# month instead of two quarters. Files an issue when planted-defect hits fall
-# below the floor. Costs a few dollars per run on QUORUM_API_KEY.
+# month instead of two quarters. Files an issue when the gate in run_axes.py
+# fails: planted-defect hits below the floor, decoy hits or in-lane noise above
+# their ceilings, or any errored cell (#814). Costs a few dollars per run on
+# QUORUM_API_KEY.
 
 on:
   schedule:
@@ -27,10 +29,14 @@ jobs:
       GH_REPO: ${{ github.repository }}
       QUORUM_API_KEY: ${{ secrets.QUORUM_API_KEY }}
       QUORUM_BASE_URL: ${{ secrets.QUORUM_BASE_URL }}
-      # Pinned so the floor means something: gpt-6.1-terra scored 45/49 on
-      # 2026-12-08. ponytail: fixed floor; move both when the default changes.
+      # Pinned so the limits mean something: gpt-6.1-terra on main 0c58af6
+      # (2026-12-10) scored 45/49 hits, 3 decoy hits, 1 noise, 0 errors. The
+      # ceilings leave slack for run-to-run variance (one run measured).
+      # ponytail: fixed limits; move them with the default model.
       QUORUM_MODEL: gpt-6.1-terra
       FLOOR: 44
+      MAX_DECOYS: 5
+      MAX_NOISE: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -42,18 +48,24 @@ jobs:
           chmod +x quorum
           ./quorum version
       - name: eval/axes
-        run: python eval/axes/run_axes.py --quorum ./quorum --out "$RUNNER_TEMP" | tee scorecard.txt
-      - name: post and check floor
         run: |
-          # Column 4 of run_axes.py's render() table is "hits".
-          hits=$(awk '$2 ~ /^[0-9]+$/ && NF > 10 { s += $4 } END { print s + 0 }' scorecard.txt)
+          # The gate's exit 1 is recorded, not fatal here, so the scorecard is
+          # still posted; a run that never reaches the gate line failed outright.
+          set +e
+          python eval/axes/run_axes.py --quorum ./quorum --out "$RUNNER_TEMP" \
+            --min-hits "$FLOOR" --max-decoys "$MAX_DECOYS" --max-noise "$MAX_NOISE" | tee scorecard.txt
+          echo "EVAL_EXIT=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          grep -q '^gate: ' scorecard.txt || { echo "eval/axes did not finish (no gate line)"; exit 1; }
+      - name: post and check gate
+        run: |
+          gate=$(grep '^gate: ' scorecard.txt | tail -1)
           version=$(./quorum version)
           # shellcheck disable=SC2016 # the backticks are a Markdown fence
-          body=$(printf 'Monthly eval/axes, %s: **%s** planted-defect hits (floor %s).\n\n```\n%s\n```\n' \
-            "$version" "$hits" "$FLOOR" "$(cat scorecard.txt)")
+          body=$(printf 'Monthly eval/axes, %s: %s (floor %s hits, ceilings %s decoys / %s noise, no errored cells).\n\n```\n%s\n```\n' \
+            "$version" "$gate" "$FLOOR" "$MAX_DECOYS" "$MAX_NOISE" "$(cat scorecard.txt)")
           gh issue comment 737 --body "$body"
-          if [ "$hits" -lt "$FLOOR" ]; then
-            gh issue create --title "eval/axes regression: $hits hits, floor $FLOOR" \
+          if [ "$EVAL_EXIT" != 0 ]; then
+            gh issue create --title "eval/axes regression: $gate" \
               --label bug --label needs-triage --body "$body
 
           Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
