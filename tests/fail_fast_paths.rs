@@ -73,6 +73,47 @@ fn a_failed_ensemble_model_call_is_exit_3_and_named() {
     );
 }
 
+/// The summary line of a run whose every model call failed says so. It
+/// used to say "AST-only", which reads as a run configured without a model.
+fn assert_summary_says_all_calls_failed(stderr: &str) {
+    let summary = stderr
+        .lines()
+        .find(|l| l.starts_with("Reviewed "))
+        .unwrap_or_else(|| panic!("no summary line:\n{stderr}"));
+    assert!(
+        summary.contains("with all model calls failed") && !summary.contains("AST-only"),
+        "{summary}"
+    );
+}
+
+/// #809: the run's only model call is refused (single-prompt path).
+#[test]
+fn a_review_whose_only_model_call_failed_is_not_labelled_ast_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let doc = tmp.path().join("notes.md");
+    std::fs::write(&doc, "# Notes\n\nRun `make` before you commit.\n").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) =
+        support::with_cassette_status(home.path(), 400, "litellm_budget_exceeded", |mut cmd| {
+            cmd.args([
+                "review",
+                "--json",
+                "--skip-context7",
+                "--mode",
+                "docs",
+                "--model",
+                "m-one",
+            ])
+            .arg(&doc)
+            .output()
+            .unwrap()
+        });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 1, "{stderr}");
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert_summary_says_all_calls_failed(&stderr);
+}
+
 /// #809: an answer that does not parse is a failed call too (`--mode docs`
 /// takes the single-prompt path).
 #[test]
@@ -144,6 +185,7 @@ fn a_failed_deep_review_is_a_failed_file_not_a_standard_review() {
     assert_eq!(sent.len(), 1, "no fallback review may be sent:\n{stderr}");
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(!stderr.contains("Falling back"), "{stderr}");
+    assert_summary_says_all_calls_failed(&stderr);
     let failed = files_failed(&stdout);
     assert!(
         failed

@@ -1839,7 +1839,12 @@ fn deep_input<'a>(
 /// although the review asked for never ran. Prints the failure's kind and
 /// the provider's message (redacted and capped) once, and returns the
 /// reason the file is recorded with in `_meta.incomplete.files_failed`.
-fn deep_review_failed(file_path: &std::path::Path, e: &anyhow::Error) -> anyhow::Error {
+fn deep_review_failed(
+    file_path: &std::path::Path,
+    e: &anyhow::Error,
+    model_calls_failed: &std::sync::atomic::AtomicUsize,
+) -> anyhow::Error {
+    model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
     eprintln!(
         "Error: --deep review of {} failed ({kind}): {detail}",
@@ -1855,9 +1860,14 @@ fn record_failed_model_calls(
     result: &pipeline::FileReviewResult,
     had_errors: &mut bool,
     failed_files: &mut Vec<String>,
+    model_calls_failed: &std::sync::atomic::AtomicUsize,
 ) {
     if !result.failed_model_calls.is_empty() {
         *had_errors = true;
+        model_calls_failed.fetch_add(
+            result.failed_model_calls.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         failed_files.extend(result.failed_model_calls.iter().cloned());
     }
 }
@@ -3569,15 +3579,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     //
     // Set on success, deliberately not before the call. CodeRabbit asked for
     // the latter on #547; it would invert #531 again in the other direction.
-    // When `agent_loop` fails both deep paths warn and fall through to the
-    // standard reviewer, which records real usage -- so `llm_ran` is already
-    // true wherever the model produced anything. The only case the two differ
-    // is deep failing AND the fallback reviewer failing, and there every
-    // finding came from AST analysis. Printing `using <model>` for a run the
-    // model contributed nothing to is the same defect as printing it for a run
-    // with no API key. The attempt is not lost either way: both paths print
-    // "Warning: Deep review failed: ... Falling back."
+    // A failed `agent_loop` is a failed file (#810), counted in
+    // `model_calls_failed` below rather than here: printing `using <model>`
+    // for a run the model contributed nothing to is the same defect as
+    // printing it for a run with no API key.
     let deep_llm_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Model calls off the axes that failed: single-prompt and ensemble
+    // calls (#809) and `--deep` reviews (#810). With the failed axis cells,
+    // what the summary line's "all model calls failed" is decided from.
+    let model_calls_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Linter coverage discovery, scoped to whichever project the first
     // reviewed file lives in. Nothing here runs the linters -- only reports
@@ -3740,7 +3750,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                     Err(e) => {
                         progress.clear_line();
-                        let e = deep_review_failed(file_path, &e);
+                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
                         had_errors = true;
                         failed_files.push(format!("{}: {e}", file_path.display()));
                         continue;
@@ -3777,7 +3787,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             };
             match pipeline::keep_partial(review_result) {
                 Ok(mut result) => {
-                    record_failed_model_calls(&result, &mut had_errors, &mut failed_files);
+                    record_failed_model_calls(
+                        &result,
+                        &mut had_errors,
+                        &mut failed_files,
+                        &model_calls_failed,
+                    );
                     // If skills active, run executor + integrator.
                     if use_skills
                         && let (Some(ra), Some(adapter)) = (&resolved_axes, &skill_adapter)
@@ -4048,6 +4063,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let skill_cells_total = skill_cells_total.clone();
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
+            let model_calls_failed = model_calls_failed.clone();
             let repo_scopes = repo_scopes.clone();
 
             let handle = rt.spawn_blocking(move || {
@@ -4123,7 +4139,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             deep_llm_ran.store(true, std::sync::atomic::Ordering::Relaxed);
                             return (idx, Ok((result, suppressed)));
                         }
-                        Err(e) => return (idx, Err(deep_review_failed(&file_path, &e))),
+                        Err(e) => {
+                            return (idx, Err(deep_review_failed(&file_path, &e, &model_calls_failed)));
+                        }
                     }
                 }
 
@@ -4377,7 +4395,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
         // Output in file order (sequential -- no interleaving)
         for (result, suppressed_findings) in indexed_results.into_iter().flatten() {
-            record_failed_model_calls(&result, &mut had_errors, &mut failed_files);
+            record_failed_model_calls(
+                &result,
+                &mut had_errors,
+                &mut failed_files,
+                &model_calls_failed,
+            );
             if !suppressed_findings.is_empty() {
                 eprintln!(
                     "Suppressed {} finding(s) in {}",
@@ -4453,9 +4476,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             || file_results
                 .iter()
                 .any(|r| r.usage.prompt_tokens > 0 || r.usage.completion_tokens > 0);
-        let engine_label = if !llm_ran && review_incomplete.axes_failed > 0 {
-            // #761: every model call failed. "AST-only" would read as a
-            // review that was configured without a model.
+        // Every failed model call, on every path: axis cells (#761),
+        // single-prompt and ensemble calls, `--deep` reviews (#809, #810).
+        let any_model_call_failed = review_incomplete.axes_failed
+            + model_calls_failed.load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
+        let engine_label = if !llm_ran && any_model_call_failed {
+            // Every model call failed. "AST-only" would read as a review
+            // that was configured without a model.
             "with all model calls failed".to_string()
         } else if !llm_ran {
             "AST-only".to_string()
