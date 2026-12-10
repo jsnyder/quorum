@@ -5422,7 +5422,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         let file_str = file_path.to_string_lossy();
                         let mut settled =
                             file_result_from_findings(review.findings, file_path, &file_str, None);
-                        suppressed_count += settle_file_findings(
+                        settle_file_findings(
                             &mut settled,
                             file_path,
                             &source,
@@ -5430,8 +5430,11 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                             &parse_cache,
                             hide_outside,
                             &repo_scopes.suppress_rules_for(file_path, &suppress_rules),
-                        )
-                        .len();
+                        );
+                        // `suppressed` also counts suppressed findings that
+                        // were hidden outside the diff; the returned list
+                        // holds only the shown ones (codex on #804).
+                        suppressed_count += settled.suppressed;
                         hidden_out_of_diff += settled.hidden_out_of_diff.len();
                         let findings = settled.findings;
                         let cache_note = if review.cache_hit { " (cached)" } else { "" };

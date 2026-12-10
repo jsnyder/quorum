@@ -161,3 +161,43 @@ fn an_invalid_review_toml_is_exit_3_under_daemon() {
     assert!(stderr.contains("empty pattern"), "says why:\n{stderr}");
     assert!(sent.is_empty(), "nothing reaches the model: {sent:?}");
 }
+
+/// Codex on #804: under `--diff-file`, a suppressed finding outside the
+/// changed lines is hidden and suppressed in one settle step; the summary
+/// must still count it, as the CLI path's does.
+#[test]
+fn a_suppressed_finding_outside_the_diff_is_counted() {
+    let (proj, src) = project(
+        Some("[[suppress]]\npattern = \"fallible parse\"\nreason = \"fixture\"\n"),
+        None,
+    );
+    // A second function after the one the finding is in; only it changes.
+    let body = format!("{SRC}\npub fn other() -> i32 {{\n    2\n}}\n");
+    std::fs::write(&src, &body).unwrap();
+    let patch = proj.path().join("d.patch");
+    std::fs::write(
+        &patch,
+        "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -6 +6 @@\n-    1\n+    2\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _sent) = support::daemon::review_on_cassette(
+        home.path(),
+        "rust_unwrap_finding",
+        &[src.as_os_str(), "--diff-file".as_ref(), patch.as_os_str()],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "stderr:\n{stderr}"
+    );
+    assert!(
+        !shows_model_finding(&out),
+        "stdout:\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains("1 suppressed by the repository's .quorum rules"),
+        "the out-of-diff suppression must be counted; stderr:\n{stderr}"
+    );
+}
