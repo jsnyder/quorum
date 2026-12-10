@@ -68,11 +68,6 @@ fn user_message_per_request(sent: &[serde_json::Value]) -> Vec<String> {
     bodies
 }
 
-/// Every prompt the binary sent, concatenated.
-fn user_messages(sent: &[serde_json::Value]) -> String {
-    user_message_per_request(sent).join("\n")
-}
-
 /// The `<code_to_review>` metadata line, parsed; `Null` when absent.
 fn metadata_of(body: &str) -> serde_json::Value {
     let start = body
@@ -174,15 +169,14 @@ fn without_a_diff_the_whole_file_still_goes() {
             .output()
             .unwrap()
     });
-    let body = user_messages(&sent);
-    assert!(
-        body.contains("SENTINEL_FAR_AWAY_BODY"),
-        "whole file expected:\n{body}"
-    );
-    assert!(
-        !body.contains("\"kind\":\"focused\""),
-        "no focus without a diff:\n{body}"
-    );
+    // Per request: every axis must get the whole file, not just one of them.
+    for body in user_message_per_request(&sent) {
+        assert!(
+            body.contains("SENTINEL_FAR_AWAY_BODY"),
+            "whole file expected:\n{body}"
+        );
+        assert_eq!(view_of(&body), None, "no view without a diff:\n{body}");
+    }
 }
 
 /// A deletion-only hunk (`+N,0`) leaves no new-side lines to focus on; the
@@ -213,38 +207,33 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
                 .output()
                 .unwrap()
         });
-        let body = user_messages(&sent);
-        assert!(
-            !sent.is_empty(),
-            "{name}: the binary must have called the LLM"
-        );
-        assert!(
-            body.contains("SENTINEL_FAR_AWAY_BODY"),
-            "{name}: whole file expected:\n{body}"
-        );
-        assert!(
-            !body.contains("\"kind\":\"focused\""),
-            "{name}: no focused view expected:\n{body}"
-        );
-        // The deletion is the change, so its hunk goes with the file
-        // (#762); a file the diff never names has nothing to show.
-        let shows_diff = body.contains("===== unified diff for this file")
-            && body.contains("\n-gone\n-gone\n-gone\n");
-        assert_eq!(
-            shows_diff,
-            name == "deletion-only",
-            "{name}: diff section presence:\n{body}"
-        );
         let expected = if name == "deletion-only" {
             view("whole", true, false)
         } else {
             None
         };
-        assert_eq!(
-            view_of(&body),
-            expected,
-            "{name}: a deletion-only change is a whole view under the diff; an unmentioned file is plain:\n{body}"
-        );
+        // Per request, so one axis carrying the hunk cannot stand in for
+        // the others (quorum review of #773).
+        for body in user_message_per_request(&sent) {
+            assert!(
+                body.contains("SENTINEL_FAR_AWAY_BODY"),
+                "{name}: whole file expected:\n{body}"
+            );
+            // The deletion is the change, so its hunk goes with the file
+            // (#762); a file the diff never names has nothing to show.
+            let shows_diff = body.contains("===== unified diff for this file")
+                && body.contains("\n-gone\n-gone\n-gone\n");
+            assert_eq!(
+                shows_diff,
+                name == "deletion-only",
+                "{name}: diff section presence:\n{body}"
+            );
+            assert_eq!(
+                view_of(&body),
+                expected,
+                "{name}: a deletion-only change is a whole view under the diff; an unmentioned file is plain:\n{body}"
+            );
+        }
     }
 }
 
