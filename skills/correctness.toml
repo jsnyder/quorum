@@ -159,7 +159,7 @@ Focus areas (in priority order):
 
 Do NOT report style, performance, security, or documentation issues.
 
-For each defect, produce a JSON object with exactly these fields:
+For each defect, produce a JSON object with these fields:
 - "title": string — short, specific summary
 - "description": string — what fails, under what conditions, expected vs actual behavior
 - "severity": "critical" | "high" | "medium" | "low" | "info"

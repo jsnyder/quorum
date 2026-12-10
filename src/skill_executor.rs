@@ -61,11 +61,32 @@ pub trait LlmReviewer: Send + Sync {
 // Constants
 // ---------------------------------------------------------------------------
 
+/// The one statement of a finding's fields (#766). It matches the parser
+/// (`LlmFinding`): `confidence` is optional there, so it is optional here, and
+/// every bundled skill's own field list names exactly the required fields.
 const OUTPUT_SCHEMA: &str = "Respond with a JSON array of findings. Each finding \
-    must have: title (string), description (string), severity \
+    has these required fields: title (string), description (string), severity \
     (critical/high/medium/low/info), category (string), line_start (u32), \
-    line_end (u32), evidence (string[]), confidence (number 0.0-1.0: how \
-    sure you are that the defect is real and reachable; omit if unsure).";
+    line_end (u32), evidence (string[]). Each finding may also have one \
+    optional field: confidence (number 0.0-1.0, how sure you are that the \
+    defect is real and reachable). Leave confidence out rather than guess.";
+
+/// The severity ceiling the base prompt refers to, stated in the
+/// executor-written part of the user message rather than the skill's own
+/// (advisory) instructions. `clamp_findings` still enforces it afterwards.
+fn severity_ceiling_line(max_severity: &Severity) -> String {
+    let name = match max_severity {
+        Severity::Critical => "critical",
+        Severity::High => "high",
+        Severity::Medium => "medium",
+        Severity::Low => "low",
+        Severity::Info => "info",
+    };
+    format!(
+        "Severity ceiling for this skill: {name}. Rate no finding above {name}; \
+         a higher severity is lowered to {name}."
+    )
+}
 
 // ---------------------------------------------------------------------------
 // BudgetExhausted
@@ -414,11 +435,15 @@ pub(crate) fn execute_cell(
         ),
         None => wrapped_code,
     };
+    let output_schema = format!(
+        "{OUTPUT_SCHEMA}\n{}",
+        severity_ceiling_line(&cell.skill.manifest.max_severity)
+    );
     let assembled = model_family::assemble_prompt(
         BASE_SYSTEM_PROMPT,
         &wrapped_skill,
         &code_section,
-        OUTPUT_SCHEMA,
+        &output_schema,
         family,
     );
 
@@ -1980,5 +2005,227 @@ mod tests {
         assert_eq!(findings[0].canonical_pattern.as_deref(), Some("Pat"));
         assert_eq!(findings[0].based_on_excerpt.as_deref(), Some("Exc"));
         assert_eq!(findings[0].evidence[0], "Ev");
+    }
+
+    // =======================================================================
+    // #766: what the assembled prompt says about finding fields and severity
+    // =======================================================================
+
+    /// Records the (system, user) message pair of every call.
+    struct PairCapturingReviewer {
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl LlmReviewer for PairCapturingReviewer {
+        fn review(
+            &self,
+            prompt: &str,
+            _model: &str,
+            system_prompt: &str,
+        ) -> anyhow::Result<LlmResponse> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((system_prompt.to_owned(), prompt.to_owned()));
+            Ok(LlmResponse {
+                content: "[]".to_owned(),
+                usage: Some(TokenUsage::default()),
+            })
+        }
+    }
+
+    /// One model per prompt family, so every variant of every manifest
+    /// (primary, anthropic, openai, google) is assembled.
+    const ONE_MODEL_PER_FAMILY: [&str; 4] = [
+        "some-unknown-model",
+        "claude-opus-4-7",
+        "gpt-5.4",
+        "gemini-2.5-pro",
+    ];
+
+    /// Assemble the real prompt, through `execute_cell`, for every bundled
+    /// skill under every prompt family: (skill, model, system, user).
+    fn bundled_prompts() -> Vec<(LoadedSkill, &'static str, String, String)> {
+        let empty = tempfile::tempdir().unwrap();
+        let skills = crate::skill_manifest::load_skills(empty.path(), empty.path()).unwrap();
+        assert_eq!(
+            skills.len(),
+            crate::skill_manifest::embedded_skill_names().len(),
+            "every bundled skill must be assembled"
+        );
+        let mut out = Vec::new();
+        for skill in skills {
+            for model in ONE_MODEL_PER_FAMILY {
+                let cell = CellSpec {
+                    skill: skill.clone(),
+                    model: model.to_owned(),
+                    file_path: "a.rs".to_owned(),
+                    file_sha256: "sha".to_owned(),
+                    code: "fn a() {}".to_owned(),
+                    focus: None,
+                    context: None,
+                };
+                let reviewer = PairCapturingReviewer {
+                    calls: Mutex::new(Vec::new()),
+                };
+                execute_cell(&cell, &reviewer, &BudgetTracker::new(0, 0));
+                let (system, user) = reviewer.calls.lock().unwrap().pop().expect("one call");
+                out.push((skill.clone(), model, system, user));
+            }
+        }
+        out
+    }
+
+    /// The leading identifier of a field-list item: `"title": string`,
+    /// `category "security"` and `evidence array` all name one field.
+    fn leading_field(item: &str) -> Option<String> {
+        let ident: String = item
+            .trim()
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .collect();
+        (!ident.is_empty()).then_some(ident)
+    }
+
+    /// Fields of an inline list (`title (..), description, ... evidence.`):
+    /// parenthesised glosses dropped, the list ends at the first full stop.
+    fn inline_fields(list: &str) -> std::collections::BTreeSet<String> {
+        let unglossed = regex::Regex::new(r"\([^)]*\)")
+            .unwrap()
+            .replace_all(list, "");
+        let list = unglossed.split('.').next().unwrap_or("");
+        list.split(',').filter_map(leading_field).collect()
+    }
+
+    /// The fields a skill's own text names. Every bundled variant ends with a
+    /// field list introduced by `For each ...:` or `JSON (object) per
+    /// finding:`, written either as `- field: gloss` bullets or inline.
+    fn skill_named_fields(skill_text: &str) -> std::collections::BTreeSet<String> {
+        let intro =
+            regex::Regex::new(r"(?m)^(For each [^:\n]*|JSON (?:object )?per finding):").unwrap();
+        let m = intro
+            .find_iter(skill_text)
+            .last()
+            .unwrap_or_else(|| panic!("no field list in skill text:\n{skill_text}"));
+        let rest = &skill_text[m.end()..];
+        let (same_line, following) = rest.split_once('\n').unwrap_or((rest, ""));
+        if !same_line.trim().is_empty() {
+            return inline_fields(same_line);
+        }
+        let mut fields = std::collections::BTreeSet::new();
+        for line in following.lines().take_while(|l| l.starts_with("- ")) {
+            let item = &line[2..];
+            let head = item.split_once(':').map_or(item, |(h, _)| h);
+            fields.extend(head.split([',', '/']).filter_map(leading_field));
+        }
+        fields
+    }
+
+    /// The common output schema's (required, optional) fields.
+    fn schema_fields() -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    ) {
+        let after = |marker: &str| {
+            let (_, rest) = OUTPUT_SCHEMA
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("schema lost {marker:?}: {OUTPUT_SCHEMA}"));
+            inline_fields(rest)
+        };
+        (after("required fields:"), after("optional field:"))
+    }
+
+    /// #766: the correctness openai variant said findings have "exactly these
+    /// fields" (no confidence) while the schema said each finding "must have
+    /// ... confidence" and then "omit if unsure". The parser (`LlmFinding`)
+    /// requires the six scalar fields, defaults `evidence`, and treats
+    /// `confidence` as optional. One statement now: the schema lists the
+    /// required fields and the one optional field, and every skill variant
+    /// names exactly the required ones, without claiming the list is closed.
+    #[test]
+    fn every_bundled_skill_names_the_schemas_required_fields() {
+        let (required, optional) = schema_fields();
+        assert_eq!(
+            optional,
+            ["confidence".to_owned()].into(),
+            "confidence is the schema's one optional field: {OUTPUT_SCHEMA}"
+        );
+        assert!(
+            required.is_disjoint(&optional),
+            "a field is required or optional, not both: {OUTPUT_SCHEMA}"
+        );
+        for (skill, model, _system, user) in bundled_prompts() {
+            let start = user.find("<skill_instructions>").unwrap();
+            let end = user.find("</skill_instructions>").unwrap();
+            let skill_text = &user[start..end];
+            let named = skill_named_fields(skill_text);
+            assert_eq!(
+                named, required,
+                "{} ({model}): skill fields differ from the schema's required fields",
+                skill.manifest.name
+            );
+            assert!(
+                !skill_text.contains("exactly these fields"),
+                "{} ({model}): a closed field list contradicts the optional confidence",
+                skill.manifest.name
+            );
+            assert!(
+                user[end..].contains(OUTPUT_SCHEMA),
+                "{} ({model}): the schema follows the skill text",
+                skill.manifest.name
+            );
+        }
+    }
+
+    fn severity_name(s: &Severity) -> String {
+        serde_json::to_value(s)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// #766: the base prompt cites "the declared ceiling for this skill", so
+    /// the ceiling must actually be declared: in the executor-written part of
+    /// the user message (after `</skill_instructions>`, never inside the
+    /// skill's own text), naming the manifest's `max_severity` and no
+    /// severity above it.
+    #[test]
+    fn assembled_prompt_states_the_skill_severity_ceiling() {
+        assert!(
+            BASE_SYSTEM_PROMPT.contains("ceiling"),
+            "the base prompt no longer cites a ceiling; revisit this test"
+        );
+        let all = [
+            Severity::Info,
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ];
+        for (skill, model, system, user) in bundled_prompts() {
+            let max = &skill.manifest.max_severity;
+            let name = &skill.manifest.name;
+            assert!(system.starts_with(BASE_SYSTEM_PROMPT));
+            let trusted = &user[user.find("</skill_instructions>").unwrap()..];
+            let line = trusted
+                .lines()
+                .find(|l| l.contains("ceiling"))
+                .unwrap_or_else(|| panic!("{name} ({model}): no ceiling sent:\n{trusted}"));
+            // Whole words, so "higher" does not read as "high".
+            let words: std::collections::BTreeSet<&str> =
+                line.split(|c: char| !c.is_ascii_alphabetic()).collect();
+            assert!(
+                words.contains(severity_name(max).as_str()),
+                "{name} ({model}): ceiling line lacks {max:?}: {line}"
+            );
+            for above in all.iter().filter(|s| *s > max) {
+                assert!(
+                    !words.contains(severity_name(above).as_str()),
+                    "{name} ({model}): ceiling line names {above:?} above {max:?}: {line}"
+                );
+            }
+        }
     }
 }
