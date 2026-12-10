@@ -290,7 +290,7 @@ Error: API Error (401): Invalid API key
 | 0 | Clean review (no findings, or info-only) |
 | 1 | Findings with warnings or higher |
 | 2 | Critical findings |
-| 3 | Tool error (config, network, parse failure) |
+| 3 | Tool error (config, network, parse failure, a failed skill-axis model call) |
 
 This makes `quorum review src/*.rs && echo "clean"` work in CI.
 

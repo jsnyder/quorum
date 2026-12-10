@@ -332,6 +332,10 @@ pub enum ExitStatus {
 }
 
 /// Reason a skill invocation failed.
+///
+/// Serialized into `skill_invocations.jsonl`: variants are only ever added,
+/// so old rows keep deserializing. `BudgetCapHit` is quorum's own per-run
+/// call cap; `ProviderBudget` is the endpoint's spend cap (#761).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
@@ -341,6 +345,38 @@ pub enum FailureReason {
     CapabilityDenied,
     NetworkError,
     Other,
+    /// The endpoint refused the call because the key's budget is spent.
+    ProviderBudget,
+    /// The endpoint rejected the key itself (HTTP 401).
+    ProviderAuth,
+    /// The endpoint refused the request as sent (any other 4xx).
+    ProviderRejected,
+    /// The endpoint failed (5xx) after quorum's retries.
+    ProviderServerError,
+    /// The key may not use this model (a 403, or "not allowed to access
+    /// model"); a fallback model may still work (#777).
+    ProviderModelAccess,
+}
+
+impl FailureReason {
+    /// The serialized name, used wherever a reason is shown (stderr,
+    /// `_meta.incomplete`, `stats --skills`), so all of them match the log.
+    #[must_use]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ModelTimeout => "model_timeout",
+            Self::ModelRateLimit => "model_rate_limit",
+            Self::BudgetCapHit => "budget_cap_hit",
+            Self::CapabilityDenied => "capability_denied",
+            Self::NetworkError => "network_error",
+            Self::Other => "other",
+            Self::ProviderBudget => "provider_budget",
+            Self::ProviderAuth => "provider_auth",
+            Self::ProviderRejected => "provider_rejected",
+            Self::ProviderServerError => "provider_server_error",
+            Self::ProviderModelAccess => "provider_model_access",
+        }
+    }
 }
 
 /// Integrator decision for a finding cluster.
@@ -983,11 +1019,30 @@ mod tests {
             FailureReason::CapabilityDenied,
             FailureReason::NetworkError,
             FailureReason::Other,
+            FailureReason::ProviderBudget,
+            FailureReason::ProviderAuth,
+            FailureReason::ProviderModelAccess,
+            FailureReason::ProviderRejected,
+            FailureReason::ProviderServerError,
         ];
         for variant in variants {
             let json = serde_json::to_string(&variant).unwrap();
             let deserialized: FailureReason = serde_json::from_str(&json).unwrap();
             assert_eq!(variant, deserialized, "failed roundtrip for {json}");
+            assert_eq!(json, format!("\"{}\"", variant.as_str()));
+        }
+    }
+
+    /// #761 added variants; rows written before it must still read, under
+    /// the names they were written with.
+    #[test]
+    fn failure_reasons_written_before_761_still_deserialize() {
+        for (raw, want) in [
+            ("\"network_error\"", FailureReason::NetworkError),
+            ("\"model_timeout\"", FailureReason::ModelTimeout),
+            ("\"budget_cap_hit\"", FailureReason::BudgetCapHit),
+        ] {
+            assert_eq!(serde_json::from_str::<FailureReason>(raw).unwrap(), want);
         }
     }
 

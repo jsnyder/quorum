@@ -283,6 +283,19 @@ pub fn with_cassette<T>(
     cassette: &str,
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
+    with_cassette_status(home, 200, cassette, f)
+}
+
+/// [`with_cassette`] with the HTTP status the mock answers with, for a
+/// provider error such as a proxy budget cap (HTTP 400 with an error body,
+/// #761). Error statuses quorum retries (429, 5xx) are answered on every
+/// attempt, so a test of one pays the client's backoff.
+pub fn with_cassette_status<T>(
+    home: &Path,
+    status: u16,
+    cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -300,7 +313,7 @@ pub fn with_cassette<T>(
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
             .mount(&server)
             .await;
         // The Responses API is a second egress shape, used for codex models
@@ -309,7 +322,7 @@ pub fn with_cassette<T>(
         // silently never inspects.
         Mock::given(method("POST"))
             .and(path("/responses"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
             .mount(&server)
             .await;
         server
