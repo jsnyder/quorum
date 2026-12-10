@@ -175,3 +175,58 @@ fn failed_judge_call_is_named_and_exits_3() {
         "the unjudged optional finding is still reported: {stdout}"
     );
 }
+
+/// A judge answer that parses but rules on fewer findings than it was asked
+/// about (here `[]`, a synthetic cassette) left the rest unjudged in silence:
+/// a required rule's finding was withheld and nothing said why. It is a
+/// failed call, `incomplete`, naming how many were missing.
+#[test]
+fn judge_answer_missing_verdicts_is_named_and_exits_3() {
+    if !support::require_ast_grep("no rule hit reaches the judge") {
+        return;
+    }
+    let (out, judged) = review_with_judge_answer(200, "judge_empty_verdicts");
+    assert_eq!(judged, 1, "one judge call for the one rule hit");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a judge answer that skips findings is a tool error:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("ruled on 0 of 1 finding(s)"),
+        "says how many were missing:\n{stderr}"
+    );
+    let labels = judge_failed_labels(&stdout);
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert!(labels[0].ends_with("(incomplete)"), "{labels:?}");
+    assert!(
+        stdout.contains("qh-probe"),
+        "the unjudged optional finding keeps its pre-judge disposition: {stdout}"
+    );
+}
+
+/// serde quotes the offending value in its error, so a credential the model
+/// echoed into a wrong-typed field (`confidence`, here; a synthetic cassette)
+/// reached stderr through the error text even though the excerpt beside it
+/// was redacted. The whole detail line is redacted now.
+#[test]
+fn wrong_schema_error_text_is_redacted_on_stderr() {
+    if !support::require_ast_grep("no rule hit reaches the judge") {
+        return;
+    }
+    const SECRET: &str = "ghp_dddddddddddddddddddddddddddddddddddd";
+    let (out, _judged) = review_with_judge_answer(200, "judge_wrong_type_secret");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("(wrong_schema)"), "{stderr}");
+    assert!(
+        !stderr.contains(SECRET) && !String::from_utf8_lossy(&out.stdout).contains(SECRET),
+        "the echoed credential reached the output:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("REDACTED"),
+        "nothing was redacted, so this test proved nothing:\n{stderr}"
+    );
+}

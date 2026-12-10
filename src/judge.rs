@@ -198,13 +198,15 @@ pub trait JudgeLlm: Send + Sync {
     async fn call(&self, prompt: &str) -> anyhow::Result<String>;
 }
 
-/// One judge call that produced no answer (#801): the failure kind, named
-/// like a failed axis cell's (`provider_budget`, `network_error`, ...), and
-/// the provider's message, redacted and capped, for the one stderr line.
-/// How much of an unparseable judge answer the stderr line shows, after
-/// redaction: the same 200-character cap as a provider's message (#761).
-const JUDGE_FAILURE_EXCERPT_CHARS: usize = 200;
+/// How much of an unparseable judge answer's report line stderr shows, after
+/// redaction. 300, as `skill_executor::failure_detail` allows a failed
+/// cell's line: room for the reason ahead of a 200-character excerpt.
+const JUDGE_FAILURE_DETAIL_CHARS: usize = 300;
 
+/// One judge call that produced no usable answer (#801): the failure kind,
+/// named like a failed axis cell's (`provider_budget`, `not_json`,
+/// `incomplete`, ...), and the detail, redacted and capped, for the one
+/// stderr line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JudgeCallFailure {
     pub what: String,
@@ -582,15 +584,16 @@ async fn judge_one_batch<J: JudgeLlm>(
     };
 
     // #801: an answer the parser cannot read is a failed call too, labelled
-    // with the class a failed axis cell gets (#761). The excerpt is untrusted
-    // and may echo the reviewed file (#574), so it goes through
-    // `redact::for_log` before anything prints it.
+    // with the class a failed axis cell gets (#761). The answer is untrusted
+    // and may echo the reviewed file (#574), and so is serde's error, which
+    // quotes the offending value: the whole line goes through
+    // `redact::for_log` (redact, then cap), not only the excerpt.
     let unparseable =
         |class: quorum::skill_output::ParseErrorClass, text: &str, why: String| JudgeCallFailure {
             what: class.to_string(),
-            detail: format!(
-                "judge answer {why}: {}",
-                crate::redact::for_log(text, JUDGE_FAILURE_EXCERPT_CHARS)
+            detail: crate::redact::for_log(
+                &format!("judge answer {why}: {text}"),
+                JUDGE_FAILURE_DETAIL_CHARS,
             ),
         };
 
@@ -700,6 +703,22 @@ async fn judge_one_batch<J: JudgeLlm>(
             JudgeVerdict::Rejected => result.rejected += 1,
             _ => result.uncertain += 1,
         }
+    }
+
+    // #801: an answer that parses but leaves findings without a verdict (an
+    // empty array, an omitted item, an item with no usable index) is a
+    // failed call too. Those findings keep their pre-judge disposition, which
+    // is not the review `--judge` asked for, so the run must say so.
+    let ruled = used.iter().filter(|&&u| u).count();
+    if ruled < batch.len() {
+        result.failed_calls.push(JudgeCallFailure {
+            what: "incomplete".to_owned(),
+            detail: format!(
+                "judge answer ruled on {ruled} of {} finding(s); {} left unjudged",
+                batch.len(),
+                batch.len() - ruled
+            ),
+        });
     }
 }
 
@@ -1907,6 +1926,44 @@ mod tests {
                 .contains("AKIAIOSFODNN7EXAMPLE"),
             "{:?}",
             result.failed_calls
+        );
+    }
+
+    /// #801: an answer that omits a requested finding is a failed call,
+    /// `incomplete`, naming how many were missing; the one it did rule on
+    /// keeps its verdict.
+    #[tokio::test]
+    async fn an_answer_that_omits_a_finding_is_incomplete() {
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule), {
+            let mut f = speculative_finding(rule);
+            f.evidence = vec!["other evidence".into()];
+            f
+        }];
+        let judge = MockJudge {
+            response: Some(format!(
+                r#"[{{"index":0,"rule_id":"{rule}","verdict":"tp","confidence":0.9,"reason":"ok"}}]"#
+            )),
+        };
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&judge),
+        )
+        .await;
+        assert_eq!(result.approved, 1);
+        assert_eq!(result.withheld_judge_failed, 1);
+        assert_eq!(
+            result.failed_calls,
+            vec![JudgeCallFailure {
+                what: "incomplete".into(),
+                detail: "judge answer ruled on 1 of 2 finding(s); 1 left unjudged".into(),
+            }]
         );
     }
 
