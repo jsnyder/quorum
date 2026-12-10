@@ -435,10 +435,9 @@ async fn main() -> anyhow::Result<()> {
                     // findings already render, but only for ids that are actually
                     // declared -- see `derive_rule_id`.
                     //
-                    // Degrades to today's behaviour rather than failing: if the
-                    // rules directory is unreadable (an installed binary whose
-                    // CARGO_MANIFEST_DIR no longer exists), the set is empty,
-                    // nothing is derived, and only recorded rule_ids are grouped.
+                    // The bundled rules are compiled in (#604), so the set is
+                    // never empty for want of a source checkout; the project's
+                    // and the user's rules add to it.
                     let known_rule_ids: std::collections::HashSet<String> = {
                         let cwd = std::env::current_dir()
                             .unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -2044,6 +2043,42 @@ fn report_failed_skill_cells(
     failed
         .into_iter()
         .map(|(label, _)| format!("{file}: {label}"))
+        .collect()
+}
+
+/// Announce a file's failed judge calls on stderr and return one label per
+/// call for `_meta.incomplete.judge_failed` (#801). Mirrors
+/// [`report_failed_skill_cells`]: the label (`file: judge/model (kind)`)
+/// reaches the JSON and the PR body; the provider's message, already
+/// redacted and capped by `skill_executor::describe_call_failure`, is printed
+/// here only, once per distinct message.
+fn report_failed_judge_calls(metrics: &pipeline::JudgeMetrics, file: &str) -> Vec<String> {
+    if metrics.failed_calls.is_empty() {
+        return Vec::new();
+    }
+    let model = metrics.model.as_deref().unwrap_or("unknown");
+    let labels: Vec<String> = metrics
+        .failed_calls
+        .iter()
+        .map(|f| format!("judge/{model} ({})", f.what))
+        .collect();
+    eprintln!(
+        "Error: {} of {} judge call(s) failed on {}: {}",
+        metrics.failed_calls.len(),
+        metrics.calls,
+        file,
+        labels.join(", "),
+    );
+    let mut printed: Vec<&str> = Vec::new();
+    for (label, failure) in labels.iter().zip(&metrics.failed_calls) {
+        if !printed.contains(&failure.detail.as_str()) {
+            printed.push(&failure.detail);
+            eprintln!("  {label}: {}", failure.detail);
+        }
+    }
+    labels
+        .into_iter()
+        .map(|label| format!("{file}: {label}"))
         .collect()
 }
 
@@ -4404,6 +4439,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         },
         scope_excluded: repo_scopes.excluded(),
         files_failed: failed_files.clone(),
+        // #801: a failed judge call is a failed part of the review, named
+        // and announced like a failed axis cell, and floored to exit 3.
+        judge_failed: {
+            let mut judge_failed: Vec<String> = file_results
+                .iter()
+                .flat_map(|r| report_failed_judge_calls(&r.judge_metrics, &r.file_path))
+                .collect();
+            judge_failed.sort();
+            judge_failed
+        },
     };
 
     // Aggregated end-of-run summary (one line, always printed to stderr).
@@ -4460,7 +4505,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // or an excluded file reads as a clean one.
         let scope_excluded_n = repo_scopes.excluded().len();
         eprintln!(
-            "Reviewed {} file(s) in {:.1}s {}: {} finding(s){}{}{}{}{}{}{}",
+            "Reviewed {} file(s) in {:.1}s {}: {} finding(s){}{}{}{}{}{}{}{}",
             file_results.len(),
             review_duration.as_secs_f64(),
             engine_label,
@@ -4512,6 +4557,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 )
             } else {
                 String::new()
+            },
+            if review_incomplete.judge_failed.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {} judge call(s) failed (review incomplete)",
+                    review_incomplete.judge_failed.len()
+                )
             },
             {
                 // Provider prompt-cache hits, so a layout that is meant to
@@ -4806,8 +4859,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // whose model calls mostly failed (a spent budget) read as a normal
     // review. Tolerance for transient failures belongs in an explicit retry,
     // not a softer exit code.
+    //
+    // #801: a failed judge call too. Its findings keep their pre-judge
+    // disposition, which is not the review `--judge` asked for.
     let floor_incomplete = |code: i32| {
-        if had_errors || review_incomplete.axes_failed > 0 {
+        if had_errors
+            || review_incomplete.axes_failed > 0
+            || !review_incomplete.judge_failed.is_empty()
+        {
             3
         } else {
             code
@@ -5067,9 +5126,6 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         complexity_threshold: _,
         diff_file: _,
         show_out_of_diff: _,
-        // Not read by any path, the local one included, so refusing it here
-        // would wrongly blame the daemon.
-        provenance: _,
         // Refused: the daemon path does not read them.
         ensemble,
         reasoning_effort,

@@ -46,6 +46,52 @@ fn invalid_calibrator_model_fails_review_with_exit_3_naming_the_file() {
     assert_fails_naming(&out, "calibrator_model.toml");
 }
 
+/// #813: a model that parses but whose `real_score.threshold` is out of
+/// range would dispute every non-security finding; review refuses it.
+#[test]
+fn out_of_range_real_score_threshold_fails_review_with_exit_3_naming_file_and_field() {
+    let qhome = tempfile::tempdir().unwrap();
+    std::fs::write(
+        qhome.path().join("calibrator_model.toml"),
+        r#"
+[meta]
+computed_at = "2026-01-01T00:00:00Z"
+feedback_count = 50
+global_fp_rate = 0.25
+
+[weights]
+score = 0.5
+word_lor = 1.5
+family_fp_inv = 1.0
+language_fp_inv = 0.5
+
+[word_lor]
+
+[family_fp_rate]
+
+[language_fp_rate]
+
+[real_score]
+computed_at = "2026-01-01T00:00:00Z"
+n_samples = 100
+n_false = 20
+intercept = 0.0
+threshold = 2.0
+
+[real_score.weights]
+"#,
+    )
+    .unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let out = review(qhome.path(), &clean_file(src.path()));
+    assert_fails_naming(&out, "calibrator_model.toml");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("real_score.threshold"),
+        "stderr must name the field: {stderr}"
+    );
+}
+
 #[test]
 fn invalid_calibrator_thresholds_fails_review_with_exit_3_naming_the_file() {
     let qhome = tempfile::tempdir().unwrap();

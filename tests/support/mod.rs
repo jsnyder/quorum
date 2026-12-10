@@ -366,21 +366,68 @@ pub fn with_cassette_env<T>(
     cassette: &str,
     f: impl FnOnce(&[(&'static str, String)]) -> T,
 ) -> (T, Vec<serde_json::Value>) {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    serve_cassettes(status, cassette, None, f)
+}
 
+/// [`with_cassette`] that answers the judge's requests apart from every
+/// other call (#801): a judge prompt (it carries `</findings_to_judge>`) gets
+/// `judge_status` with `judge_cassette`, everything else 200 with
+/// `cassette`. A test of a failed judge call needs the reviewer to succeed,
+/// or the run exits 3 for the reviewer's failure and proves nothing about
+/// the judge's.
+pub fn with_cassette_judge_status<T>(
+    home: &Path,
+    cassette: &str,
+    judge_status: u16,
+    judge_cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
+    let base = quorum(home);
+    serve_cassettes(200, cassette, Some((judge_status, judge_cassette)), |env| {
+        let mut cmd = base;
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        f(cmd)
+    })
+}
+
+fn load_cassette(cassette: &str) -> serde_json::Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/llm")
         .join(format!("{cassette}.json"));
-    let body: serde_json::Value = serde_json::from_str(
+    serde_json::from_str(
         &std::fs::read_to_string(&fixture)
             .unwrap_or_else(|e| panic!("cassette {} unreadable: {e}", fixture.display())),
     )
-    .unwrap_or_else(|e| panic!("cassette {} is not valid JSON: {e}", fixture.display()));
+    .unwrap_or_else(|e| panic!("cassette {} is not valid JSON: {e}", fixture.display()))
+}
+
+/// The mock behind every cassette helper. `judge`, when set, answers judge
+/// prompts with its own status and body ahead of the catch-all.
+fn serve_cassettes<T>(
+    status: u16,
+    cassette: &str,
+    judge: Option<(u16, &str)>,
+    f: impl FnOnce(&[(&'static str, String)]) -> T,
+) -> (T, Vec<serde_json::Value>) {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let body = load_cassette(cassette);
+    let judge = judge.map(|(s, c)| (s, load_cassette(c)));
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the cassette server");
     let server = rt.block_on(async {
         let server = MockServer::start().await;
+        if let Some((judge_status, judge_body)) = judge {
+            // Priority 1 outranks the catch-all below (default priority 5).
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .and(body_string_contains("</findings_to_judge>"))
+                .respond_with(ResponseTemplate::new(judge_status).set_body_json(judge_body))
+                .with_priority(1)
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(status).set_body_json(body.clone()))
