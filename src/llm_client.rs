@@ -797,9 +797,15 @@ fn error_in_ok_body(
     status: reqwest::StatusCode,
     json: &serde_json::Value,
 ) -> Option<anyhow::Error> {
+    // Only the error value is serialised and read, not the whole answer
+    // (which can be a full completion); `classify_http` bounds it again.
     match json.get("error") {
         None | Some(serde_json::Value::Null) => None,
-        Some(_) => Some(http_error(context, status, &json.to_string())),
+        Some(err) => Some(http_error(
+            context,
+            status,
+            &serde_json::json!({ "error": err }).to_string(),
+        )),
     }
 }
 
@@ -3333,7 +3339,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                r#"{"error":{"message":"Budget has been exceeded! Current cost: 100.02, Max budget: 100.0","type":"budget_exceeded","param":null,"code":"400"}}"#,
+                r#"{"choices":[],"error":{"message":"Budget has been exceeded! Current cost: 100.02, Max budget: 100.0","type":"budget_exceeded","param":null,"code":"400"}}"#,
             ))
             .mount(&server)
             .await;
@@ -3342,6 +3348,11 @@ mod tests {
             .chat_completion("gpt-5.4", "p", "s")
             .await
             .expect_err("an error object is not a completion");
+        // Only the error object is read and kept, not the whole answer.
+        assert!(
+            !e.to_string().contains("choices"),
+            "the rest of the answer is not part of the error: {e:#}"
+        );
         let call = e
             .downcast_ref::<LlmCallError>()
             .unwrap_or_else(|| panic!("untyped: {e:#}"));
@@ -3362,17 +3373,23 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        // Nothing listens on a port just released.
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
-        let mut refused = build_test_client(&format!("http://127.0.0.1:{port}"));
-        refused.set_overall_retry_deadline_for_test(Duration::from_millis(1));
-        let e = refused
+        // A listener held for the whole test that drops every connection
+        // unanswered. Holding it means no other process can take the port
+        // (a released port could be rebound before the call, #761 review).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dropper = tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                drop(conn);
+            }
+        });
+        let mut dropped = build_test_client(&format!("http://127.0.0.1:{port}"));
+        dropped.set_overall_retry_deadline_for_test(Duration::from_millis(1));
+        let e = dropped
             .chat_completion("gpt-5.4", "p", "s")
             .await
-            .expect_err("nothing is listening");
+            .expect_err("the connection is dropped unanswered");
+        dropper.abort();
         let call = e
             .downcast_ref::<LlmCallError>()
             .unwrap_or_else(|| panic!("untyped transport error: {e:#}"));

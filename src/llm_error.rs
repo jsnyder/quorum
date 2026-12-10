@@ -88,6 +88,11 @@ impl std::fmt::Display for LlmCallError {
 
 impl std::error::Error for LlmCallError {}
 
+/// How much of a body classification reads. Error bodies are already capped
+/// by the client; this bounds every caller, including an `error` object
+/// found in a 2xx answer whose body the client read in full.
+pub const CLASSIFY_MAX_BYTES: usize = 16 * 1024;
+
 /// The kind of an HTTP error answer, from its status and raw body.
 ///
 /// The body is consulted because a spent budget arrives under whatever
@@ -96,7 +101,7 @@ impl std::error::Error for LlmCallError {}
 /// not one provider's exception names: quorum has no provider-specific paths.
 #[must_use]
 pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
-    let body = raw_body.to_ascii_lowercase();
+    let body = error_text(bounded_prefix(raw_body, CLASSIFY_MAX_BYTES)).to_ascii_lowercase();
     if says_budget_spent(&body) {
         return LlmErrorKind::ProviderBudget;
     }
@@ -112,6 +117,44 @@ pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
         429 => LlmErrorKind::ModelRateLimit,
         500..=599 => LlmErrorKind::ProviderServerError,
         _ => LlmErrorKind::ProviderRejected,
+    }
+}
+
+/// At most `max` bytes of `s`, cut at a character boundary.
+fn bounded_prefix(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// What the body says failed. For a JSON body that is the error's own
+/// fields (`message`, `type`, `code`, `detail`, of `error` or of the top
+/// level), so words elsewhere in the body (metadata, an echoed request)
+/// cannot combine into a kind. Anything else is read as text.
+fn error_text(body: &str) -> String {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return body.to_owned();
+    };
+    match v.get("error").unwrap_or(&v) {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => {
+            let fields: Vec<&str> = ["message", "type", "code", "detail"]
+                .iter()
+                .filter_map(|k| o.get(*k).and_then(Value::as_str))
+                .collect();
+            if fields.is_empty() {
+                body.to_owned()
+            } else {
+                fields.join(" ")
+            }
+        }
+        _ => body.to_owned(),
     }
 }
 
@@ -211,5 +254,24 @@ mod tests {
             classify_http(400, "unknown parameter: timeout"),
             K::ProviderRejected
         );
+    }
+
+    /// Only the error itself is read: "budget" in metadata and "exceeded"
+    /// in the message are two unrelated facts, not a spent budget.
+    #[test]
+    fn budget_words_in_unrelated_parts_of_a_body_are_not_a_spent_budget() {
+        let body = r#"{"error":{"message":"This request exceeded the model's context window","type":"invalid_request_error"},"metadata":{"team_budget":"team-a"}}"#;
+        assert_eq!(classify_http(400, body), K::ProviderRejected);
+    }
+
+    /// Classification reads a bounded prefix of the body, whatever the
+    /// caller passed: wording past the bound is not consulted.
+    #[test]
+    fn classification_reads_a_bounded_prefix_of_the_body() {
+        let body = format!(
+            "{} budget has been exceeded",
+            "x".repeat(CLASSIFY_MAX_BYTES)
+        );
+        assert_eq!(classify_http(400, &body), K::ProviderRejected);
     }
 }

@@ -612,6 +612,20 @@ pub(crate) fn execute_cell_with_fallback(
     reviewer: &dyn LlmReviewer,
     budget: &BudgetTracker,
 ) -> CellResult {
+    let (result, note) = run_with_fallback(cell, reviewer, budget);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    result
+}
+
+/// The cell's result, and the one note to print when a fallback model
+/// recovered it.
+fn run_with_fallback(
+    cell: &CellSpec,
+    reviewer: &dyn LlmReviewer,
+    budget: &BudgetTracker,
+) -> (CellResult, Option<String>) {
     // A failure no other model can get past: quorum's own call cap, or the
     // key's spend cap or the key itself (#761); fallbacks share the key.
     fn ends_fallback(r: &CellResult) -> bool {
@@ -626,6 +640,7 @@ pub(crate) fn execute_cell_with_fallback(
     }
 
     let mut result = execute_cell(cell, reviewer, budget);
+    let primary = result.clone();
 
     if result.exit_status == ExitStatus::Error
         && !ends_fallback(&result)
@@ -636,20 +651,21 @@ pub(crate) fn execute_cell_with_fallback(
             fallback_cell.model = fallback_model.clone();
             let fallback_result = execute_cell(&fallback_cell, reviewer, budget);
             if fallback_result.exit_status == ExitStatus::Ok {
-                eprintln!("{}", fallback_note(&result, fallback_model));
+                // Name the configured model, not the last fallback that failed.
+                let note = fallback_note(&primary, fallback_model);
                 result = fallback_result;
                 result.model_was_fallback = true;
                 result.actual_model = fallback_model.clone();
-                return result;
+                return (result, Some(note));
             }
             if ends_fallback(&fallback_result) {
-                return fallback_result;
+                return (fallback_result, None);
             }
             result = fallback_result;
         }
     }
 
-    result
+    (result, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,6 +1800,39 @@ mod tests {
         assert_eq!(result.exit_status, ExitStatus::Ok);
         assert!(result.model_was_fallback);
         assert_eq!(result.actual_model, "claude-opus-4-7");
+    }
+
+    /// The recovery note names the configured model, not the last fallback
+    /// that failed before one succeeded.
+    #[test]
+    fn recovery_note_names_the_configured_model_after_several_fallbacks() {
+        let json = make_findings_json(&["Finding"]);
+        let reviewer = MockReviewer::new();
+        reviewer.add_error_response("gpt-5.4");
+        reviewer.add_error_response("claude-opus-4-7");
+        reviewer.add_response("gemini-2.5-pro", &json, sample_usage());
+        let cell = CellSpec {
+            skill: sample_skill_with_fallbacks(
+                "security",
+                None,
+                vec!["claude-opus-4-7".to_owned(), "gemini-2.5-pro".to_owned()],
+                Severity::Critical,
+            ),
+            model: "gpt-5.4".to_owned(),
+            file_path: "src/main.rs".to_owned(),
+            file_sha256: "abc123".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
+        assert_eq!(r.actual_model, "gemini-2.5-pro");
+        let note = note.expect("a recovered cell is announced");
+        assert!(
+            note.contains("security/gpt-5.4 failed")
+                && note.contains("used fallback gemini-2.5-pro"),
+            "{note}"
+        );
     }
 
     #[test]
