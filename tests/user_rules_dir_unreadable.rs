@@ -102,6 +102,32 @@ fn a_user_rule_with_invalid_metadata_fails_the_review_with_exit_3() {
     );
 }
 
+/// Codex on #779: metadata is validated per YAML document, so an invalid
+/// block in the second rule of a multi-document file is still caught.
+#[test]
+fn invalid_metadata_in_a_later_document_fails_the_review_with_exit_3() {
+    let home = TempDir::new().unwrap();
+    let rust = home.path().join("rules").join("rust");
+    std::fs::create_dir_all(&rust).unwrap();
+    std::fs::write(
+        rust.join("pair.yml"),
+        "id: pair-ok\nlanguage: Rust\nseverity: warning\nmessage: m\n\
+         rule:\n  pattern: todo!()\n\
+         ---\n\
+         id: pair-odd\nlanguage: Rust\nseverity: warning\nmessage: m\n\
+         rule:\n  pattern: unimplemented!()\nmetadata:\n  precision: nonsense\n",
+    )
+    .unwrap();
+
+    let (code, stderr) = review_clean_rs(home.path());
+
+    assert_eq!(code, Some(3), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("pair.yml") && stderr.contains("metadata block is invalid"),
+        "stderr:\n{stderr}"
+    );
+}
+
 /// #145 keeps the bundled rule when a user copy reuses its id (a user who
 /// copied a rule to customise it must not start failing reviews); #758 makes
 /// the skipped copy visible.

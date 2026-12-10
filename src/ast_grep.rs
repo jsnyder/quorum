@@ -33,33 +33,49 @@ pub struct RuleMetadata {
     pub skip_test_files: bool,
 }
 
+/// One YAML document of a rule file: its id and optional metadata block.
 #[derive(serde::Deserialize)]
 struct YamlWithMetadata {
+    id: String,
     #[serde(default)]
     metadata: Option<RuleMetadata>,
 }
 
-/// Parse the optional `metadata` block from an ast-grep YAML rule string.
-/// An absent block is `RuleMetadata::default()`; an invalid one (unknown
-/// precision or judge value, wrong type) is an error. User rules use this
-/// directly (#758: an invalid block must not silently drop the judge
-/// requirement it asked for).
-pub fn try_parse_rule_metadata(yaml_str: &str) -> Result<RuleMetadata, serde_yaml::Error> {
-    serde_yaml::from_str::<YamlWithMetadata>(yaml_str).map(|y| y.metadata.unwrap_or_default())
+/// The `metadata` block of every rule in an ast-grep YAML rule file, keyed
+/// by rule id. A file can hold several rules separated by `---`, as ast-grep
+/// reads it, and each document's metadata belongs to its own rule (Codex on
+/// #779). An absent block is `RuleMetadata::default()`.
+///
+/// # Errors
+///
+/// The first document whose block is invalid (unknown precision or judge
+/// value, wrong type). User rules use this directly (#758: an invalid block
+/// must not silently drop the judge requirement it asked for).
+pub fn try_parse_rules_metadata(
+    yaml_str: &str,
+) -> Result<HashMap<String, RuleMetadata>, serde_yaml::Error> {
+    use serde::Deserialize;
+    serde_yaml::Deserializer::from_str(yaml_str)
+        .map(|doc| {
+            YamlWithMetadata::deserialize(doc).map(|d| (d.id, d.metadata.unwrap_or_default()))
+        })
+        .collect()
 }
 
-/// Parse the optional `metadata` block from an ast-grep YAML rule string.
-/// Returns `RuleMetadata::default()` when the block is absent or unparseable.
-/// Lenient, for bundled and project rules; user rules use
-/// [`try_parse_rule_metadata`].
-pub fn parse_rule_metadata(yaml_str: &str) -> RuleMetadata {
-    match try_parse_rule_metadata(yaml_str) {
-        Ok(meta) => meta,
-        Err(e) => {
-            tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
-            RuleMetadata::default()
-        }
-    }
+/// [`try_parse_rules_metadata`], lenient, for bundled and project rules: a
+/// document whose block is invalid is left out, so its rule gets the
+/// defaults, with a `tracing::warn`.
+pub fn parse_rules_metadata(yaml_str: &str) -> HashMap<String, RuleMetadata> {
+    use serde::Deserialize;
+    serde_yaml::Deserializer::from_str(yaml_str)
+        .filter_map(|doc| match YamlWithMetadata::deserialize(doc) {
+            Ok(d) => Some((d.id, d.metadata.unwrap_or_default())),
+            Err(e) => {
+                tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
+                None
+            }
+        })
+        .collect()
 }
 
 /// Maximum size for a single ast-grep YAML rule file. Files exceeding this
@@ -399,14 +415,16 @@ pub fn load_rules(
                         // #758 (CodeRabbit on #779): under the user root an
                         // invalid block is an error; defaulting it loaded the
                         // rule without the judge requirement it asked for.
-                        let meta = if is_user_root {
-                            try_parse_rule_metadata(&yaml).map_err(|e| {
+                        // Per YAML document, keyed by rule id (Codex on #779).
+                        let metas = if is_user_root {
+                            try_parse_rules_metadata(&yaml).map_err(|e| {
                                 refuse(&rule_path, &format!("its metadata block is invalid: {e}"))
                             })?
                         } else {
-                            parse_rule_metadata(&yaml)
+                            parse_rules_metadata(&yaml)
                         };
                         for rule in parsed {
+                            let meta = metas.get(&rule.id).cloned().unwrap_or_default();
                             // #145: dedupe by rule id across bundled+user trees.
                             // Bundled rules are scanned first (`[&bundled_dir, &user_dir]`),
                             // so a user rule colliding with a bundled id is dropped here
@@ -445,7 +463,7 @@ pub fn load_rules(
                             }
                             let meta_key =
                                 format!("ast-grep:{}/{}", lang_name(&rule.language), rule.id);
-                            metadata_map.insert(meta_key, meta.clone());
+                            metadata_map.insert(meta_key, meta);
                             rules.push(rule);
                         }
                     }
@@ -971,6 +989,44 @@ rule:
         assert_eq!(plain.precision, PrecisionTier::High);
         let project_odd = &meta["ast-grep:typescript/project-odd"];
         assert_eq!(project_odd.judge, JudgeRequirement::Skip);
+    }
+
+    /// Codex on #779: a rule file may hold several rules separated by `---`
+    /// (ast-grep reads every document). Metadata was parsed as one document,
+    /// so such a user file failed with exit 3 even with no metadata at all.
+    /// Each document's metadata belongs to its own rule.
+    #[test]
+    fn a_multi_document_user_rule_file_loads_each_rule_with_its_own_metadata() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        let first = ts_rule("multi-eval", "metadata:\n  judge: required\n");
+        let second = "id: multi-alert\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                      rule:\n  pattern: alert($$$A)\n";
+        std::fs::write(user_ts.join("two.yml"), format!("{first}---\n{second}")).unwrap();
+
+        let Ok((rules, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("a multi-document user rule file must load");
+        };
+        assert_eq!(
+            meta["ast-grep:typescript/multi-eval"].judge,
+            JudgeRequirement::Required,
+            "the first document's metadata belongs to the first rule"
+        );
+        assert_eq!(
+            meta["ast-grep:typescript/multi-alert"].judge,
+            JudgeRequirement::Skip,
+            "the second rule has no metadata of its own"
+        );
+        let findings = scan_file("eval(x);\nalert(y);\n", "ts", &rules, &meta, "src/a.ts");
+        for id in ["multi-eval", "multi-alert"] {
+            assert!(
+                findings.iter().any(|f| f.title.contains(id)),
+                "{id} must fire; got {:?}",
+                findings.iter().map(|f| &f.title).collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -2340,7 +2396,7 @@ metadata:
   precision: speculative
   judge: required
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
         assert_eq!(meta.precision, PrecisionTier::Speculative);
         assert_eq!(meta.judge, JudgeRequirement::Required);
     }
@@ -2355,7 +2411,7 @@ message: "test"
 rule:
   pattern: "eval($X)"
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
         assert_eq!(meta.precision, PrecisionTier::High);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }
@@ -2372,7 +2428,7 @@ rule:
 metadata:
   precision: medium
 "#;
-        let meta = parse_rule_metadata(yaml);
+        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
         assert_eq!(meta.precision, PrecisionTier::Medium);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }
