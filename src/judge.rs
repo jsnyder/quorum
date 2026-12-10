@@ -191,8 +191,20 @@ pub fn parse_verdict(s: &str) -> JudgeVerdict {
     }
 }
 
+/// A judge call. The error is returned, not logged: a failed call is a
+/// failed part of the review (#801), which the caller names in
+/// `_meta.incomplete.judge_failed` and turns into exit 3.
 pub trait JudgeLlm: Send + Sync {
-    async fn call(&self, prompt: &str) -> Option<String>;
+    async fn call(&self, prompt: &str) -> anyhow::Result<String>;
+}
+
+/// One judge call that produced no answer (#801): the failure kind, named
+/// like a failed axis cell's (`provider_budget`, `network_error`, ...), and
+/// the provider's message, redacted and capped, for the one stderr line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudgeCallFailure {
+    pub what: String,
+    pub detail: String,
 }
 
 const JUDGE_SYSTEM_PROMPT: &str =
@@ -210,18 +222,11 @@ impl OpenAiJudge {
 }
 
 impl JudgeLlm for OpenAiJudge {
-    async fn call(&self, prompt: &str) -> Option<String> {
-        match self
-            .client
+    async fn call(&self, prompt: &str) -> anyhow::Result<String> {
+        self.client
             .judge_completion(&self.model, prompt, JUDGE_SYSTEM_PROMPT)
             .await
-        {
-            Ok(response) => Some(response.content),
-            Err(e) => {
-                tracing::warn!(model = %self.model, error = %e, "judge LLM call failed");
-                None
-            }
-        }
+            .map(|response| response.content)
     }
 }
 
@@ -368,6 +373,10 @@ pub struct JudgeResult {
     pub cache_hits: u32,
     pub calls: u32,
     pub latency_ms: u64,
+    /// Calls that failed (#801), one per failed batch. Their findings keep
+    /// their pre-judge disposition (an optional rule's finding is shown, a
+    /// required rule's is withheld), and the run exits 3.
+    pub failed_calls: Vec<JudgeCallFailure>,
 }
 
 /// Judge AST findings against their rule metadata.
@@ -557,12 +566,15 @@ async fn judge_one_batch<J: JudgeLlm>(
     );
     result.calls += 1;
 
-    let Some(response) = llm.call(&prompt).await else {
-        tracing::warn!(
-            batch_size = batch.len(),
-            "judge LLM returned no response for this batch"
-        );
-        return;
+    // #801: a failed call is recorded for the caller to name and exit 3 on,
+    // not logged at a level nobody sees. The batch's verdicts stay `None`.
+    let response = match llm.call(&prompt).await {
+        Ok(response) => response,
+        Err(e) => {
+            let (what, detail) = quorum::skill_executor::describe_call_failure(&e);
+            result.failed_calls.push(JudgeCallFailure { what, detail });
+            return;
+        }
     };
 
     let Some(json_str) = extract_json_array(&response) else {
@@ -729,8 +741,10 @@ mod tests {
     }
 
     impl JudgeLlm for MockJudge {
-        async fn call(&self, _prompt: &str) -> Option<String> {
-            self.response.clone()
+        async fn call(&self, _prompt: &str) -> anyhow::Result<String> {
+            self.response
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("mock judge: call failed"))
         }
     }
 
@@ -743,7 +757,14 @@ mod tests {
     }
 
     impl JudgeLlm for EchoJudge {
-        async fn call(&self, prompt: &str) -> Option<String> {
+        async fn call(&self, prompt: &str) -> anyhow::Result<String> {
+            self.echo(prompt)
+                .ok_or_else(|| anyhow::anyhow!("echo judge: no findings in prompt"))
+        }
+    }
+
+    impl EchoJudge {
+        fn echo(&self, prompt: &str) -> Option<String> {
             let start = prompt.find("<findings_to_judge>\n")? + "<findings_to_judge>\n".len();
             let arr = &prompt[start..];
             let end = arr.rfind(']')?;
@@ -1658,6 +1679,54 @@ mod tests {
         assert_eq!(result.uncertain, 0, "a failed call yields no verdict");
         assert_eq!(result.withheld_judge_failed, 1);
         assert!(findings.is_empty(), "required findings must not survive");
+        // #801: the failure is returned for the caller to report, not logged.
+        assert_eq!(
+            result.failed_calls,
+            vec![JudgeCallFailure {
+                what: "other".into(),
+                detail: "mock judge: call failed".into(),
+            }]
+        );
+    }
+
+    /// #801: a typed provider failure keeps its kind, named as a failed axis
+    /// cell's is, so `_meta.incomplete.judge_failed` says what to fix.
+    #[tokio::test]
+    async fn a_typed_call_failure_keeps_its_kind() {
+        struct BudgetJudge;
+        impl JudgeLlm for BudgetJudge {
+            async fn call(&self, _prompt: &str) -> anyhow::Result<String> {
+                Err(quorum::llm_error::LlmCallError {
+                    kind: quorum::llm_error::LlmErrorKind::ProviderBudget,
+                    status: Some(400),
+                    message: "Budget has been exceeded!".into(),
+                    context: "Judge API Error",
+                }
+                .into())
+            }
+        }
+        let rule = "ast-grep:python/some-speculative";
+        let mut findings = vec![speculative_finding(rule)];
+        let result = judge_findings(
+            &mut findings,
+            "src",
+            "a.rs",
+            None,
+            &required_meta(rule),
+            &HashMap::new(),
+            None,
+            Some(&BudgetJudge),
+        )
+        .await;
+        assert_eq!(result.failed_calls.len(), 1);
+        assert_eq!(result.failed_calls[0].what, "provider_budget");
+        assert!(
+            result.failed_calls[0]
+                .detail
+                .contains("Judge API Error (400): Budget has been exceeded!"),
+            "{:?}",
+            result.failed_calls
+        );
     }
 
     #[tokio::test]
@@ -2095,7 +2164,7 @@ mod tests {
             seen: std::sync::Mutex<usize>,
         }
         impl JudgeLlm for FlakyJudge {
-            async fn call(&self, prompt: &str) -> Option<String> {
+            async fn call(&self, prompt: &str) -> anyhow::Result<String> {
                 // Scoped so the guard is not live across the await below.
                 let first = {
                     let mut seen = self.seen.lock().unwrap();
@@ -2103,7 +2172,7 @@ mod tests {
                     *seen == 1
                 };
                 if !first {
-                    return None;
+                    anyhow::bail!("flaky judge: went quiet");
                 }
                 EchoJudge::default().call(prompt).await
             }
@@ -2143,6 +2212,11 @@ mod tests {
             "only the findings in the failed batch are withheld"
         );
         assert_eq!(findings.len(), JUDGE_BATCH_SIZE);
+        assert_eq!(
+            result.failed_calls.len(),
+            1,
+            "one failed batch, one failure"
+        );
     }
 
     /// #533: "no judge ran" and "the judge ran and failed" are different
