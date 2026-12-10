@@ -414,6 +414,20 @@ fn failure_detail(e: &anyhow::Error) -> String {
     crate::redact::for_log(&format!("{e:#}"), 300)
 }
 
+/// A failed model call made outside a skill cell (the judge, #801), described
+/// as a cell's is: the label (`provider_budget`, `truncated`, `other`, ...)
+/// and the redacted, capped detail line for stderr. Same classifier, same
+/// redaction, so a judge failure reads like an axis failure.
+#[must_use]
+pub fn describe_call_failure(e: &anyhow::Error) -> (String, String) {
+    let what = match classify_reviewer_error(e) {
+        (Some(reason), _) => reason.as_str().to_owned(),
+        (None, Some(class)) => class.to_string(),
+        (None, None) => FailureReason::Other.as_str().to_owned(),
+    };
+    (what, failure_detail(e))
+}
+
 /// The one stderr line for a cell a fallback model recovered: the review is
 /// complete, but the configured model failed, and that is announced rather
 /// than hidden. A cell that stays failed is reported by the caller instead.

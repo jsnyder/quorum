@@ -128,7 +128,7 @@ rule:
 EOF
 ```
 
-Rules are picked up automatically when ast-grep is in PATH. Project-local rules in `rules/` are also scanned.
+Rules are picked up automatically on every review; nothing needs to be in PATH. Project-local rules in `rules/` are also scanned. The bundled rules are compiled into the binary, so a copied or installed binary has all of them.
 
 ## Context Injection (`quorum context`)
 

@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-judge-empty",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "[]"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 412,
+    "completion_tokens": 2,
+    "total_tokens": 414
+  }
+}

@@ -440,6 +440,26 @@ pub fn render_review_body(
         );
     }
 
+    // #801: judge calls that failed. The run exited 3; the review says so.
+    if let Some(i) = incomplete.filter(|i| !i.judge_failed.is_empty()) {
+        writeln!(
+            out,
+            "**Review incomplete:** {} judge call(s) failed; the rule findings they were to rule on are shown or withheld as if no judge ran.\n",
+            i.judge_failed.len()
+        )
+        .unwrap();
+        write_capped_list(
+            &mut out,
+            i.judge_failed.iter().map(|p| {
+                let literal: String = p
+                    .chars()
+                    .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
+                    .collect();
+                format!("`{literal}`")
+            }),
+        );
+    }
+
     // #632: files the repository's own `.quorum/review.toml` kept from the
     // model. On a fork PR that file is the contributor's, so the review
     // itself says which files it did not read, ahead of the counts.
@@ -487,6 +507,12 @@ pub fn render_review_body(
             writeln!(out, "No findings from the files that were reviewed.\n").unwrap();
         } else if incomplete.is_some_and(|i| i.axes_failed > 0) {
             writeln!(out, "No findings from the axes that completed.\n").unwrap();
+        } else if incomplete.is_some_and(|i| !i.judge_failed.is_empty()) {
+            writeln!(
+                out,
+                "No findings, but the judge did not rule on all of them.\n"
+            )
+            .unwrap();
         } else if carried == 0 {
             writeln!(out, "No findings.\n").unwrap();
         } else {
@@ -1520,6 +1546,34 @@ mod tests {
             "must not read as clean:\n{body}"
         );
         assert!(body.contains("No findings from the axes that completed."));
+    }
+
+    /// #801: a failed judge call is named in the review itself, and a review
+    /// with no findings does not read as clean.
+    #[test]
+    fn review_body_names_failed_judge_calls() {
+        let inc = crate::finding::ReviewIncomplete {
+            judge_failed: vec!["src/a.rs: judge/luna (provider_budget)".into()],
+            ..Default::default()
+        };
+        assert!(inc.reportable());
+        let body = render_review_body(
+            "<!-- quorum-review-marker:v1 -->",
+            &[],
+            &[],
+            "0.37.0",
+            Some(&inc),
+            0,
+        );
+        assert!(body.contains("1 judge call(s) failed"), "{body}");
+        assert!(
+            body.contains("`src/a.rs: judge/luna (provider_budget)`"),
+            "{body}"
+        );
+        assert!(
+            !body.contains("No findings.\n"),
+            "must not read as clean:\n{body}"
+        );
     }
 
     /// #753: a file whose review failed is named in the review itself, so a
