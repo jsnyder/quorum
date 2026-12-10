@@ -22,6 +22,7 @@ CACHE = Path(os.environ.get("QUORUM_EVAL_REAL_CACHE", Path.home() / ".cache" / "
 REPOS = CACHE / "repos"
 WORK = CACHE / "work"
 SLACK = 3
+TIMEOUT = 1800  # seconds per case review
 MAX_FILES = 12
 CODE = (".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go")
 
@@ -60,8 +61,16 @@ def review(case, model, quorum):
                QUORUM_DISABLE_EMBEDDINGS="1")
     cmd = [quorum, "review", *files, "--diff-file", str(patch), "--json", "--no-cache",
            "--skip-context7", "--show-out-of-diff", "--model", model]
-    p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=1800)
-    return {**result_from_run(case, wt, p, str(home / ".quorum")), "files": len(files)}
+    audit = str(home / ".quorum")
+    try:
+        p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        # Raised inside the thread pool this aborted the whole run (#761).
+        # The captured output is bytes here even with text=True.
+        err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return {"case": case["id"], "returncode": None, "audit": audit, "files": len(files),
+                "error": f"timed out after {TIMEOUT} s", "stderr": err, "hits": [], "findings": 0}
+    return {**result_from_run(case, wt, p, audit), "files": len(files)}
 
 
 # A failed skill axis prints this on stderr. Older binaries exited 1 on it,

@@ -57,6 +57,21 @@ def test_a_skill_axes_failed_line_is_an_error_whatever_the_exit_code():
     assert r["stderr"] == FAILED_STDERR
 
 
+def test_a_review_that_times_out_is_an_errored_case(monkeypatch, tmp_path):
+    # Raised inside the thread pool, it used to abort the whole run.
+    monkeypatch.setattr(run_cases, "prepare", lambda case: (tmp_path, tmp_path / "p.patch", ["src/a.rs"]))
+
+    def timeout(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, kw.get("timeout"), output=b"", stderr=b"Budget has been exceeded!\n")
+
+    monkeypatch.setattr(run_cases.subprocess, "run", timeout)
+    r = run_cases.review(CASE, "m", "quorum")
+    assert r["returncode"] is None
+    assert "timed out" in r["error"]
+    assert "Budget has been exceeded!" in r["stderr"]
+    assert r["hits"] == [] and r["findings"] == 0
+
+
 def test_summary_names_errored_cases_and_scores_only_completed_ones():
     ok = run_cases.result_from_run(CASE, WT, proc(1), "audit")
     bad = run_cases.result_from_run(dict(CASE, id="o/r#2@def"), WT, proc(3, stderr=FAILED_STDERR), "audit")
