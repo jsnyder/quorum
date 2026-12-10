@@ -2657,6 +2657,46 @@ mod skill_integration_tests {
     }
 }
 
+/// #757: pass a calibrator state file result through, or print the error
+/// with its way out (worded in the lib, the same for every caller) and give
+/// `None`, after which the caller exits 3.
+fn state_file_or_report<T>(r: Result<T, quorum::calibrator_files::StateFileError>) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("{}", e.user_message());
+            None
+        }
+    }
+}
+
+/// #757: everything `calibrate` will write, serialized and checked before
+/// anything is written, and the state dir created.
+fn calibrate_outputs(
+    qhome: &std::path::Path,
+    model: Option<&quorum::calibrator_model::CalibratorModel>,
+    config: &quorum::threshold_config::ThresholdConfig,
+) -> Result<Vec<(std::path::PathBuf, String)>, quorum::calibrator_files::StateFileError> {
+    use quorum::calibrator_files::StateFileError;
+    let mut files = Vec::new();
+    if let Some(m) = model {
+        files.push((qhome.join("calibrator_model.toml"), m.to_toml()?));
+    }
+    // A run that only trained the model (no joined traces) must not erase the
+    // deployed thresholds.
+    if config.suppress.is_some() || config.boost.is_some() {
+        config
+            .validate()
+            .map_err(|reason| StateFileError::InvalidComputed { reason })?;
+        files.push((qhome.join("calibrator_thresholds.toml"), config.to_toml()?));
+    }
+    std::fs::create_dir_all(qhome).map_err(|source| StateFileError::Write {
+        path: qhome.to_path_buf(),
+        source,
+    })?;
+    Ok(files)
+}
+
 async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // The empty-files case is now rejected at the clap layer via
     // `#[arg(required = true, num_args = 1..)]` on `ReviewOpts.files`
@@ -3085,8 +3125,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         ..Default::default()
     };
     let thresholds_path = qhome.join("calibrator_thresholds.toml");
-    let loaded_tc =
-        quorum::threshold_config::ThresholdConfig::load_from(&thresholds_path.to_string_lossy());
+    let Some(loaded_tc) = state_file_or_report(
+        quorum::threshold_config::ThresholdConfig::load_from(&thresholds_path),
+    ) else {
+        return 3;
+    };
     if let Some(tc) = loaded_tc.as_ref() {
         calibrator_config.suppress_threshold = tc.suppress.as_ref().map(|p| p.threshold);
         calibrator_config.boost_threshold = tc.boost.as_ref().map(|p| p.threshold);
@@ -3099,9 +3142,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
     // Load composite calibrator model if available.
     let model_path = qhome.join("calibrator_model.toml");
-    if let Some(model) =
-        quorum::calibrator_model::CalibratorModel::load_from(&model_path.to_string_lossy())
-    {
+    let Some(loaded_model) = state_file_or_report(
+        quorum::calibrator_model::CalibratorModel::load_from(&model_path),
+    ) else {
+        return 3;
+    };
+    if let Some(model) = loaded_model {
         tracing::info!(
             word_lor_entries = model.word_lor.len(),
             family_rates = model.family_fp_rate.len(),
@@ -3113,10 +3159,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
     if loaded_tc.as_ref().is_some_and(|tc| tc.composite_model) && calibrator_config.model.is_none()
     {
-        tracing::warn!(
-            "calibrator_thresholds.toml declares composite_model=true but \
-             calibrator_model.toml is missing; clearing thresholds to fall \
-             back to defaults"
+        eprintln!(
+            "{}",
+            quorum::calibrator_files::composite_without_model_note(&thresholds_path, &model_path)
         );
         calibrator_config.suppress_threshold = None;
         calibrator_config.boost_threshold = None;
@@ -6446,6 +6491,17 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     eprintln!("  below threshold:    {}", join_stats.below_threshold);
     eprintln!("  unmatched:          {}", join_stats.unmatched);
 
+    // The deployed model, loaded once and before any paid call: a damaged
+    // file fails the run here rather than after --decision-model spends money,
+    // and is never read as "nothing deployed" (#757), which would drop a
+    // deployed stacker and logistic without a word.
+    let deployed_model_path = qhome.join("calibrator_model.toml");
+    let Some(deployed_model) = state_file_or_report(
+        quorum::calibrator_model::CalibratorModel::load_from(&deployed_model_path),
+    ) else {
+        return 3;
+    };
+
     // Compute composite model from feedback
     let mut composite_model = quorum::calibrate::compute_calibrator_model(&feedback);
 
@@ -6488,10 +6544,7 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
         // Keep what is deployed when this run cannot replace it: the old
         // logistic stays in shadow, and a failed retrain (too few verdicts)
         // must not drop a working real_score.
-        let prior = quorum::calibrator_model::CalibratorModel::load_from(
-            &qhome.join("calibrator_model.toml").to_string_lossy(),
-        );
-        if let Some(mut prior) = prior {
+        if let Some(mut prior) = deployed_model.clone() {
             let prior_stacker = prior.real_score.as_ref().and_then(|r| r.decision.clone());
             let mut real_score = m.real_score.take().or(prior.real_score.take());
             if let Some(rs) = real_score.as_mut() {
@@ -6603,17 +6656,10 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
             disable_fuzzy,
         );
 
-        // Load the previously-deployed model so we can report prior thresholds
-        // and prior->candidate deltas. NOTE: run_calibrate builds a *fresh*
-        // composite_model from feedback (whose logistic_model is None), which is
-        // a distinct code path from the review-time load at model_path (~2137).
-        // Without this explicit load there is no prior deployed threshold in
-        // scope here.
-        let prior_model_path = qhome.join("calibrator_model.toml");
-        let prior_model = quorum::calibrator_model::CalibratorModel::load_from(
-            &prior_model_path.to_string_lossy(),
-        );
-        let (prior_suppress, prior_boost) = prior_thresholds(prior_model.as_ref());
+        // Prior thresholds and prior->candidate deltas come from the deployed
+        // model loaded at the top of run_calibrate: composite_model is built
+        // fresh from feedback (its logistic_model is None), so it has none.
+        let (prior_suppress, prior_boost) = prior_thresholds(deployed_model.as_ref());
 
         // #459: the id-vs-text split. Reported unconditionally, including
         // when it is 0 -- a silent zero is exactly what this issue exists to
@@ -6879,42 +6925,27 @@ fn run_calibrate(opts: cli::CalibrateOpts) -> i32 {
     } else if config.suppress.is_none() && config.boost.is_none() && !has_logistic {
         eprintln!("\nNo thresholds computed (insufficient data). Existing config preserved.");
     } else {
-        if let Err(e) = std::fs::create_dir_all(&qhome) {
-            eprintln!("\nerror: failed to create {}: {e}", qhome.display());
+        // Serialize and check everything, then stage both files before
+        // replacing either (#757): a failure before the renames leaves the
+        // deployed pair as it was. See `write_all_atomic` for what a failed
+        // rename can still do.
+        let Some(files) =
+            state_file_or_report(calibrate_outputs(&qhome, composite_model.as_ref(), &config))
+        else {
             return 3;
+        };
+        let Some(()) = state_file_or_report(quorum::calibrator_files::write_all_atomic(&files))
+        else {
+            return 3;
+        };
+        for (path, _) in &files {
+            eprintln!("Wrote {}", path.display());
         }
-
-        // Write composite model
-        if let Some(ref model) = composite_model {
-            let model_path = qhome.join("calibrator_model.toml");
-            let model_toml = model.to_toml();
-            match std::fs::write(&model_path, &model_toml) {
-                Ok(()) => {
-                    eprintln!("Wrote {}", model_path.display());
-                }
-                Err(e) => {
-                    eprintln!("error: failed to write {}: {}", model_path.display(), e);
-                    return 3;
-                }
-            }
-        }
-
-        // Write thresholds, unless there are none: a run that only trained
-        // the model (no joined traces) must not erase the deployed ones.
-        let toml_path = qhome.join("calibrator_thresholds.toml");
-        let toml_str = config.to_toml();
         if config.suppress.is_none() && config.boost.is_none() {
-            eprintln!("No thresholds computed; kept {}", toml_path.display());
-        } else {
-            match std::fs::write(&toml_path, &toml_str) {
-                Ok(()) => {
-                    eprintln!("Wrote {}", toml_path.display());
-                }
-                Err(e) => {
-                    eprintln!("\nerror: failed to write {}: {}", toml_path.display(), e);
-                    return 3;
-                }
-            }
+            eprintln!(
+                "No thresholds computed; kept {}",
+                qhome.join("calibrator_thresholds.toml").display()
+            );
         }
     }
 
@@ -6935,7 +6966,7 @@ mod threshold_loading_tests {
             "[suppress]\nprecision_target = 0.95\nthreshold = 0.30\n\n[boost]\nprecision_target = 0.85\nthreshold = 0.78\n",
         )
         .unwrap();
-        let tc = quorum::threshold_config::ThresholdConfig::load_from(path.to_str().unwrap());
+        let tc = quorum::threshold_config::ThresholdConfig::load_from(&path).unwrap();
         assert!(tc.is_some(), "TOML should load successfully");
         let tc = tc.unwrap();
 
@@ -6957,8 +6988,11 @@ mod threshold_loading_tests {
 
     #[test]
     fn missing_toml_leaves_config_at_defaults() {
-        let tc =
-            quorum::threshold_config::ThresholdConfig::load_from("/nonexistent/thresholds.toml");
+        let dir = TempDir::new().unwrap();
+        let tc = quorum::threshold_config::ThresholdConfig::load_from(
+            &dir.path().join("calibrator_thresholds.toml"),
+        )
+        .unwrap();
         assert!(tc.is_none());
 
         let config = calibrator::CalibratorConfig::default();

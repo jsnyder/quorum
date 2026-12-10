@@ -6,6 +6,7 @@
 //! score that combines precedent weight, word-level signals, family-level
 //! FP rates, and language-level FP rates.
 
+use crate::calibrator_files::StateFileError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -80,17 +81,29 @@ pub struct CalibratorModel {
 }
 
 impl CalibratorModel {
-    pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_default()
+    /// Serialize to TOML.
+    ///
+    /// # Errors
+    ///
+    /// [`StateFileError::Serialize`] when a value has no TOML form. Never an
+    /// empty string (#757).
+    pub fn to_toml(&self) -> Result<String, StateFileError> {
+        crate::calibrator_files::to_toml_string("calibrator model", self)
     }
 
     pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(s)
     }
 
-    pub fn load_from(path: &str) -> Option<Self> {
-        let content = std::fs::read_to_string(path).ok()?;
-        Self::from_toml(&content).ok()
+    /// Load the model at `path`. A missing file is `Ok(None)` (not
+    /// calibrated); a read error or a file that does not parse is an error,
+    /// never "no model" (#757).
+    ///
+    /// # Errors
+    ///
+    /// [`StateFileError::Read`] or [`StateFileError::Parse`], naming `path`.
+    pub fn load_from(path: &std::path::Path) -> Result<Option<Self>, StateFileError> {
+        crate::calibrator_files::load_toml(path)
     }
 
     /// Normalize a finding title into a pattern family.
@@ -213,7 +226,7 @@ mod tests {
     #[test]
     fn round_trip_model() {
         let model = make_model();
-        let toml_str = model.to_toml();
+        let toml_str = model.to_toml().unwrap();
         let parsed = CalibratorModel::from_toml(&toml_str).unwrap();
         assert_eq!(parsed.word_lor.len(), 5);
         assert!((parsed.word_lor["hardcoded"] - (-1.88)).abs() < 1e-9);
@@ -336,7 +349,32 @@ mod tests {
 
     #[test]
     fn load_from_missing_returns_none() {
-        assert!(CalibratorModel::load_from("/nonexistent/path").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("calibrator_model.toml");
+        assert!(CalibratorModel::load_from(&absent).unwrap().is_none());
+    }
+
+    #[test]
+    fn written_model_loads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrator_model.toml");
+        crate::calibrator_files::write_all_atomic(&[(
+            path.clone(),
+            make_model().to_toml().unwrap(),
+        )])
+        .unwrap();
+        let loaded = CalibratorModel::load_from(&path).unwrap().unwrap();
+        assert_eq!(loaded.word_lor.len(), 5);
+    }
+
+    #[test]
+    fn load_from_an_unparseable_file_is_a_parse_error_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrator_model.toml");
+        std::fs::write(&path, "").unwrap(); // empty: missing required fields
+        let err = CalibratorModel::load_from(&path).unwrap_err();
+        assert!(matches!(err, StateFileError::Parse { .. }), "{err}");
+        assert!(err.to_string().contains("calibrator_model.toml"), "{err}");
     }
 
     #[test]
@@ -361,7 +399,7 @@ mod tests {
         };
         let mut model = make_model();
         model.logistic_model = Some(lm);
-        let toml_str = model.to_toml();
+        let toml_str = model.to_toml().unwrap();
         assert!(toml_str.contains("[logistic_model]"));
         let parsed = CalibratorModel::from_toml(&toml_str).unwrap();
         let parsed_lm = parsed.logistic_model.unwrap();
@@ -378,7 +416,7 @@ mod tests {
     fn logistic_model_absent_parses_as_none() {
         let mut model = make_model();
         model.logistic_model = None;
-        let toml_str = model.to_toml();
+        let toml_str = model.to_toml().unwrap();
         assert!(!toml_str.contains("[logistic_model]"));
         let parsed = CalibratorModel::from_toml(&toml_str).unwrap();
         assert!(parsed.logistic_model.is_none());
@@ -388,7 +426,7 @@ mod tests {
     fn rate_maps_round_trip() {
         // None maps should be absent from TOML output
         let model = make_model();
-        let toml_str = model.to_toml();
+        let toml_str = model.to_toml().unwrap();
         assert!(!toml_str.contains("category_fp_rate_map"));
         assert!(!toml_str.contains("severity_fp_rate"));
         assert!(!toml_str.contains("model_fp_rate"));
@@ -415,7 +453,7 @@ mod tests {
         model2.file_fp_rate = Some(HashMap::from([("src/main.rs".into(), 0.33)]));
         model2.file_finding_counts = Some(HashMap::from([("src/main.rs".into(), 7)]));
 
-        let toml_str2 = model2.to_toml();
+        let toml_str2 = model2.to_toml().unwrap();
         assert!(toml_str2.contains("category_fp_rate_map"));
         assert!(toml_str2.contains("file_finding_counts"));
 
@@ -440,7 +478,7 @@ mod tests {
         // Some(empty map) vs None: empty map IS serialized (not skipped)
         let mut model3 = make_model();
         model3.category_fp_rate_map = Some(HashMap::new());
-        let toml_str3 = model3.to_toml();
+        let toml_str3 = model3.to_toml().unwrap();
         assert!(toml_str3.contains("category_fp_rate_map"));
         let parsed3 = CalibratorModel::from_toml(&toml_str3).unwrap();
         assert!(parsed3.category_fp_rate_map.is_some());
