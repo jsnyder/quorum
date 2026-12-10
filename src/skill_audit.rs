@@ -332,6 +332,10 @@ pub enum ExitStatus {
 }
 
 /// Reason a skill invocation failed.
+///
+/// Serialized into `skill_invocations.jsonl`: variants are only ever added,
+/// so old rows keep deserializing. `BudgetCapHit` is quorum's own per-run
+/// call cap; `ProviderBudget` is the endpoint's spend cap (#761).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureReason {
@@ -341,6 +345,8 @@ pub enum FailureReason {
     CapabilityDenied,
     NetworkError,
     Other,
+    /// The endpoint refused the call because the key's budget is spent.
+    ProviderBudget,
 }
 
 /// Integrator decision for a finding cluster.

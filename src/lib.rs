@@ -124,6 +124,9 @@ pub mod state_dir;
 // Skill manifest schema and two-tier loader (#404).
 pub mod skill_manifest;
 
+// Typed model-call failures, so a budget cap is not a "network error" (#761).
+pub mod llm_error;
+
 pub mod skill_audit;
 pub mod skill_executor;
 pub mod skill_integrator;

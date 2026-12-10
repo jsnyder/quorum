@@ -1813,9 +1813,12 @@ fn report_failed_skill_cells(
     cell_results: &[quorum::skill_executor::CellResult],
     file: &str,
 ) -> Vec<String> {
-    let failed: Vec<String> = cell_results
+    let failed_results: Vec<&quorum::skill_executor::CellResult> = cell_results
         .iter()
         .filter(|c| c.parse_error_class.is_some() || c.failure_reason.is_some())
+        .collect();
+    let failed: Vec<String> = failed_results
+        .iter()
         .map(|c| match (&c.parse_error_class, &c.failure_reason) {
             (Some(class), _) => format!("{}/{} ({class})", c.skill_name, c.actual_model),
             // A budget cap and a transport failure call for opposite actions
@@ -1833,13 +1836,23 @@ fn report_failed_skill_cells(
         })
         .collect();
     if !failed.is_empty() {
+        // #761: a failed axis makes the run exit 3, so this is an error line.
         eprintln!(
-            "Warning: {} of {} skill axes failed on {}: {}",
+            "Error: {} of {} skill axes failed on {}: {}",
             failed.len(),
             cell_results.len(),
             file,
             failed.join(", "),
         );
+        // The label says which kind; the provider's message says what to do
+        // (raise the budget, fix the key, re-run). Already redacted by
+        // `redact::for_log` in the executor. Kept out of the returned labels,
+        // which reach `_meta.incomplete` and the PR body.
+        for (label, cell) in failed.iter().zip(&failed_results) {
+            if let Some(detail) = &cell.failure_detail {
+                eprintln!("  {label}: {detail}");
+            }
+        }
     }
     failed.into_iter().map(|c| format!("{file}: {c}")).collect()
 }

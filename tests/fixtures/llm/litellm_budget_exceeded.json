@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Budget has been exceeded! Current cost: 100.0213, Max budget: 100.0",
+    "type": "budget_exceeded",
+    "param": null,
+    "code": "400"
+  }
+}

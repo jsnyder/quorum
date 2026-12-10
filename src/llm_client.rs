@@ -775,6 +775,20 @@ pub(crate) fn sanitize_error_body(raw: &str) -> String {
     scrubbed.chars().take(200).collect()
 }
 
+/// #761: a non-success answer as a typed [`quorum::llm_error::LlmCallError`],
+/// so the skill audit can tell a spent budget from a dropped connection. The
+/// kind is decided from the raw body; only the sanitised message is stored,
+/// so the error cannot carry an unredacted body anywhere it is printed.
+fn http_error(context: &'static str, status: reqwest::StatusCode, raw_body: &str) -> anyhow::Error {
+    quorum::llm_error::LlmCallError {
+        kind: quorum::llm_error::classify_http(status.as_u16(), raw_body),
+        status: Some(status.as_u16()),
+        message: sanitize_error_body(raw_body),
+        context,
+    }
+    .into()
+}
+
 impl OpenAiClient {
     /// Build a client. Reads `BaseUrlPolicy::from_env()` for URL validation
     /// (#119). For tests or callers building policy from non-env sources,
@@ -909,8 +923,7 @@ impl OpenAiClient {
         let status = resp.status();
         if !status.is_success() {
             let error_text = read_capped_error_body(resp).await;
-            let truncated = sanitize_error_body(&error_text);
-            anyhow::bail!("Judge API Error ({}): {}", status.as_u16(), truncated);
+            return Err(http_error("Judge API Error", status, &error_text));
         }
 
         let json: serde_json::Value = resp.json().await?;
@@ -953,11 +966,7 @@ impl OpenAiClient {
         let status = resp.status();
         if !status.is_success() {
             let text = read_capped_error_body(resp).await;
-            anyhow::bail!(
-                "Decision API Error ({}): {}",
-                status.as_u16(),
-                sanitize_error_body(&text)
-            );
+            return Err(http_error("Decision API Error", status, &text));
         }
         Ok(resp.json().await?)
     }
@@ -1137,8 +1146,7 @@ impl OpenAiClient {
         let status = resp.status();
         if !status.is_success() {
             let error_text = read_capped_error_body(resp).await;
-            let truncated = sanitize_error_body(&error_text);
-            anyhow::bail!("API Error ({}): {}", status.as_u16(), truncated);
+            return Err(http_error("API Error", status, &error_text));
         }
 
         let json: serde_json::Value = resp.json().await?;
@@ -1196,8 +1204,7 @@ impl OpenAiClient {
         let status = resp.status();
         if !status.is_success() {
             let error_text = read_capped_error_body(resp).await;
-            let truncated = sanitize_error_body(&error_text);
-            anyhow::bail!("Responses API Error ({}): {}", status.as_u16(), truncated);
+            return Err(http_error("Responses API Error", status, &error_text));
         }
 
         let json: serde_json::Value = resp.json().await?;
@@ -1275,8 +1282,7 @@ impl OpenAiClient {
         let status = resp.status();
         if !status.is_success() {
             let error_text = read_capped_error_body(resp).await;
-            let truncated = sanitize_error_body(&error_text);
-            anyhow::bail!("API Error ({}): {}", status.as_u16(), truncated);
+            return Err(http_error("API Error", status, &error_text));
         }
 
         let json: serde_json::Value = resp.json().await?;

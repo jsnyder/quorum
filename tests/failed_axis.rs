@@ -176,3 +176,73 @@ fn hard_error_run_still_reports_incomplete() {
         "the payload must still carry _meta.incomplete:\n{stdout}"
     );
 }
+
+/// #761: a provider budget cap (LiteLLM answers HTTP 400 with
+/// `BudgetExceededError`) was labelled `network_error`, which says "re-run"
+/// when the fix is "raise the budget". Stderr must name the axis, the kind,
+/// and the provider's message; the run is a tool error. The cassette is
+/// synthetic, shaped like LiteLLM's budget error body.
+#[test]
+fn provider_budget_cap_names_axis_kind_and_message() {
+    let tmp = tempfile::tempdir().unwrap();
+    let subject = tmp.path().join("subject.rs");
+    std::fs::write(
+        &subject,
+        "fn changed(text: &str) -> i32 {\n    text.len() as i32\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) =
+        support::with_cassette_status(home.path(), 400, "litellm_budget_exceeded", |mut cmd| {
+            cmd.arg("review")
+                .arg("--json")
+                .arg("--skip-context7")
+                .arg("--axes")
+                .arg("correctness")
+                .arg(&subject)
+                .output()
+                .unwrap()
+        });
+    assert_eq!(sent.len(), 1, "a 400 is not retried");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+
+    // The per-file report, not only the per-call line, carries the cause, so
+    // it survives a stderr tail.
+    let report = stderr
+        .lines()
+        .skip_while(|l| !l.contains("skill axes failed on"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    // The kind label on the axis, not merely "budget" somewhere: the
+    // provider's own body says `budget_exceeded` whatever quorum calls it.
+    assert!(
+        report
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("correctness/") && l.contains("(provider_budget)")),
+        "the report names the axis and the kind:\n{stderr}"
+    );
+    assert!(
+        report.contains("Budget has been exceeded! Current cost: 100.0213, Max budget: 100.0"),
+        "the report carries the provider's message:\n{stderr}"
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json output");
+    let cells = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|e| {
+            e.get("_meta")
+                .and_then(|m| m.get("incomplete"))
+                .and_then(|i| i.get("cells"))
+                .cloned()
+        })
+        .expect("_meta.incomplete.cells present");
+    assert!(
+        cells.to_string().contains("(provider_budget)"),
+        "the JSON cell is labelled with the kind: {cells}"
+    );
+}

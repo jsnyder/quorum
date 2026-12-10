@@ -276,6 +276,11 @@ pub struct CellResult {
     pub actual_model: String,
     pub exit_status: ExitStatus,
     pub failure_reason: Option<FailureReason>,
+    /// What the failed call said (the provider's message or the transport
+    /// error), redacted and capped by `redact::for_log`. Only set when the
+    /// reviewer call itself failed (#761): the label alone could not tell a
+    /// spent budget from a dropped connection.
+    pub failure_detail: Option<String>,
     pub parse_error_class: Option<ParseErrorClass>,
     pub findings_clamped: u32,
     pub findings_dropped_invalid_json: u32,
@@ -332,26 +337,37 @@ pub fn expand_matrix(
 // ---------------------------------------------------------------------------
 
 /// One place that decides what a failed reviewer call was. A truncated
-/// answer is a parse-class failure (the model ran out of room), not a
-/// network error; everything else the client could not turn into a
-/// response is.
+/// answer is a parse-class failure (the model ran out of room). A failure
+/// the client typed as an [`LlmCallError`] keeps its kind (#761): a spent
+/// budget is not a network error.
+///
+/// [`LlmCallError`]: crate::llm_error::LlmCallError
 fn classify_reviewer_error(e: &anyhow::Error) -> (Option<FailureReason>, Option<ParseErrorClass>) {
     if e.downcast_ref::<crate::skill_output::TruncatedResponse>()
         .is_some()
     {
         (None, Some(ParseErrorClass::Truncated))
+    } else if let Some(call) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::llm_error::LlmCallError>())
+    {
+        (Some(call.kind.failure_reason()), None)
     } else {
         (Some(FailureReason::NetworkError), None)
     }
 }
 
-/// One stderr line for a failed reviewer call, with the provider's message
-/// (redacted and capped by `redact::for_log`, since an error body can echo
-/// the request).
+/// What a failed reviewer call said, redacted and capped by
+/// `redact::for_log`, since an error body can echo the request.
+fn failure_detail(e: &anyhow::Error) -> String {
+    crate::redact::for_log(&format!("{e:#}"), 300)
+}
+
+/// One stderr line for a failed reviewer call, with the provider's message.
 fn reviewer_failure_note(skill: &str, model: &str, e: &anyhow::Error) -> String {
     format!(
         "Warning: {skill}/{model} reviewer call failed: {}",
-        crate::redact::for_log(&format!("{e:#}"), 300)
+        failure_detail(e)
     )
 }
 
@@ -375,6 +391,7 @@ pub(crate) fn execute_cell(
             actual_model: cell.model.clone(),
             exit_status: ExitStatus::Error,
             failure_reason: Some(FailureReason::BudgetCapHit),
+            failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,
@@ -455,6 +472,7 @@ pub(crate) fn execute_cell(
                 actual_model: cell.model.clone(),
                 exit_status: ExitStatus::Error,
                 failure_reason: classified.0,
+                failure_detail: Some(failure_detail(&e)),
                 parse_error_class: classified.1,
                 findings_clamped: 0,
                 findings_dropped_invalid_json: 0,
@@ -547,6 +565,7 @@ pub(crate) fn execute_cell(
         actual_model: cell.model.clone(),
         exit_status,
         failure_reason,
+        failure_detail: None,
         parse_error_class,
         findings_clamped,
         findings_dropped_invalid_json,
@@ -617,6 +636,7 @@ pub fn execute_matrix(
                 actual_model: cell.model.clone(),
                 exit_status: ExitStatus::Error,
                 failure_reason: Some(FailureReason::BudgetCapHit),
+                failure_detail: None,
                 parse_error_class: None,
                 findings_clamped: 0,
                 findings_dropped_invalid_json: 0,
@@ -1753,6 +1773,7 @@ mod tests {
             actual_model: "gpt-5.4".to_owned(),
             exit_status: ExitStatus::Ok,
             failure_reason: None,
+            failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,
@@ -1797,6 +1818,7 @@ mod tests {
             actual_model: "gpt-5.4".to_owned(),
             exit_status: ExitStatus::Error,
             failure_reason: Some(FailureReason::ModelTimeout),
+            failure_detail: None,
             parse_error_class: Some(ParseErrorClass::Truncated),
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,
