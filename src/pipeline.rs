@@ -960,32 +960,50 @@ pub async fn review_file(
             // as on the axes path: a focused view is already cut to the
             // change, and a whole view's hunks sit after the code, where
             // truncation would drop them.
-            let (code, change, truncation_notice) = match change_view(
-                file_path,
-                source,
-                ast.as_ref(),
-                pipeline_config,
-                ViewScope::Change,
-            ) {
+            // Plan or docs mode on a non-code file (no AST) sends no diff by
+            // design and says so; decided before any view is built.
+            let withheld = pipeline_config.mode.is_prose() && ast.is_none();
+            let view = if withheld {
+                None
+            } else {
+                change_view(
+                    file_path,
+                    source,
+                    ast.as_ref(),
+                    pipeline_config,
+                    ViewScope::Change {
+                        whole_cap: Some(pipeline_config.max_review_lines),
+                    },
+                )
+            };
+            let (code, change, truncation_notice) = match view {
+                None if withheld && diff_names_file(file_path, pipeline_config) => (
+                    file_ctx.redacted_code.clone(),
+                    review::ChangeShown::Withheld(PROSE_DIFF_WITHHELD),
+                    file_ctx.truncation_notice.clone(),
+                ),
                 None => (
                     file_ctx.redacted_code.clone(),
                     review::ChangeShown::NoDiff,
                     file_ctx.truncation_notice.clone(),
                 ),
-                Some(_) if pipeline_config.mode.is_prose() => (
-                    file_ctx.redacted_code.clone(),
-                    review::ChangeShown::Withheld(PROSE_DIFF_WITHHELD),
-                    file_ctx.truncation_notice.clone(),
-                ),
                 Some(view) => {
                     warn_if_hunks_missing(&view, &file_str);
+                    // A whole view over the cap shows its first lines and
+                    // the whole change; the model and the user are told.
+                    let notice = (view.kept_lines < view.total_lines).then(|| {
+                        eprintln!(
+                            "Note: {}: the diff view is capped at {} of {} lines (the review line cap); the change after it is sent in full",
+                            redact::for_log(&file_str, 1024),
+                            view.kept_lines,
+                            view.total_lines
+                        );
+                        format!("lines 1-{} of {}", view.kept_lines, view.total_lines)
+                    });
                     (
                         redact::redact_secrets(&view.text),
-                        review::ChangeShown::View(crate::skill_prompt_defense::ViewMeta {
-                            regions: view.regions,
-                            kind: view.kind,
-                        }),
-                        None,
+                        review::ChangeShown::View((&view).into()),
+                        notice,
                     )
                 }
             };
@@ -1864,9 +1882,9 @@ pub fn classify_findings_for_file(
     classify_in_diff(findings, &diff_lines, deletion_only);
 }
 
-/// Why a plan or docs review sends no diff (#767): it reviews the
-/// document as it stands, and its prompt has no view of numbered lines
-/// and hunks. Stated in the request metadata so the model does not take
+/// Why a plan or docs review of a non-code file (no AST) sends no diff
+/// (#767): it reviews the document as it stands. A code file under
+/// `--mode plan|docs` gets the diff view like every other path. Stated in the request metadata so the model does not take
 /// the document for unchanged.
 pub const PROSE_DIFF_WITHHELD: &str = "plan and docs reviews read the whole document as it stands";
 
@@ -1875,8 +1893,9 @@ pub const PROSE_DIFF_WITHHELD: &str = "plan and docs reviews read the whole docu
 pub enum ViewScope {
     /// The axes' view (#762): the changed functions when a focused view is
     /// worth it, else the whole file, then what changed. For prompts that
-    /// review the change.
-    Change,
+    /// review the change. `whole_cap` bounds the code lines of a whole view
+    /// (the single-prompt path's `max_review_lines`); `None` sends it all.
+    Change { whole_cap: Option<usize> },
     /// Every line, then what changed. For the judge, which rules on
     /// findings anywhere in the file, so an omitted region would hide the
     /// code it is asked about.
@@ -1910,14 +1929,14 @@ pub fn change_view(
         .as_deref()
         .and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
     match scope {
-        ViewScope::WholeFile => quorum::focus::whole_view(source, &changed, hunks.as_ref()),
-        ViewScope::Change => {
+        ViewScope::WholeFile => quorum::focus::whole_view(source, &changed, hunks.as_ref(), None),
+        ViewScope::Change { whole_cap } => {
             // No changed line, no span to find.
             let spans = ast
                 .filter(|_| !changed.is_empty())
                 .map(|a| hydration::function_spans(a.tree, a.language))
                 .unwrap_or_default();
-            quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref())
+            quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref(), whole_cap)
         }
     }
 }
@@ -1945,6 +1964,14 @@ pub(crate) fn hunks_missing_warning(file_str: &str) -> String {
          could be read for it; the model gets the changed line numbers, not the diff",
         redact::for_log(file_str, 1024)
     )
+}
+
+/// Whether the run's diff names this file at all (changed lines, or only
+/// deletions): what a path that withholds the diff states it left out.
+fn diff_names_file(file_path: &Path, cfg: &PipelineConfig) -> bool {
+    cfg.diff_ranges
+        .as_ref()
+        .is_some_and(|r| diff_lines_for_file(file_path, r).is_some())
 }
 
 /// The new-side changed ranges of `diff_ranges` that belong to `file_path`,

@@ -1676,13 +1676,7 @@ fn deep_input<'a>(
     source: &'a str,
 ) -> (&'a str, Option<quorum::skill_prompt_defense::ViewMeta>) {
     match view {
-        Some(v) => (
-            v.text.as_str(),
-            Some(quorum::skill_prompt_defense::ViewMeta {
-                regions: v.regions,
-                kind: v.kind,
-            }),
-        ),
+        Some(v) => (v.text.as_str(), Some(v.into())),
         None => (source, None),
     }
 }
@@ -1771,17 +1765,15 @@ fn build_review_file(
         total = view.total_lines,
         "diff-first: sending diff view to the axes"
     );
+    let meta = FocusMeta {
+        line_range: (view.first_line, view.last_line),
+        view: (&view).into(),
+    };
     ReviewFile::focused(
         file_str.to_owned(),
         file_sha,
         view.text,
-        FocusMeta {
-            line_range: (view.first_line, view.last_line),
-            view: quorum::skill_prompt_defense::ViewMeta {
-                regions: view.regions,
-                kind: view.kind,
-            },
-        },
+        meta,
         context,
         source,
     )
@@ -1798,6 +1790,9 @@ fn review_view_for(
     parse_cache: &cache::ParseCache,
     pipeline_cfg: &PipelineConfig,
 ) -> Option<quorum::focus::FocusedView> {
+    // No diff, no view: return before looking the tree up. `change_view`
+    // checks this too; doing it here first keeps a plain review from
+    // parsing (or hitting the cache) for nothing.
     pipeline_cfg.diff_ranges.as_ref()?;
     let tree = lang.and_then(|l| parse_cache.get_or_parse(source, l).ok());
     let ast = match (&tree, lang) {
@@ -1812,7 +1807,9 @@ fn review_view_for(
         source,
         ast.as_ref(),
         pipeline_cfg,
-        pipeline::ViewScope::Change,
+        // The axes and `--deep` send the whole file uncapped, as the axes
+        // always have (`--deep` bounds its input by bytes itself).
+        pipeline::ViewScope::Change { whole_cap: None },
     )?;
     pipeline::warn_if_hunks_missing(&view, &file_path.to_string_lossy());
     Some(view)

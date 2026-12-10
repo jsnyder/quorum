@@ -277,10 +277,7 @@ pub fn build_judge_prompt(
                 source_digest.as_str(),
                 v.first_line,
                 v.last_line,
-                Some(&crate::skill_prompt_defense::ViewMeta {
-                    regions: v.regions,
-                    kind: v.kind,
-                }),
+                Some(&v.into()),
             ));
         }
         None => {
@@ -1305,6 +1302,7 @@ mod tests {
                 text: "@@ -2,1 +2,1 @@\n-    old();\n+    probe();\n".into(),
                 creates_file: false,
             }),
+            None,
         )
         .unwrap();
         let dir = tempfile::tempdir().unwrap();

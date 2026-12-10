@@ -158,10 +158,17 @@ pub fn build_review_prompt(req: &ReviewRequest) -> String {
     if req.mode.is_prose() {
         // Prose mode: skip file_metadata (no language/complexity for prose),
         // wrap content in <document> instead of <untrusted_code>.
-        if let ChangeShown::Withheld(reason) = req.change {
-            prompt.push_str(&format!(
+        match req.change {
+            ChangeShown::NoDiff => {}
+            // A code file under plan or docs mode gets the diff view (#767).
+            ChangeShown::View(view) => prompt.push_str(&format!(
+                "<document_metadata>\nview: {}\nview_note: {}\n</document_metadata>\n\n",
+                view.to_json(),
+                crate::skill_prompt_defense::VIEW_EXPLANATION
+            )),
+            ChangeShown::Withheld(reason) => prompt.push_str(&format!(
                 "<document_metadata>\ndiff: not sent ({reason})\n</document_metadata>\n\n"
-            ));
+            )),
         }
         prompt.push_str("<document>\n");
         prompt.push_str(&defang_sandbox_tags(&req.code));

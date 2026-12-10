@@ -67,6 +67,17 @@ pub struct ViewMeta {
     pub kind: crate::focus::ViewKind,
 }
 
+impl From<&crate::focus::FocusedView> for ViewMeta {
+    /// The metadata of a rendered view: one conversion for every path that
+    /// sends one (#767).
+    fn from(v: &crate::focus::FocusedView) -> Self {
+        Self {
+            regions: v.regions,
+            kind: v.kind,
+        }
+    }
+}
+
 impl ViewMeta {
     /// The `view` object of the metadata, the same on every path that
     /// sends a diff view (#767): the axes and the judge (inside

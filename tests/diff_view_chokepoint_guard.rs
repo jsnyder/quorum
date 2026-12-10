@@ -2,13 +2,23 @@
 //! its view of the file from one place, `pipeline::change_view`. Before,
 //! the axes built a diff view and `--deep`, `--ensemble`, `--mode plan|docs`
 //! and the judge did not, so the model saw the file and never the edit.
-//! This fails when a site renders a view (or cuts hunks out of the diff)
-//! itself, which is how a new path would show a different view, or none.
+//! This fails when a site renders a view (or cuts hunks out of the diff,
+//! or numbers lines) itself, which is how a new path would show a
+//! different view.
+//!
+//! It cannot see a path that sends no view at all: that omission is
+//! covered at the wire, per path, by `tests/diff_on_every_path.rs`.
 
 use std::path::{Path, PathBuf};
 
 /// The renderers `pipeline::change_view` wraps.
 const RENDERERS: &[&str] = &["diff_view(", "whole_view(", "hunks_for_file("];
+
+/// `focus::number_lines` numbers a plain whole file. Its one caller outside
+/// focus.rs is `wrap_code_to_review`, for a file sent with no view (no
+/// diff); anything else numbering lines is building a view of its own.
+const NUMBER_LINES: &str = "number_lines(";
+const NUMBER_LINES_CALLER: &str = "skill_prompt_defense.rs";
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -78,6 +88,14 @@ fn diff_views_are_built_only_in_change_view() {
                 .is_some_and(|l| l.trim_end().ends_with('{'))
         });
         let src = cut.map_or(src.as_str(), |(i, _)| &src[..i]);
+        let numbering = call_sites(src, NUMBER_LINES).len();
+        let allowed = usize::from(file.ends_with(NUMBER_LINES_CALLER));
+        if numbering != allowed {
+            stray.push(format!(
+                "{}: {numbering} {NUMBER_LINES} call(s), {allowed} allowed",
+                file.display()
+            ));
+        }
         for name in RENDERERS {
             for at in call_sites(src, name) {
                 if file.ends_with("pipeline.rs") && at > start && at < end {

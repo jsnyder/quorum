@@ -155,12 +155,7 @@ fn a_broken_or_misspelled_config_is_a_tool_error() {
 /// control: it must reach the judge, or the zero below proves nothing.
 #[test]
 fn the_judge_is_not_sent_a_file_a_scope_excludes() {
-    if std::process::Command::new("ast-grep")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipping: ast-grep is not in PATH, so no rule hit reaches the judge");
+    if !support::require_ast_grep("no rule hit reaches the judge") {
         return;
     }
     const SPECULATIVE: &str =

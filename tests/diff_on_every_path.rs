@@ -231,15 +231,10 @@ fn deep_parallel_prompts_carry_each_files_diff() {
 
 /// The judge rules on findings anywhere in the file, so it gets the whole
 /// file, then the diff. Needs `ast-grep` in PATH (the judge only judges
-/// ast-grep rule hits); without it the test says it skipped.
+/// ast-grep rule hits): skipped with a note locally, a failure under CI.
 #[test]
 fn judge_prompt_carries_the_diff() {
-    if std::process::Command::new("ast-grep")
-        .arg("--version")
-        .output()
-        .is_err()
-    {
-        eprintln!("skipping: ast-grep is not in PATH, so no rule hit reaches the judge");
+    if !support::require_ast_grep("no rule hit reaches the judge") {
         return;
     }
     let (_dir, subject_path, diff_path) = project();
@@ -318,6 +313,94 @@ fn plan_mode_says_the_diff_is_not_sent() {
             "the request must say the diff was left out:\n{prompt}"
         );
         assert!(!prompt.contains(DIFF_HEADER), "{prompt}");
+    }
+}
+
+/// The withheld note is for a non-code file. Code reviewed under
+/// `--mode plan` is still code: it gets the diff like every other path.
+#[test]
+fn plan_mode_on_a_code_file_sends_the_diff() {
+    let (_dir, subject_path, diff_path) = project();
+    let home = tempfile::tempdir().unwrap();
+    let (_out, prompts) = review(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--mode".as_ref(),
+            "plan".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    assert!(!prompts.is_empty(), "the binary must have called the LLM");
+    for prompt in &prompts {
+        assert_diff_shown("--mode plan on a .rs file", prompt);
+        assert!(
+            prompt.contains("\"kind\":\"focused\""),
+            "the view is stated:\n{prompt}"
+        );
+        assert!(!prompt.contains("diff: not sent"), "{prompt}");
+    }
+}
+
+/// The single-prompt path keeps its review cap (`max_review_lines`, 500)
+/// for a whole view: a 600-line new file sends its first 500 lines, says
+/// the rest were cut (to the model and on stderr), and still ends with the
+/// new-file note. Under `--ensemble` an uncapped view would be multiplied
+/// by the pool.
+#[test]
+fn a_whole_view_over_the_review_cap_is_truncated_and_says_so() {
+    let (dir, _subject, diff_path) = project();
+    let big = dir.path().join("src").join("big.rs");
+    let body: String = (0..600).map(|i| format!("// line {i}\n")).collect();
+    std::fs::write(&big, &body).unwrap();
+    let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/big.rs b/src/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/big.rs\n@@ -0,0 +1,600 @@\n{added}"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, prompts) = review(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--ensemble".as_ref(),
+            "--model".as_ref(),
+            "model-a,model-b".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            big.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("big.rs: the diff view is capped at 500 of 600 lines"),
+        "the cut must be announced on stderr:\n{stderr}"
+    );
+    assert_eq!(prompts.len(), 2, "{stderr}");
+    for prompt in &prompts {
+        assert!(
+            prompt.contains("<truncation_notice>") && prompt.contains("lines 1-500 of 600"),
+            "the model must be told the view is cut:\n{prompt}"
+        );
+        let numbered = prompt
+            .lines()
+            .filter(|l| {
+                l.split_once('|')
+                    .is_some_and(|(n, _)| !n.trim().is_empty() && n.trim().parse::<u32>().is_ok())
+            })
+            .count();
+        assert!(
+            (1..=500).contains(&numbered),
+            "{numbered} numbered code lines sent; the cap is 500"
+        );
+        assert!(prompt.contains("500| // line 499"), "{prompt}");
+        assert!(!prompt.contains("// line 500\n"), "{prompt}");
+        assert!(prompt.contains(NEW_FILE_NOTE), "{prompt}");
     }
 }
 
