@@ -298,3 +298,32 @@ fn a_one_file_diff_sends_no_section() {
         assert!(!p.contains(OPEN), "{p}");
     }
 }
+
+/// CodeRabbit on #806: startup validated `.quorum/review.toml` only for the
+/// reviewed files, and the whole diff's exclusion check read a config that
+/// failed to load as "no exclusions", so a broken nested config leaked its
+/// file's hunks to the model. The run stops first, naming the config.
+#[test]
+fn a_broken_config_governing_another_changed_file_is_exit_3() {
+    let (dir, a, _b, _) = project();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir_all(nested.join(".quorum")).unwrap();
+    std::fs::write(
+        nested.join(".quorum").join("review.toml"),
+        "[[scope]\nnot valid",
+    )
+    .unwrap();
+    std::fs::write(nested.join("b.rs"), B_SRC).unwrap();
+    let diff = dir.path().join("nested.patch");
+    std::fs::write(&diff, DIFF.replace("src/b.rs", "nested/b.rs")).unwrap();
+    let (out, prompts) = review(&["--diff-file".as_ref(), diff.as_os_str(), a.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("nested/.quorum/review.toml"),
+        "the config is named:\n{stderr}"
+    );
+    for p in &prompts {
+        assert!(!p.contains(B_HUNK_LINE), "b.rs's hunk was sent:\n{p}");
+    }
+}

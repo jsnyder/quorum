@@ -1471,6 +1471,19 @@ impl RepoScopes {
         })
     }
 
+    /// Whether the whole diff (#800) leaves `file` out: a scope keeps it
+    /// from the model ([`Self::asks_nothing`]), or its config cannot be
+    /// loaded. Fails closed: a config that does not load is never read as
+    /// "no exclusions" (startup validation reports it as exit 3 first).
+    fn whole_diff_excludes(&self, file: &std::path::Path, source: &str) -> bool {
+        if let Some(root) = review_config::find_config_root(file)
+            && self.load_cached(&root).is_err()
+        {
+            return true;
+        }
+        self.asks_nothing(file, source)
+    }
+
     /// The suppression rules for `file`: its config's `[[suppress]]` table,
     /// then the run's `.quorum/suppress.toml` rules.
     fn suppress_rules_for(
@@ -3548,8 +3561,26 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     if !opts.no_whole_diff
         && let Some(diff) = pipeline_cfg.parsed_diff.clone()
     {
+        // CodeRabbit on #806: the whole diff reads every changed file, not
+        // only the reviewed ones, so every config it can consult is checked
+        // first, with the reviewed files' rule (exit 3 naming the file). A
+        // broken config must not fail open and send that file's hunks.
+        if let Some(first) = opts.files.first() {
+            let root = pipeline::diff_root(first);
+            let changed: Vec<std::path::PathBuf> = pipeline::whole_diff_paths(&diff)
+                .into_iter()
+                .map(|p| root.join(p))
+                .collect();
+            if let Err(e) = repo_scopes.validate(&changed) {
+                eprintln!(
+                    "error: {e} (it governs a file the whole diff would show; fix it, or pass --no-whole-diff)"
+                );
+                return 3;
+            }
+        }
         let scopes = repo_scopes.clone();
-        let exclude = move |file: &std::path::Path, source: &str| scopes.asks_nothing(file, source);
+        let exclude =
+            move |file: &std::path::Path, source: &str| scopes.whole_diff_excludes(file, source);
         match whole_diff_for_run(&diff, &opts.files, &exclude) {
             Ok(section) => pipeline_cfg.whole_diff = section,
             Err(e) => {

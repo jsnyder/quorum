@@ -2012,7 +2012,8 @@ pub struct WholeDiff {
     /// The rendered `<whole_diff>` section, carried byte-identical by every
     /// model call of the run. `None` when no file could be shown.
     pub section: Option<std::sync::Arc<str>>,
-    /// Files shown, and the bytes of hunk text they take.
+    /// Files shown, and the bytes of the rendered section: at most
+    /// [`WHOLE_DIFF_CAP`] of hunks plus `WHOLE_DIFF_ALLOWANCE`.
     pub shown: usize,
     pub bytes: usize,
     /// Files left out, cut, or deleted, each with the reason; also listed
@@ -2149,15 +2150,15 @@ pub fn whole_diff(
         files.push_str(&entry);
         shown += 1;
     }
-    let section = (shown > 0).then(|| {
+    let section: Option<std::sync::Arc<str>> = (shown > 0).then(|| {
         std::sync::Arc::from(quorum::skill_prompt_defense::wrap_whole_diff(
             &files, &not_shown,
         ))
     });
     Ok(Some(WholeDiff {
+        bytes: section.as_deref().map_or(0, str::len),
         section,
         shown,
-        bytes: files.len(),
         not_shown,
     }))
 }
@@ -2372,7 +2373,7 @@ mod tests {
         );
         let w = whole_diff_of(dir.path(), &diff).unwrap();
         assert_eq!(w.shown, 1);
-        assert!(w.bytes <= WHOLE_DIFF_CAP);
+        assert!(w.bytes <= WHOLE_DIFF_CAP + quorum::skill_prompt_defense::WHOLE_DIFF_ALLOWANCE);
         let s = w.section.unwrap();
         assert!(!s.contains(&big_new), "a.rs does not fit");
         assert!(s.contains("===== b.rs ====="), "b.rs still goes in");
@@ -2468,6 +2469,34 @@ mod tests {
             "a deleted file's lines are not sent: {s}"
         );
         assert!(w.not_shown.iter().any(|(p, _)| p == "z.rs"));
+    }
+
+    /// CodeRabbit on #806: the cap counted only the hunks; one shown file
+    /// and 1,000 deleted paths rendered about 80 KB. The rendered section
+    /// is bounded by the cap plus a fixed allowance.
+    #[test]
+    fn whole_diff_bounds_the_rendered_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "n".repeat(WHOLE_DIFF_CAP - 200);
+        std::fs::write(dir.path().join("a.rs"), format!("{big}\n")).unwrap();
+        let mut diff = one_line_section("a.rs", "o", &big);
+        for i in 0..1000 {
+            diff.push_str(&format!(
+                "diff --git a/gone/f{i:04}.rs b/gone/f{i:04}.rs\ndeleted file mode 100644\n--- a/gone/f{i:04}.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+            ));
+        }
+        let w = whole_diff_of(dir.path(), &diff).unwrap();
+        let s = w.section.unwrap();
+        assert_eq!(w.bytes, s.len());
+        assert!(
+            s.len() <= WHOLE_DIFF_CAP + quorum::skill_prompt_defense::WHOLE_DIFF_ALLOWANCE,
+            "{} bytes",
+            s.len()
+        );
+        assert!(
+            s.contains("more files not shown in full"),
+            "the rest is counted"
+        );
     }
 
     /// Review round 1 on #800: `hunks_for_file` caps a file's hunks (400
