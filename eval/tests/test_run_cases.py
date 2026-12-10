@@ -1,0 +1,67 @@
+"""eval/real/run_cases.py: a review whose model calls failed is an errored
+case, not a completed one (#761).
+
+Three fable runs on 2026-12-09 had 311, 120 and 423 of 507 axis calls fail.
+The harness read stdout only, saw normal JSON, and scored 17 of 29 cases as
+completed reviews when they were effectively AST-only.
+"""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("run_cases", HERE / "real" / "run_cases.py")
+assert spec is not None and spec.loader is not None
+run_cases = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(run_cases)
+
+WT = Path("/work/case")
+CASE = {
+    "id": "o/r#1@abc",
+    "defects": [{"path": "src/a.rs", "start_line": 10, "line": 12, "url": "u1"}],
+}
+STDOUT = '[{"file": "src/a.rs", "findings": [{"line_start": 11, "line_end": 11, "title": "bug", "in_diff": true}]}]'
+FAILED_STDERR = (
+    "Warning: correctness/m reviewer call failed: API Error (400): Budget has been exceeded!\n"
+    + "x" * 2000
+    + "\nError: 2 of 3 skill axes failed on src/a.rs: correctness/m (provider_budget)\n"
+    "Reviewed 1 file(s) in 1.0s using m: 1 finding(s), 2 of 3 skill axes failed (review incomplete)\n"
+)
+
+
+def proc(code, stdout=STDOUT, stderr=""):
+    return subprocess.CompletedProcess(args=["quorum"], returncode=code, stdout=stdout, stderr=stderr)
+
+
+def test_completed_review_is_scored_and_records_its_exit_code():
+    r = run_cases.result_from_run(CASE, WT, proc(1), "audit")
+    assert "error" not in r
+    assert r["returncode"] == 1
+    assert [h["hit"] for h in r["hits"]] == [True]
+
+
+def test_exit_3_is_an_errored_case_with_the_full_stderr():
+    r = run_cases.result_from_run(CASE, WT, proc(3, stderr=FAILED_STDERR), "audit")
+    assert r["returncode"] == 3
+    assert r["error"]
+    # Full stderr, not a tail: the provider's message is near the top.
+    assert r["stderr"] == FAILED_STDERR
+    assert "Budget has been exceeded" in r["stderr"]
+
+
+def test_a_skill_axes_failed_line_is_an_error_whatever_the_exit_code():
+    # An older binary floored failed axes at exit 1.
+    r = run_cases.result_from_run(CASE, WT, proc(1, stderr=FAILED_STDERR), "audit")
+    assert r["error"]
+    assert r["stderr"] == FAILED_STDERR
+
+
+def test_summary_names_errored_cases_and_scores_only_completed_ones():
+    ok = run_cases.result_from_run(CASE, WT, proc(1), "audit")
+    bad = run_cases.result_from_run(dict(CASE, id="o/r#2@def"), WT, proc(3, stderr=FAILED_STDERR), "audit")
+    text = run_cases.summary("m", [ok, bad])
+    assert "1/1 defects position-matched" in text, text
+    assert "1 errored case" in text, text
+    assert "o/r#2@def" in text, text
+    assert "skill axes failed" in text, text

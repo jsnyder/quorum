@@ -61,10 +61,32 @@ def review(case, model, quorum):
     cmd = [quorum, "review", *files, "--diff-file", str(patch), "--json", "--no-cache",
            "--skip-context7", "--show-out-of-diff", "--model", model]
     p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=1800)
+    return {**result_from_run(case, wt, p, str(home / ".quorum")), "files": len(files)}
+
+
+# A failed skill axis prints this on stderr. Older binaries exited 1 on it,
+# the same code as "warnings found" (#761), so the line counts on its own.
+AXES_FAILED = "skill axes failed"
+
+
+def result_from_run(case, wt, p, audit):
+    """Score one finished `quorum review` run.
+
+    Exit 3, or any failed skill axis, makes the case errored: its JSON is a
+    partial review (often AST-only) and must not be scored as a completed one.
+    The full stderr is kept, since the provider's message comes before the
+    summary that a tail would keep. Three fable runs on 2026-12-09 were
+    scored as complete with most of their model calls failed (#761).
+    """
+    base = {"case": case["id"], "returncode": p.returncode, "audit": audit}
+    failed_axes = [l for l in p.stderr.splitlines() if AXES_FAILED in l]
+    if p.returncode == 3 or failed_axes:
+        reason = failed_axes[0] if failed_axes else f"exit {p.returncode}"
+        return {**base, "error": reason, "stderr": p.stderr, "hits": [], "findings": 0}
     try:
         out = json.loads(p.stdout)
     except json.JSONDecodeError:
-        return {"case": case["id"], "error": p.stderr[-500:], "hits": [], "findings": 0}
+        return {**base, "error": "stdout is not JSON", "stderr": p.stderr, "hits": [], "findings": 0}
     findings = []
     for f in out:
         for x in f.get("findings", []) if isinstance(f, dict) else []:
@@ -80,8 +102,27 @@ def review(case, model, quorum):
              and x["line"] <= hi and (x["end"] or x["line"]) >= lo]
         hits.append({"url": d["url"], "hit": bool(m), "shown": any(x["in_diff"] is not False for x in m),
                      "by": [x["title"] for x in m][:3]})
-    return {"case": case["id"], "files": len(files), "findings": len(findings), "all": findings,
-            "hits": hits, "audit": str(home / ".quorum"), "stderr_tail": p.stderr[-300:]}
+    return {**base, "findings": len(findings), "all": findings,
+            "hits": hits, "stderr_tail": p.stderr[-300:]}
+
+
+def summary(model, results):
+    """The stderr summary. Errored cases are excluded from the score and
+    listed one per line, so a mostly-failed run cannot read as a result."""
+    done = [r for r in results if "error" not in r]
+    errored = [r for r in results if "error" in r]
+    total = sum(len(r["hits"]) for r in done)
+    hit = sum(h["hit"] for r in done for h in r["hits"])
+    shown = sum(h["shown"] for r in done for h in r["hits"])
+    lines = [f"{model}: {hit}/{total} defects position-matched ({shown} shown by default) "
+             f"over {len(done)} completed case(s), {sum(r['findings'] for r in done)} findings, "
+             f"{len(errored)} errored case(s)"]
+    if errored:
+        lines += [f"  errored {r['case']}: exit {r['returncode']}: {r['error']}" for r in errored]
+        # Last, so any tail of the .err file shows it.
+        lines.append(f"ERROR: {model}: {len(errored)} of {len(results)} case(s) did not complete "
+                     "and are NOT scored (listed above; full stderr in the results JSON)")
+    return "\n".join(lines)
 
 
 def main():
@@ -94,13 +135,12 @@ def main():
         prepare(c)
     with ThreadPoolExecutor(jobs) as ex:
         results = list(ex.map(lambda c: review(c, model, quorum), cases))
-    total = sum(len(r["hits"]) for r in results)
-    hit = sum(h["hit"] for r in results for h in r["hits"])
-    shown = sum(h["shown"] for r in results for h in r["hits"])
-    print(f"{model}: {hit}/{total} defects position-matched ({shown} shown by default), "
-          f"{sum(r['findings'] for r in results)} findings, "
-          f"{sum('error' in r for r in results)} errored cases", file=sys.stderr)
+    print(summary(model, results), file=sys.stderr)
     json.dump({"model": model, "results": results}, sys.stdout, indent=1)
+    # A run with errored cases is not a result to compare; say so in the
+    # exit status too, for run_models.sh and anything else that scripts it.
+    if any("error" in r for r in results):
+        sys.exit(3)
 
 
 if __name__ == "__main__":

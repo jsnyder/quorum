@@ -13,7 +13,9 @@ for m in gpt-5.6 gpt-6.1-sol gpt-6.1-terra; do
 done
 wait
 for m in claude-opus-5-5 claude-fable-5-2; do
+  # run_cases.py exits 3 when any case errored (#761); finish the other models.
   QUORUM_HTTP_TIMEOUT=900 QUORUM_HTTP_READ_TIMEOUT=600 \
-    python3 run_cases.py cases.json --model $m --quorum "$Q" --jobs 1 > "$OUT/$m.json" 2> "$OUT/$m.err"
+    python3 run_cases.py cases.json --model $m --quorum "$Q" --jobs 1 > "$OUT/$m.json" 2> "$OUT/$m.err" || true
 done
-tail -qn1 "$OUT"/*.err
+# The whole summary: the score line, then any errored cases and the ERROR line.
+for f in "$OUT"/*.err; do sed -n '/defects position-matched/,$p' "$f"; done

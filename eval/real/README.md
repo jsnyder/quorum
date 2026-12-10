@@ -32,6 +32,8 @@ Difficulty 17 hard / 17 medium / 5 easy; 23 need context from other files.
 
 `run_cases.py` counts a finding as a hit when it is on the defect's file within 3 lines. That is a position match: shifting every defect 40 lines still matched 2-6 per model, and rule findings (a stray `console.log`) land on defect lines by accident. Quote only judged hits, where the finding describes the same bug.
 
+A case whose review exits 3, or prints `skill axes failed`, is **errored**, not scored: its JSON is a partial, often AST-only review. Its full stderr is kept in the results JSON (`stderr`), errored cases are listed at the end of the summary, and `run_cases.py` exits 3. Three fable runs on 2026-12-09 had most of their model calls fail on a spent budget and were scored as completed reviews before this (#761). Compare models only on runs with no errored cases.
+
 ## Results, 2026-11-14 (one run per model, judged by hand)
 
 | model | judged hits / 39 | position hits | model findings |
