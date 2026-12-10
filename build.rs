@@ -125,14 +125,16 @@ fn emit_bundled_rules() {
         paths.sort();
         paths
     };
+    // A path that cannot be statted fails the build: treating it as "not a
+    // rule" would leave rules out of the binary without a word (#604).
     let is = |p: &std::path::Path, want_dir: bool| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| {
-            if want_dir {
-                m.file_type().is_dir()
-            } else {
-                m.file_type().is_file()
-            }
-        })
+        let m = std::fs::symlink_metadata(p)
+            .unwrap_or_else(|e| panic!("cannot stat bundled rule path {}: {e}", p.display()));
+        if want_dir {
+            m.file_type().is_dir()
+        } else {
+            m.file_type().is_file()
+        }
     };
 
     let mut table = String::from(
