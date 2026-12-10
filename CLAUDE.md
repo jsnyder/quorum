@@ -180,6 +180,7 @@ Every integration test spawns the binary through `tests/support/mod.rs`:
 | `support::quorum_std(home)` | needs `Stdio` config or `spawn` |
 | `support::with_cassette(home, name, f)` | exercises the LLM path off a recorded response (free) |
 | `support::with_cassette_status(home, status, name, f)` | the same, answered with an HTTP status (a provider error) |
+| `support::quorum_relocated(home, dir)` + `support::with_cassette_on(cmd, status, name, f)` | the binary linked into `dir`, to test files beside it (`dir/skills/`), on or off a cassette |
 | `support::quorum_live(home)` | real paid call; requires `QUORUM_TEST_LIVE=1` |
 
 `tests/spawn_helper_guard.rs` fails if a test reaches the binary any other way,
@@ -196,6 +197,17 @@ because provoking a real one costs money or a broken key:
 `litellm_budget_exceeded.json` is synthetic, shaped like LiteLLM's budget
 error, and served with a status by `support::with_cassette_status(home, 400,
 name, f)` (#761).
+
+## Skill manifests (#780)
+
+The axes are `skills/*.toml`, compiled into the binary. `skill_manifest::load_skills` reads two directories on top, and every review runs it:
+
+- **Beside the binary** (`<exe dir>/skills/`): identical copies of a built-in, or skills the build does not have. A copy that differs from the built-in of the same name is an error naming the file (exit 3). `target/release/skills/` once held June 2026 copies that silently replaced three axes and dropped `test_files_only`, so an eval of main ran `testing-antipatterns` on every file.
+- **`$QUORUM_HOME/skills/`** (`$HOME/.quorum/skills/` when `QUORUM_HOME` is unset): the deliberate override. A replacement for a built-in sets its own `calibration_namespace`; sharing one with a bundled skill is an error, since its verdicts would calibrate the built-in.
+
+Skill names are matched case-insensitively, as `--axes` does: two loaded skills whose names differ only in case are an error naming both files (#782).
+
+Fail fast: a manifest that cannot be read, does not parse or fails validation, or a `skills` path that is a file or a symlink, fails the load with the path (exit 3). They used to be skipped with a hidden warning, so a broken override fell back to the built-in. A missing directory is fine.
 
 ## Repo review config (#632)
 

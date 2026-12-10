@@ -166,7 +166,15 @@ fn sanitize(cmd: &mut Command) {
 /// by `ProdDeps::from_env` per src/context/cli.rs) so a test cannot leak into
 /// the developer's real profile on either platform.
 pub fn quorum(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("quorum").expect("quorum binary builds");
+    isolate(
+        Command::cargo_bin("quorum").expect("quorum binary builds"),
+        home,
+    )
+}
+
+/// `HOME`/`USERPROFILE` pinned to `home` and the env stripped: what every
+/// `assert_cmd` constructor here applies, in one place.
+fn isolate(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home).env("USERPROFILE", home);
     sanitize(&mut cmd);
     cmd
@@ -296,6 +304,47 @@ pub fn with_cassette_status<T>(
     cassette: &str,
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
+    with_cassette_on(quorum(home), status, cassette, f)
+}
+
+/// [`quorum`] run from a copy of the binary placed in `dir`, so a test can
+/// put files next to the executable. The binary reads `<exe dir>/skills/`
+/// (`main.rs`, `bundled_skills_dir`); in `target/debug` nothing is there, so
+/// without this no test can see what a stale directory beside an installed
+/// or `target/release` binary does to a review.
+///
+/// A hard link when `dir` is on the same filesystem as the build (cheap: the
+/// debug binary is over 100 MB), else a copy.
+pub fn quorum_relocated(home: &Path, dir: &Path) -> Command {
+    let placed = place_binary(&assert_cmd::cargo::cargo_bin("quorum"), dir);
+    isolate(Command::new(placed), home)
+}
+
+/// Put `built` in `dir` under its own name and return the new path. Panics
+/// if something is already there: an earlier placement is a hard link to
+/// `built`, and copying over it would truncate the build itself.
+pub fn place_binary(built: &Path, dir: &Path) -> std::path::PathBuf {
+    let placed = dir.join(built.file_name().expect("binary has a file name"));
+    assert!(
+        std::fs::symlink_metadata(&placed).is_err(),
+        "{} already exists; relocate into a fresh directory",
+        placed.display()
+    );
+    if std::fs::hard_link(built, &placed).is_err() {
+        std::fs::copy(built, &placed).expect("copy the quorum binary");
+    }
+    placed
+}
+
+/// [`with_cassette_status`] for a command built by another helper here, such
+/// as [`quorum_relocated`]. Takes the `Command` rather than a binary path so
+/// the env stripping cannot be skipped.
+pub fn with_cassette_on<T>(
+    base: Command,
+    status: u16,
+    cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -328,7 +377,7 @@ pub fn with_cassette_status<T>(
         server
     });
 
-    let mut cmd = quorum(home);
+    let mut cmd = base;
     cmd.env("QUORUM_BASE_URL", server.uri())
         .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
         .env("QUORUM_API_KEY", "sk-cassette-not-a-real-key");

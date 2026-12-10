@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A stale skill manifest beside the binary can no longer replace a built-in axis.** The binary also reads `skills/*.toml` from its own directory, and a file there silently replaced the compiled-in skill of the same name. `target/release/skills/` still held copies from June 10, before #631's `test_files_only`, so an eval/real run of `target/release/quorum` sent `testing-antipatterns` to all 222 files instead of 63, and ran June's correctness and security prompts. A copy that differs from the built-in manifest is now an error naming the file (exit 3); an identical copy is accepted, and `$QUORUM_HOME/skills` stays the place for deliberate overrides. A skill directory that fails to load now exits 3 instead of logging a warning hidden at the default level and reviewing with no axes. A manifest that cannot be read, does not parse or fails validation, or a `skills` path that is a file or a symlink, is now such a failure, with the path, in either directory; each was skipped with a hidden warning, so a broken override silently fell back to the built-in (#780). A user override of a built-in must now set its own `calibration_namespace`: built-ins claimed only explicit namespaces, so an override under the default one calibrated against the built-in's verdicts. **If you run quorum from `target/release`, delete `target/release/skills/`.**
+
 ## [0.36.0] - 2026-12-09
 
 ### Changed

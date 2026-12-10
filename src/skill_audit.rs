@@ -748,6 +748,7 @@ mod tests {
                 ast_rules: vec![],
             },
             trust_tier: TrustTier::Bundled,
+            origin: crate::skill_manifest::SkillOrigin::Embedded,
             source_path: PathBuf::from(format!("/skills/{name}.toml")),
             manifest_sha256: sha.into(),
         }

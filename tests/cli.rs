@@ -756,6 +756,152 @@ fn named_axis_selections_expand_at_the_wire() {
     }
 }
 
+/// The shipped `testing-antipatterns` manifest, and the same without
+/// `test_files_only` (a copy from before #631).
+fn shipped_and_stale_testing_manifest() -> (String, String) {
+    let shipped = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/testing-antipatterns.toml"),
+    )
+    .unwrap();
+    assert!(
+        shipped.contains("\ntest_files_only = true\n"),
+        "the stale copy models one from before the gate; the shipped manifest must have it"
+    );
+    let stale = shipped.replace("\ntest_files_only = true\n", "\n");
+    (shipped, stale)
+}
+
+/// Placing the binary twice in one directory must be refused, never a copy
+/// over the first placement: that is a hard link to the built binary, so
+/// the copy truncates the build itself. A stand-in file plays the binary.
+#[test]
+fn placing_the_binary_twice_in_one_dir_leaves_the_build_intact() {
+    let build = tempfile::tempdir().unwrap();
+    let built = build.path().join("quorum");
+    std::fs::write(&built, "the build").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    support::place_binary(&built, dir.path());
+    let again = std::panic::catch_unwind(|| support::place_binary(&built, dir.path()));
+    assert_eq!(std::fs::read_to_string(&built).unwrap(), "the build");
+    assert!(again.is_err(), "a second placement must be refused");
+}
+
+/// Review a plain (non-test) file off the cassette with `manifest` written
+/// to `skills/testing-antipatterns.toml` beside the binary (`beside_binary`)
+/// or in `$QUORUM_HOME/skills`. Returns the output, the requests sent and
+/// the manifest's path.
+fn review_with_testing_manifest(
+    manifest: &str,
+    beside_binary: bool,
+) -> (std::process::Output, Vec<serde_json::Value>, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("skills")).unwrap();
+    let path = dir.path().join("skills/testing-antipatterns.toml");
+    std::fs::write(&path, manifest).unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    let plain = proj.path().join("lib.rs");
+    std::fs::write(
+        &plain,
+        "pub fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let base = if beside_binary {
+        support::quorum_relocated(home.path(), dir.path())
+    } else {
+        support::quorum_with_separate_quorum_home(home.path(), dir.path())
+    };
+    let (out, sent) = support::with_cassette_on(base, 200, "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg(&plain)
+            .output()
+            .unwrap()
+    });
+    (out, sent, path.display().to_string())
+}
+
+/// The binary also loads `skills/*.toml` from its own directory, and a file
+/// there used to replace the built-in axis of the same name without a word.
+/// `target/release/skills/` still held the June 10 manifests, from before
+/// #631 added `test_files_only`, so an eval/real run of main 8129322 sent
+/// `testing-antipatterns` to all 222 files where v0.36.0 sent it to 63
+/// (correctness and security ran their June prompts too). A copy that differs
+/// from the built-in manifest must stop the run, naming the file, before any
+/// call is made (#780).
+#[test]
+fn a_stale_manifest_next_to_the_binary_cannot_replace_a_built_in_axis() {
+    let (_, stale) = shipped_and_stale_testing_manifest();
+    let (out, sent, path) = review_with_testing_manifest(&stale, true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        sent.len(),
+        0,
+        "a stale manifest beside the binary must not reach the model ({} calls); stderr: {stderr}",
+        sent.len()
+    );
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&path) && stderr.contains("built-in"),
+        "the error must name the file and what it would replace: {stderr}"
+    );
+}
+
+/// The other half: a copy identical to the built-in manifest changes
+/// nothing, so a directory beside an installed binary that matches the
+/// build still reviews, and the gate still holds (two calls, not three).
+#[test]
+fn an_identical_manifest_next_to_the_binary_is_accepted() {
+    let (shipped, _) = shipped_and_stale_testing_manifest();
+    let (out, sent, _) = review_with_testing_manifest(&shipped, true);
+    assert!(
+        out.status.code().is_some_and(|c| c < 3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(sent.len(), 2, "correctness and security only");
+}
+
+/// #782: axis names are matched case-insensitively, so a stale copy renamed
+/// `Testing-Antipatterns` beside the binary loaded next to the built-in,
+/// sorted first and was selected in its place. It is the same axis, so it
+/// must stop the run like any other differing copy.
+#[test]
+fn a_case_variant_beside_the_binary_cannot_replace_a_built_in_axis() {
+    let (_, stale) = shipped_and_stale_testing_manifest();
+    let renamed = stale.replacen(
+        "name = \"testing-antipatterns\"",
+        "name = \"Testing-Antipatterns\"",
+        1,
+    );
+    assert_ne!(renamed, stale, "the fixture must rename the skill");
+    let (out, sent, path) = review_with_testing_manifest(&renamed, true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 0, "no call may be made; stderr: {stderr}");
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&path),
+        "the error must name the file: {stderr}"
+    );
+}
+
+/// #780: a user override in `$QUORUM_HOME/skills` that does not parse used
+/// to be skipped with a hidden warning, so the built-in ran in its place.
+/// It must stop the run, naming the file, before any call.
+#[test]
+fn a_broken_user_override_stops_the_review() {
+    let (out, sent, path) =
+        review_with_testing_manifest("name = \"testing-antipatterns\"\nversion = [", false);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 0, "no call may be made; stderr: {stderr}");
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&path),
+        "the error must name the file: {stderr}"
+    );
+}
+
 /// #639: `--deep --diff-file` went straight from the agent loop to output,
 /// never stamping `in_diff` or hiding what fell outside the diff. The
 /// cassette's finding is on line 2, inside `untouched`; the diff changes
