@@ -1710,8 +1710,10 @@ fn changed_function_ranges(
 /// Diff-first input for the skill matrix. With a diff, the axes receive the
 /// focused view (the enclosing functions of every changed range, with
 /// absolute line numbers, then this file's hunks) instead of the whole
-/// file. Without a diff, or when the view would keep most of the file, or
-/// when the diff never mentions this file, the whole file goes as before.
+/// file. When the view would keep most of the file, or the change is a new
+/// file or deletion-only, the whole file goes numbered with its hunks (or a
+/// new-file note) after it (#762). Without a diff, or when the diff never
+/// mentions this file, the raw file goes as before.
 #[allow(clippy::too_many_arguments)]
 fn build_review_file(
     file_path: &std::path::Path,
@@ -1733,15 +1735,15 @@ fn build_review_file(
     let Some(diff_ranges) = diff_ranges else {
         return whole(file_sha);
     };
-    let Some(changed) = pipeline::diff_lines_for_file(file_path, diff_ranges) else {
-        return whole(file_sha);
-    };
-    if changed.is_empty() {
-        return whole(file_sha);
-    }
+    let changed = pipeline::diff_lines_for_file(file_path, diff_ranges).unwrap_or_default();
+    // One resolver for every `+++ b/` line of the diff, not one project-root
+    // walk per line.
+    let resolver = pipeline::ReviewPathResolver::for_diff(file_str);
+    let hunks = diff_text.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
     // The pipeline parsed this file moments ago; the cache makes this a
-    // lookup rather than a second parse.
+    // lookup rather than a second parse. No changed line, no span to find.
     let spans = lang
+        .filter(|_| !changed.is_empty())
         .and_then(|l| {
             parse_cache
                 .get_or_parse(source, l)
@@ -1749,17 +1751,18 @@ fn build_review_file(
                 .map(|t| hydration::function_spans(&t, l))
         })
         .unwrap_or_default();
-    // One resolver for every `+++ b/` line of the diff, not one project-root
-    // walk per line.
-    let resolver = pipeline::ReviewPathResolver::for_diff(file_str);
-    let hunks = diff_text.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
-    match quorum::focus::focus_source(source, &changed, &spans, hunks.as_deref()) {
+    // `diff_view`, not `focus_source`: when the focused view is not worth it
+    // (most of the file kept, a new file, a deletion-only change) the whole
+    // file still goes with its hunks or a new-file note, so the model is
+    // told what changed on every path (#762).
+    match quorum::focus::diff_view(source, &changed, &spans, hunks.as_deref()) {
         Some(view) => {
             tracing::info!(
                 file = %file_str,
+                kind = view.kind.as_str(),
                 kept = view.kept_lines,
                 total = view.total_lines,
-                "diff-first: sending focused view to the axes"
+                "diff-first: sending diff view to the axes"
             );
             ReviewFile::focused(
                 file_str.to_owned(),
@@ -1769,6 +1772,8 @@ fn build_review_file(
                     line_range: (view.first_line, view.last_line),
                     regions: view.regions,
                     diff_follows: view.diff_follows,
+                    kind: view.kind,
+                    new_file: view.new_file,
                 },
                 context,
                 source,

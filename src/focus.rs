@@ -7,8 +7,10 @@
 //! (or the range plus context when no function contains it), with absolute
 //! line numbers on every line and omitted regions marked, followed by the
 //! file's unified-diff hunks so the model sees the actual edit, deletions
-//! included. If the view would keep most of the file anyway, the caller
-//! sends the whole file.
+//! included. If the view would keep most of the file anyway, [`diff_view`]
+//! sends the whole file instead, still followed by the hunks (or, for a new
+//! file, a note that every line is added): every view says what changed
+//! (#762).
 
 /// Lines of context kept around a changed range that no function contains.
 pub const DEFAULT_CONTEXT_LINES: u32 = 20;
@@ -20,7 +22,27 @@ pub const MAX_KEPT_FRACTION: f64 = 0.6;
 pub const MAX_HUNK_LINES: usize = 400;
 pub const MAX_HUNK_BYTES: usize = 64 * 1024;
 
-/// A rendered focused view of one file.
+/// Whether a view is an excerpt of the file or the whole of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewKind {
+    /// The enclosing functions of the change, omitted regions marked.
+    Focused,
+    /// Every line of the file.
+    Whole,
+}
+
+impl ViewKind {
+    /// The name the `<code_to_review>` metadata and the base prompt use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewKind::Focused => "focused",
+            ViewKind::Whole => "whole",
+        }
+    }
+}
+
+/// A rendered view of one file under a diff: focused, or whole with the
+/// change stated after it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FocusedView {
     /// The text to send in place of the file: numbered lines with omission
@@ -38,6 +60,10 @@ pub struct FocusedView {
     pub regions: usize,
     /// Whether the file's hunks follow the code.
     pub diff_follows: bool,
+    pub kind: ViewKind,
+    /// The diff creates the file: every line is added, and a note says so
+    /// in place of the hunks.
+    pub new_file: bool,
 }
 
 /// Expand each changed range to the function that contains it (or to
@@ -146,7 +172,7 @@ pub fn focus_source(
         ));
     }
     if let Some(h) = hunks {
-        text.push_str("\n===== unified diff for this file (- removed, + added) =====\n");
+        text.push_str(DIFF_HEADER);
         text.push_str(h);
         if !h.ends_with('\n') {
             text.push('\n');
@@ -160,7 +186,71 @@ pub fn focus_source(
         total_lines: total,
         regions: ranges.len(),
         diff_follows: hunks.is_some(),
+        kind: ViewKind::Focused,
+        new_file: false,
     })
+}
+
+const DIFF_HEADER: &str = "\n===== unified diff for this file (- removed, + added) =====\n";
+const NEW_FILE_NOTE: &str = "\n===== new file: every line above is added =====\n";
+
+/// The view the axes receive for a file under a diff (#762): the focused
+/// view when [`focus_source`] renders one, otherwise the whole file,
+/// numbered, followed by the same diff section. For a new file the hunks
+/// would repeat every line with a `+`, so a one-line note replaces them.
+/// The hunks are already bounded by [`hunks_for_file`].
+///
+/// `None` only when the diff says nothing about the file: no changed line
+/// and no hunk text.
+pub fn diff_view(
+    source: &str,
+    changed: &[(u32, u32)],
+    function_spans: &[(u32, u32)],
+    hunks: Option<&str>,
+) -> Option<FocusedView> {
+    if let Some(view) = focus_source(source, changed, function_spans, hunks) {
+        return Some(view);
+    }
+    if changed.is_empty() && hunks.is_none() {
+        return None;
+    }
+    let total = source.lines().count();
+    let new_file = hunks.is_some_and(is_new_file);
+    let mut text = number_lines(source);
+    match hunks {
+        Some(_) if new_file => text.push_str(NEW_FILE_NOTE),
+        Some(h) => {
+            text.push_str(DIFF_HEADER);
+            text.push_str(h);
+            if !h.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        None => {}
+    }
+    Some(FocusedView {
+        text,
+        first_line: 1,
+        last_line: u32::try_from(total.max(1)).unwrap_or(u32::MAX),
+        kept_lines: total,
+        total_lines: total,
+        regions: 1,
+        diff_follows: hunks.is_some() && !new_file,
+        kind: ViewKind::Whole,
+        new_file,
+    })
+}
+
+/// Every hunk starts from an empty old side (`@@ -0,0 ...`): the diff
+/// creates the file. Hunk text from [`hunks_for_file`] has no `---`/`+++`
+/// headers, so `/dev/null` is not available here; the counts say the same.
+fn is_new_file(hunks: &str) -> bool {
+    let mut headers = hunks.lines().filter(|l| l.starts_with("@@ "));
+    let mut any = false;
+    headers.all(|h| {
+        any = true;
+        h.starts_with("@@ -0,0 ")
+    }) && any
 }
 
 /// The hunk lines (`@@` headers and `-`/`+`/` ` body lines) of every file in
@@ -396,6 +486,92 @@ mod tests {
         assert_eq!(hunk_counts("@@ -10,5 +9,0 @@"), Some((5, 0)));
         assert_eq!(hunk_counts("@@ -10 +10 @@ fn x()"), Some((1, 1)));
         assert_eq!(hunk_counts("--- a/x"), None);
+    }
+
+    /// #762: a file over the kept fraction used to go as a bare numbered
+    /// file, so the model never learned what changed. The whole-file view
+    /// still carries the hunks, after the code, as the focused view does.
+    #[test]
+    fn whole_file_fallback_carries_the_hunks_after_the_code() {
+        let src = numbered(100);
+        let hunks = "@@ -1,70 +1,70 @@\n-old 1\n+line 1\n";
+        let v = diff_view(&src, &[(1, 70)], &[], Some(hunks)).expect("a view");
+        assert_eq!(v.kind, ViewKind::Whole);
+        assert!(v.text.contains("  1| line 1\n"), "{}", v.text);
+        assert!(v.text.contains("100| line 100\n"), "{}", v.text);
+        assert!(!v.text.contains("omitted"), "{}", v.text);
+        let code_end = v.text.find("100| line 100").unwrap();
+        let header = v
+            .text
+            .find("===== unified diff for this file (- removed, + added) =====")
+            .expect("diff header present");
+        assert!(header > code_end, "hunks come after the code");
+        assert!(v.text.ends_with(hunks), "{}", v.text);
+        assert!(v.diff_follows && !v.new_file);
+        assert_eq!(
+            (v.first_line, v.last_line, v.kept_lines, v.total_lines),
+            (1, 100, 100, 100)
+        );
+    }
+
+    /// A new file is one hunk of `+` lines: repeating it as a diff doubles
+    /// the prompt to say "everything". Say so instead.
+    #[test]
+    fn new_file_says_every_line_is_added_instead_of_repeating_the_diff() {
+        let src = numbered(5);
+        let hunks = "@@ -0,0 +1,5 @@\n+line 1\n+line 2\n+line 3\n+line 4\n+line 5\n";
+        let v = diff_view(&src, &[(1, 5)], &[], Some(hunks)).expect("a view");
+        assert_eq!(v.kind, ViewKind::Whole);
+        assert!(v.new_file && !v.diff_follows);
+        assert!(v.text.contains("5| line 5\n"), "{}", v.text);
+        assert!(
+            v.text
+                .ends_with("\n===== new file: every line above is added =====\n"),
+            "{}",
+            v.text
+        );
+        assert!(!v.text.contains("unified diff"), "{}", v.text);
+        assert!(!v.text.contains("+line 1"), "{}", v.text);
+    }
+
+    /// A deletion-only hunk leaves no new-side line to focus on; the
+    /// deletion is still the change, so it still goes.
+    #[test]
+    fn deletion_only_change_sends_the_whole_file_with_its_hunks() {
+        let src = numbered(20);
+        let hunks = "@@ -10,2 +9,0 @@\n-gone 1\n-gone 2\n";
+        let v = diff_view(&src, &[], &[], Some(hunks)).expect("a view");
+        assert_eq!(v.kind, ViewKind::Whole);
+        assert!(v.diff_follows && !v.new_file);
+        assert!(v.text.ends_with(hunks), "{}", v.text);
+    }
+
+    #[test]
+    fn diff_view_keeps_the_focused_view_when_it_is_small() {
+        let src = numbered(100);
+        let hunks = "@@ -50,1 +50,1 @@\n-old\n+line 50\n";
+        let v = diff_view(&src, &[(50, 50)], &[(45, 55)], Some(hunks)).unwrap();
+        assert_eq!(v.kind, ViewKind::Focused);
+        assert_eq!(
+            Some(v),
+            focus_source(&src, &[(50, 50)], &[(45, 55)], Some(hunks))
+        );
+    }
+
+    #[test]
+    fn diff_view_is_none_when_the_diff_says_nothing_about_the_file() {
+        assert!(diff_view(&numbered(10), &[], &[], None).is_none());
+    }
+
+    #[test]
+    fn is_new_file_needs_every_hunk_to_start_from_nothing() {
+        assert!(is_new_file("@@ -0,0 +1,2 @@\n+a\n+b\n"));
+        assert!(is_new_file("@@ -0,0 +1 @@\n+a\n"));
+        assert!(!is_new_file("@@ -1,1 +1,2 @@\n a\n+b\n"));
+        assert!(!is_new_file(
+            "@@ -0,0 +1,1 @@\n+a\n@@ -3,1 +4,1 @@\n-x\n+y\n"
+        ));
+        assert!(!is_new_file(""));
     }
 
     #[test]

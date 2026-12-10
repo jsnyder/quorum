@@ -181,6 +181,106 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
             !body.contains("\"kind\":\"focused\""),
             "{name}: no focused view expected:\n{body}"
         );
+        // The deletion is the change, so its hunk goes with the file
+        // (#762); a file the diff never names has nothing to show.
+        let shows_diff = body.contains("===== unified diff for this file")
+            && body.contains("\n-gone\n-gone\n-gone\n");
+        assert_eq!(
+            shows_diff,
+            name == "deletion-only",
+            "{name}: diff section presence:\n{body}"
+        );
+    }
+}
+
+/// Run a `--diff-file` review of `file` and return each request's prompt.
+fn review_with_diff(file: &Path, diff: &Path) -> Vec<String> {
+    let home = tempfile::tempdir().unwrap();
+    let (_out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(diff)
+            .arg(file)
+            .output()
+            .unwrap()
+    });
+    assert!(!sent.is_empty(), "the binary must have called the LLM");
+    user_message_per_request(&sent)
+}
+
+/// #762: a small file whose change keeps most of it takes the whole-file
+/// fallback. The model must still be told what changed: the whole file,
+/// numbered, then the same diff section the focused view carries.
+#[test]
+fn whole_file_fallback_still_sends_the_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let small = tmp.path().join("src").join("small.rs");
+    std::fs::write(
+        &small,
+        "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/small.rs b/src/small.rs\n--- a/src/small.rs\n+++ b/src/small.rs\n@@ -1,3 +1,3 @@\n fn small(text: &str) -> i32 {\n-    text.parse::<i32>().unwrap_or(0)\n+    text.parse::<i32>().unwrap()\n }\n",
+    )
+    .unwrap();
+    for body in review_with_diff(&small, &diff_path) {
+        assert!(
+            body.contains("\"view\":{\"diff_follows\":true,\"kind\":\"whole\",\"new_file\":false"),
+            "the metadata must state a whole view with a diff:\n{body}"
+        );
+        let code = body
+            .find("2|     text.parse::<i32>().unwrap()")
+            .unwrap_or_else(|| panic!("the whole file, numbered:\n{body}"));
+        let diff = body
+            .find("===== unified diff for this file (- removed, + added) =====")
+            .unwrap_or_else(|| panic!("the diff section must be sent:\n{body}"));
+        assert!(diff > code, "the diff follows the code:\n{body}");
+        assert!(
+            body[diff..].contains("-    text.parse::<i32>().unwrap_or(0)"),
+            "the removed line must reach the model:\n{body}"
+        );
+    }
+}
+
+/// A new file is all `+` lines: the request says the file is new instead of
+/// sending every line twice.
+#[test]
+fn new_file_is_announced_not_repeated_as_a_diff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let fresh = tmp.path().join("src").join("fresh.rs");
+    std::fs::write(
+        &fresh,
+        "fn fresh(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/fresh.rs b/src/fresh.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/fresh.rs\n@@ -0,0 +1,3 @@\n+fn fresh(text: &str) -> i32 {\n+    text.parse::<i32>().unwrap()\n+}\n",
+    )
+    .unwrap();
+    for body in review_with_diff(&fresh, &diff_path) {
+        assert!(
+            body.contains("\"view\":{\"diff_follows\":false,\"kind\":\"whole\",\"new_file\":true"),
+            "the metadata must state a new file:\n{body}"
+        );
+        assert!(
+            body.contains("2|     text.parse::<i32>().unwrap()"),
+            "{body}"
+        );
+        assert!(
+            body.contains("===== new file: every line above is added ====="),
+            "the new-file note must be sent:\n{body}"
+        );
+        assert!(
+            !body.contains("+    text.parse::<i32>().unwrap()"),
+            "the file must not be repeated as a diff:\n{body}"
+        );
     }
 }
 
