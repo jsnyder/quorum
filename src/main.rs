@@ -1229,19 +1229,30 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         }
     };
 
-    let client = match reqwest::Client::builder()
-        // #570: bounded and explicit. api.github.com legitimately redirects
-        // (renamed repos, resource moves), so `none()` would break real
-        // usage; the default's ten hops is more than that needs, and this
-        // request carries GITHUB_TOKEN.
-        .redirect(reqwest::redirect::Policy::limited(3))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-    {
+    // #570: bounded and explicit. api.github.com legitimately redirects
+    // (renamed repos, resource moves), so `none()` would break real usage;
+    // the default's ten hops is more than that needs, and these requests
+    // carry GITHUB_TOKEN.
+    let api_base = match github_api_base_from_env() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
+    let client = match github_api_client() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Error: failed to initialize HTTP client: {}", e);
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
+    // #775: comments a maintainer answered, as `feedback --pull` recorded
+    // them. The CI report job runs the pull just before this.
+    let settled_comment_ids = match settled_comment_ids(&ctx.owner, &ctx.repo) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Error: {e}; nothing posted");
             return 3;
         }
     };
@@ -1256,7 +1267,12 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         }
     } else {
         match github_report::fetch_pr_diff(
-            &client, &ctx.owner, &ctx.repo, opts.pr, &ctx.token, None,
+            &client,
+            &ctx.owner,
+            &ctx.repo,
+            opts.pr,
+            &ctx.token,
+            api_base.as_deref(),
         )
         .await
         {
@@ -1269,7 +1285,12 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
     };
 
     let commit_sha = match github_report::fetch_pr_head_sha(
-        &client, &ctx.owner, &ctx.repo, opts.pr, &ctx.token, None,
+        &client,
+        &ctx.owner,
+        &ctx.repo,
+        opts.pr,
+        &ctx.token,
+        api_base.as_deref(),
     )
     .await
     {
@@ -1294,8 +1315,9 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         incomplete,
         run_id,
         commit_sha,
-        api_base_url: None,
+        api_base_url: api_base,
         bot_login: ctx.bot_login,
+        settled_comment_ids,
     };
 
     eprint!(
@@ -2063,6 +2085,7 @@ mod post_to_pr_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
+            settled_comment_ids: Default::default(),
         }
     }
 
@@ -4780,6 +4803,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             }
         };
 
+        // #775: same ledger `report` reads, so a local post honours the
+        // verdicts this user has pulled.
+        let settled_comment_ids = match settled_comment_ids(&ctx.owner, &ctx.repo) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error: GitHub post failed, nothing posted: {e}");
+                return 3;
+            }
+        };
+
         let run_id = ulid::Ulid::generate().to_string();
         let version = env!("CARGO_PKG_VERSION").to_string();
 
@@ -4796,6 +4829,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
             api_base_url: None,
             bot_login: ctx.bot_login,
+            settled_comment_ids,
         };
 
         return post_to_pr(&client, &req, review_exit).await;
@@ -5596,6 +5630,55 @@ fn run_feedback_inner(
     (0, output)
 }
 
+/// `QUORUM_GITHUB_API_BASE`, read by `feedback --pull` and `report`. Tests
+/// point it at a local mock. Only https, or plain http to loopback, since
+/// the requests carry the GitHub token.
+/// ponytail: `review --github-pr` still uses the default base.
+fn github_api_base_from_env() -> Result<Option<String>, String> {
+    match std::env::var("QUORUM_GITHUB_API_BASE") {
+        Ok(b) if feedback_pull::api_base_allowed(&b) => Ok(Some(b)),
+        // Not echoed: a rejected URL may carry credentials.
+        Ok(_) => Err(
+            "QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials".into(),
+        ),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The HTTP client for GitHub API calls that may go to
+/// `QUORUM_GITHUB_API_BASE`: every redirect hop must pass the same policy
+/// as the base (CodeRabbit on #744), and at most three are followed (#570).
+fn github_api_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() > 3 {
+                a.error("too many redirects")
+            } else if feedback_pull::api_base_allowed(a.url().as_str()) {
+                a.follow()
+            } else {
+                a.stop()
+            }
+        }))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("failed to initialize HTTP client: {e}"))
+}
+
+/// Comments on `owner/repo` that a verdict was pulled from (#775), read
+/// from the `feedback --pull` ledger. No ledger means none. An unreadable
+/// one is an error: posting without it would re-post answered findings.
+fn settled_comment_ids(owner: &str, repo: &str) -> Result<std::collections::HashSet<u64>, String> {
+    let path = quorum_dir().join("feedback_pulled.jsonl");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
+    Ok(feedback_pull::pulled_comment_ids(&text, &repo_key))
+}
+
 /// `quorum feedback --pull owner/repo#N` (#734).
 async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
     let spec = opts.pull.as_deref().unwrap_or_default();
@@ -5614,38 +5697,17 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             return 3;
         }
     };
-    // Tests point this at a local mock. Only https, or plain http to
-    // loopback, since the request carries the GitHub token.
-    // ponytail: read here only; `report` still uses the default base.
-    let api_base = match std::env::var("QUORUM_GITHUB_API_BASE") {
-        Ok(b) if feedback_pull::api_base_allowed(&b) => Some(b),
-        Ok(_) => {
-            // Not echoed: a rejected URL may carry credentials.
-            eprintln!(
-                "Error: QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials"
-            );
+    let api_base = match github_api_base_from_env() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Error: {e}");
             return 3;
         }
-        Err(_) => None,
     };
-    let client = match reqwest::Client::builder()
-        // Every hop must pass the same policy as the base (CodeRabbit on #744).
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            if a.previous().len() > 3 {
-                a.error("too many redirects")
-            } else if feedback_pull::api_base_allowed(a.url().as_str()) {
-                a.follow()
-            } else {
-                a.stop()
-            }
-        }))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-    {
+    let client = match github_api_client() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("Error: failed to initialize HTTP client: {e}");
+            eprintln!("Error: {e}");
             return 3;
         }
     };
@@ -5719,12 +5781,7 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             return 3;
         }
     };
-    let ingested: std::collections::HashSet<u64> = ledger_text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v["repo"] == repo_key.as_str())
-        .filter_map(|v| v["comment_id"].as_u64())
-        .collect();
+    let ingested = feedback_pull::pulled_comment_ids(&ledger_text, &repo_key);
     let planned = feedback_pull::plan(&comments, &ingested, &writers);
     // Only this PR's comments: the ledger spans every PR in the repository.
     let already = comments.iter().filter(|c| ingested.contains(&c.id)).count();

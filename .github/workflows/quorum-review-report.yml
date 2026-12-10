@@ -46,6 +46,11 @@ jobs:
             echo "::error::Invalid PR number: '$PR_NUMBER'"
             exit 1
           fi
+          # #775: pull maintainers' verdict replies first. `report` reads the
+          # pull ledger and does not re-post a finding whose earlier comment
+          # was answered, even after the code under it changed. Fail fast:
+          # if the pull fails, nothing is posted (bash -e).
+          quorum feedback --pull "${GITHUB_REPOSITORY}#${PR_NUMBER}"
           quorum report findings.json --pr "$PR_NUMBER"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

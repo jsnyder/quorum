@@ -142,6 +142,18 @@ pub fn parse_reply(body: &str) -> Option<ReplyVerdict> {
     })
 }
 
+/// The comment ids the pull ledger (`feedback_pulled.jsonl`) records for
+/// `repo_key` (lowercase `owner/repo`): comments a verdict was pulled from.
+/// `feedback --pull` skips them; posting (#775) treats them as answered.
+pub fn pulled_comment_ids(ledger_text: &str, repo_key: &str) -> HashSet<u64> {
+    ledger_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["repo"] == repo_key)
+        .filter_map(|v| v["comment_id"].as_u64())
+        .collect()
+}
+
 /// A first filter on who may decide verdicts: on a public repository anyone
 /// can reply to a review comment. The association alone does not prove push
 /// access (a MEMBER can be read-only), so `plan` also requires the login to
