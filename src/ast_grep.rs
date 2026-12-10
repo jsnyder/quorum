@@ -138,6 +138,9 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
     }
 }
 
+/// The rules [`load_rules`] found, with each rule's metadata keyed by id.
+pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>);
+
 /// Load ast-grep rules from bundled `rules/<lang>/`, the project's
 /// `rules/<lang>/`, and the user rules root `<user_rules_dir>/<lang>/`.
 ///
@@ -147,10 +150,16 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
 /// `None`. `None` loads no user rules.
 ///
 /// Skips malformed rules with a warning. Returns sorted rule list for deterministic ordering.
+///
+/// # Errors
+///
+/// When the user rules root exists but cannot be read (#758). It is the
+/// user's configuration, so dropping every rule in it silently is wrong. A
+/// missing root is fine and loads none.
 pub fn load_rules(
     project_dir: &Path,
     user_rules_dir: Option<&Path>,
-) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
+) -> anyhow::Result<LoadedRules> {
     let mut rules = Vec::new();
     let mut metadata_map: HashMap<String, RuleMetadata> = HashMap::new();
     // Dedup key is `(language, id)` — bundled rules legitimately reuse ids
@@ -170,13 +179,25 @@ pub fn load_rules(
         .collect();
 
     for rules_dir in roots {
+        let is_user_root = user_rules_dir == Some(rules_dir);
+        let unreadable = |e: std::io::Error| {
+            anyhow::anyhow!(
+                "cannot read the user rules directory {}: {e}. Fix its permissions, \
+                 or move it aside to review without user rules.",
+                rules_dir.display()
+            )
+        };
         // #120: top-level rules-root check. symlink_metadata does NOT follow
         // symlinks, unlike is_dir(). Without this, a symlink at the rules
         // root itself (e.g. ~/.quorum/rules -> /etc/) bypasses every other
         // guard. Codex review of the #120 plan flagged this gap.
         let rules_meta = match std::fs::symlink_metadata(rules_dir) {
             Ok(m) => m,
-            Err(_) => continue, // not present is fine
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // #758: any other error on the user root (permission denied, a
+            // path component that is a file) dropped every user rule silently.
+            Err(e) if is_user_root => return Err(unreadable(e)),
+            Err(_) => continue,
         };
         if rules_meta.file_type().is_symlink() {
             tracing::warn!(
@@ -188,8 +209,12 @@ pub fn load_rules(
         if !rules_meta.file_type().is_dir() {
             continue;
         }
-        let Ok(lang_entries) = std::fs::read_dir(rules_dir) else {
-            continue;
+        let lang_entries = match std::fs::read_dir(rules_dir) {
+            Ok(entries) => entries,
+            // #758: a root that stats but cannot be listed (mode 000) is the
+            // common form of "unreadable".
+            Err(e) if is_user_root => return Err(unreadable(e)),
+            Err(_) => continue,
         };
         for lang_entry in lang_entries.flatten() {
             let lang_dir = lang_entry.path();
@@ -282,7 +307,7 @@ pub fn load_rules(
     }
 
     rules.sort_by(|a, b| a.id.cmp(&b.id));
-    (rules, metadata_map)
+    Ok((rules, metadata_map))
 }
 
 /// Returns the set of ast-grep languages compatible with a file extension.
@@ -414,10 +439,36 @@ mod tests {
         home: &Path,
     ) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
         let user = home.join(".quorum").join("rules");
-        load_rules(project_dir, Some(&user))
+        load_rules(project_dir, Some(&user)).expect("load_rules in a test")
     }
 
     use super::*;
+
+    /// #758: only NotFound on the user rules root means "no user rules".
+    /// A root under a regular file fails `symlink_metadata` with ENOTDIR,
+    /// which used to drop every user rule with no signal.
+    #[test]
+    fn user_rules_root_stat_error_other_than_not_found_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "").unwrap();
+        let root = file.join("rules");
+
+        let Err(err) = load_rules(tmp.path(), Some(&root)) else {
+            panic!("an unreadable user rules root must be an error");
+        };
+        assert!(
+            err.to_string()
+                .contains("cannot read the user rules directory"),
+            "got: {err}"
+        );
+
+        let missing = tmp.path().join("no-such-rules");
+        assert!(
+            load_rules(tmp.path(), Some(&missing)).is_ok(),
+            "a missing user rules root loads no user rules"
+        );
+    }
 
     /// Prod-only rules must not fire in test files. `assert-in-prod-code`
     /// produced 26 of 26 surfaced findings on one real Python diff, every one

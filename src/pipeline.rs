@@ -828,8 +828,9 @@ pub async fn review_file(
             let _span = tracing::info_span!("phase.ast_grep", file = %file_str).entered();
             let t0 = std::time::Instant::now();
             let project_root = find_project_root(file_path);
+            // #758: an unreadable user rules dir fails the file (exit 3).
             let (rules, loaded_metadata) =
-                ast_grep::load_rules(&project_root, pipeline_config.user_rules_dir.as_deref());
+                ast_grep::load_rules(&project_root, pipeline_config.user_rules_dir.as_deref())?;
             rule_metadata = loaded_metadata;
             let mut ag_count = 0;
             if !rules.is_empty() {

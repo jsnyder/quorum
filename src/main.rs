@@ -433,7 +433,15 @@ async fn main() -> anyhow::Result<()> {
                             .unwrap_or_else(|_| std::path::PathBuf::from("."));
                         // #716: the same user rules root `review` loads.
                         let user_rules = quorum::state_dir::user_rules_dir(&quorum_home);
-                        let (_, meta) = quorum::ast_grep::load_rules(&cwd, Some(&user_rules));
+                        // #758: unreadable user rules fail the command.
+                        let (_, meta) = match quorum::ast_grep::load_rules(&cwd, Some(&user_rules))
+                        {
+                            Ok(loaded) => loaded,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                std::process::exit(3);
+                            }
+                        };
                         meta.keys()
                             .filter_map(|k| k.rsplit('/').next())
                             .map(String::from)
