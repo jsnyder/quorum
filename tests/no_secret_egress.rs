@@ -501,5 +501,17 @@ fn a_credential_in_another_changed_files_hunk_does_not_leave_the_process() {
             bodies.iter().all(|b| b.contains("hello world")),
             "{args:?}: b.rs's second hunk must be sent, or this proves nothing"
         );
+        // ...including its removed line, redacted: the line after the
+        // second hunk's header is that removed line, and it must be there
+        // with the value replaced (quorum on #800).
+        assert!(
+            // The bodies are JSON text, so a newline is the two characters `\n`.
+            bodies.iter().all(|b| b
+                .split("@@ -4 +4 @@\\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\\n").next())
+                .is_some_and(|l| l.starts_with('-') && l.contains("REDACTED"))),
+            "{args:?}: b.rs's removed line must be sent, redacted"
+        );
     }
 }
