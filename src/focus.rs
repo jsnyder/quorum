@@ -12,6 +12,8 @@
 //! file, a note that every line is added): every view says what changed
 //! (#762).
 
+use crate::diff::ParsedDiff;
+
 /// Lines of context kept around a changed range that no function contains.
 pub const DEFAULT_CONTEXT_LINES: u32 = 20;
 /// Above this fraction of the file kept, a focused view is not worth the
@@ -312,145 +314,15 @@ pub struct FileHunks {
     pub creates_file: bool,
 }
 
-/// One hunk of a [`DiffSection`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Hunk<'a> {
-    /// The `@@` header, then every body line the header's counts promise.
-    pub lines: Vec<&'a str>,
-    /// First new-side line: `c` in `@@ -a,b +c,d @@`.
-    pub new_start: u32,
-    /// New-side line count: `d`, 0 for a pure deletion.
-    pub new_count: u32,
-}
-
-/// One file's section of a unified diff: its `+++ b/` header and the hunks
-/// up to the next section boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffSection<'a> {
-    /// The path after `+++ b/`.
-    pub path: &'a str,
-    /// The section's header says the diff creates the file (see
-    /// [`FileHunks::creates_file`]).
-    pub creates_file: bool,
-    pub hunks: Vec<Hunk<'a>>,
-}
-
-impl DiffSection<'_> {
-    /// The new-side line ranges of the section's hunks, 1-based inclusive.
-    /// A pure-deletion hunk (`+N,0`) has no new-side line and contributes
-    /// none (a `(N, N-1)` range would be garbage).
-    #[must_use]
-    pub fn changed_ranges(&self) -> Vec<(u32, u32)> {
-        self.hunks
-            .iter()
-            .filter(|h| h.new_count > 0)
-            .map(|h| (h.new_start, h.new_start.saturating_add(h.new_count - 1)))
-            .collect()
-    }
-}
-
-/// The one unified-diff parser (#769). Every file section with a `+++ b/`
-/// header, in diff order. The changed line ranges
-/// ([`crate::hydration::parse_unified_diff`]) and the hunk text
-/// ([`hunks_for_file`]) are both read from it: two parsers used to disagree
-/// about `+++ b/x` inside a hunk, so the ranges named a file the hunk text
-/// never mentioned.
-///
-/// A hunk's extent comes from its own header: `@@ -a,b +c,d @@` promises
-/// `b` old-side and `d` new-side lines, and the hunk is over when both are
-/// consumed. Inside it, a body line whose content starts with `-- ` or
-/// `++ ` renders as `--- ` / `+++ ` and is body, not a header; outside it,
-/// `--- ` / `+++ ` are headers whether or not a `diff --git` line precedes
-/// them (plain `diff -u` output has none). A line that cannot be body
-/// (none of `-`, `+`, ` `, `\`) ends the hunk and is read again as a
-/// header, so a hunk whose counts overrun still stops at the next
-/// `diff --git` or `@@` line.
-///
-/// Every section boundary ends the previous file: `diff --git`, a `--- `
-/// old-side header, and a `+++ ` that names no `b/` file (`+++ /dev/null`
-/// for a deletion). Hunks outside a `b/` section are counted, so their body
-/// is not misread as headers, and belong to no file.
-#[must_use]
-pub fn diff_sections(diff: &str) -> Vec<DiffSection<'_>> {
-    let mut sections: Vec<DiffSection<'_>> = Vec::new();
-    // Hunks go to the last section only while it is open.
-    let mut open = false;
-    // Set by this section's header lines, settled at its `+++ ` line.
-    let mut section_creates = false;
-    let mut old_left: u32 = 0;
-    let mut new_left: u32 = 0;
-    for line in diff.lines() {
-        if old_left > 0 || new_left > 0 {
-            // Body line: charge it to the side(s) it belongs to.
-            let body = match line.as_bytes().first() {
-                Some(b'-') => {
-                    old_left = old_left.saturating_sub(1);
-                    true
-                }
-                Some(b'+') => {
-                    new_left = new_left.saturating_sub(1);
-                    true
-                }
-                Some(b'\\') => true,
-                Some(b' ') | None => {
-                    old_left = old_left.saturating_sub(1);
-                    new_left = new_left.saturating_sub(1);
-                    true
-                }
-                Some(_) => {
-                    old_left = 0;
-                    new_left = 0;
-                    false
-                }
-            };
-            if body {
-                if open && let Some(hunk) = sections.last_mut().and_then(|s| s.hunks.last_mut()) {
-                    hunk.lines.push(line);
-                }
-                continue;
-            }
-        }
-        if line.starts_with("diff --git ") {
-            open = false;
-            section_creates = false;
-        } else if line.starts_with("new file mode ") {
-            section_creates = true;
-        } else if line.starts_with("--- ") {
-            open = false;
-            section_creates |= line == "--- /dev/null";
-        } else if let Some(header) = line.strip_prefix("+++ ") {
-            open = false;
-            if let Some(path) = header.strip_prefix("b/") {
-                sections.push(DiffSection {
-                    path,
-                    creates_file: section_creates,
-                    hunks: Vec::new(),
-                });
-                open = true;
-            }
-            section_creates = false;
-        } else if let Some((old_count, new_start, new_count)) = hunk_header(line) {
-            old_left = old_count;
-            new_left = new_count;
-            if open && let Some(section) = sections.last_mut() {
-                section.hunks.push(Hunk {
-                    lines: vec![line],
-                    new_start,
-                    new_count,
-                });
-            }
-        }
-    }
-    sections
-}
-
 /// The hunk lines (`@@` headers and `-`/`+`/` ` body lines) of every
-/// [`diff_sections`] section whose path satisfies `matches`, bounded by
+/// section of `diff` whose path satisfies `matches`, bounded by
 /// [`MAX_HUNK_LINES`] and [`MAX_HUNK_BYTES`], and whether a matching
 /// section's header says the diff creates the file. `None` when no
 /// matching file contributed hunk text (a file absent from the diff, or
-/// present with a binary or empty section).
-pub fn hunks_for_file(diff: &str, matches: &dyn Fn(&str) -> bool) -> Option<FileHunks> {
+/// present with a binary or empty section). Read off the same
+/// [`ParsedDiff`] as the changed ranges, so the two agree on every file
+/// (#769).
+pub fn hunks_for_file(diff: &ParsedDiff, matches: &dyn Fn(&str) -> bool) -> Option<FileHunks> {
     let mut out = String::new();
     let mut creates_file = false;
     let mut emitted = 0usize;
@@ -459,7 +331,7 @@ pub fn hunks_for_file(diff: &str, matches: &dyn Fn(&str) -> bool) -> Option<File
     // marker can say how much is missing rather than only where it stopped.
     let mut dropped_lines = 0usize;
     let mut dropped_hunks = 0usize;
-    for section in diff_sections(diff).iter().filter(|s| matches(s.path)) {
+    for section in diff.sections.iter().filter(|s| matches(&s.path)) {
         creates_file |= section.creates_file;
         for hunk in &section.hunks {
             for (i, line) in hunk.lines.iter().enumerate() {
@@ -494,22 +366,6 @@ pub fn hunks_for_file(diff: &str, matches: &dyn Fn(&str) -> bool) -> Option<File
         text: out,
         creates_file,
     })
-}
-
-/// `@@ -a,b +c,d @@` -> `(b, c, d)`; a missing count means 1. `None` for
-/// any other line.
-fn hunk_header(line: &str) -> Option<(u32, u32, u32)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old, rest) = rest.split_once(" +")?;
-    let new = rest.split(' ').next()?;
-    let count = |s: &str| -> Option<u32> {
-        match s.split_once(',') {
-            Some((_, c)) => c.parse().ok(),
-            None => Some(1),
-        }
-    };
-    let new_start = new.split(',').next()?.parse().ok()?;
-    Some((count(old)?, new_start, count(new)?))
 }
 
 #[cfg(test)]
@@ -580,22 +436,28 @@ mod tests {
         assert!(hunk > code_end, "hunks come after the code");
     }
 
+    fn parsed(diff: &str) -> ParsedDiff {
+        ParsedDiff::parse(diff).unwrap_or_else(|e| panic!("{e}"))
+    }
+
     const DIFF: &str = "diff --git a/src/a.rs b/src/a.rs\nindex 1..2 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n fn a() {\n+    x();\n }\ndiff --git a/src/b.rs b/src/b.rs\n--- a/src/b.rs\n+++ b/src/b.rs\n@@ -5,1 +5,1 @@\n-old\n+new\n";
 
     #[test]
     fn hunks_for_file_returns_only_that_files_hunks() {
-        let h = hunks_for_file(DIFF, &|p| p == "src/b.rs").unwrap().text;
+        let h = hunks_for_file(&parsed(DIFF), &|p| p == "src/b.rs")
+            .unwrap()
+            .text;
         assert_eq!(h, "@@ -5,1 +5,1 @@\n-old\n+new\n");
-        assert!(hunks_for_file(DIFF, &|p| p == "src/zzz.rs").is_none());
+        assert!(hunks_for_file(&parsed(DIFF), &|p| p == "src/zzz.rs").is_none());
     }
 
     #[test]
     fn hunks_for_file_is_bounded() {
-        let mut big = String::from("--- a/x.rs\n+++ b/x.rs\n@@ -1,1000 +1,1000 @@\n");
+        let mut big = String::from("--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1,1000 @@\n");
         for i in 0..1000 {
             big.push_str(&format!("+l{i}\n"));
         }
-        let h = hunks_for_file(&big, &|_| true).unwrap().text;
+        let h = hunks_for_file(&parsed(&big), &|_| true).unwrap().text;
         assert_eq!(h.lines().count(), MAX_HUNK_LINES + 1);
         assert!(h.contains(&format!("... diff truncated after {MAX_HUNK_LINES} lines")));
     }
@@ -603,8 +465,8 @@ mod tests {
     #[test]
     fn hunks_for_file_is_bounded_by_bytes_too() {
         let big_line = "+".to_string() + &"x".repeat(MAX_HUNK_BYTES);
-        let diff = format!("--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,2 @@\n+first\n{big_line}\n");
-        let h = hunks_for_file(&diff, &|_| true).unwrap().text;
+        let diff = format!("--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1,2 @@\n+first\n{big_line}\n");
+        let h = hunks_for_file(&parsed(&diff), &|_| true).unwrap().text;
         assert!(
             h.len() < MAX_HUNK_BYTES + 200,
             "one oversized line must not blow the cap"
@@ -618,7 +480,9 @@ mod tests {
     #[test]
     fn hunks_for_file_keeps_body_lines_that_look_like_headers() {
         let diff = "--- a/q.sql\n+++ b/q.sql\n@@ -1,3 +1,3 @@\n-- select\n--- old comment\n+++ b/not a header\n index_line_kept\n+select 1;\n";
-        let h = hunks_for_file(diff, &|p| p == "q.sql").unwrap().text;
+        let h = hunks_for_file(&parsed(diff), &|p| p == "q.sql")
+            .unwrap()
+            .text;
         assert!(h.contains("--- old comment"), "removed line kept: {h}");
         assert!(h.contains("+++ b/not a header"), "added line kept: {h}");
         assert!(h.contains("+select 1;"), "hunk continues to its end: {h}");
@@ -627,13 +491,15 @@ mod tests {
             "{diff}diff --git a/z.rs b/z.rs\n--- a/z.rs\n+++ b/z.rs\n@@ -1,1 +1,1 @@\n-a\n+b\n"
         );
         assert!(
-            !hunks_for_file(&two, &|p| p == "q.sql")
+            !hunks_for_file(&parsed(&two), &|p| p == "q.sql")
                 .unwrap()
                 .text
                 .contains("+b")
         );
         assert_eq!(
-            hunks_for_file(&two, &|p| p == "z.rs").unwrap().text,
+            hunks_for_file(&parsed(&two), &|p| p == "z.rs")
+                .unwrap()
+                .text,
             "@@ -1,1 +1,1 @@\n-a\n+b\n"
         );
     }
@@ -645,21 +511,17 @@ mod tests {
     fn hunks_for_file_separates_files_without_diff_git_lines() {
         let diff = "--- a/src/first.rs\n+++ b/src/first.rs\n@@ -10,5 +9,0 @@\n-removed one\n-r2\n-r3\n-r4\n-r5\n--- a/src/last.rs\n+++ b/src/last.rs\n@@ -3,2 +2,0 @@\n-removed two\n-r7\n";
         assert_eq!(
-            hunks_for_file(diff, &|p| p == "src/first.rs").unwrap().text,
+            hunks_for_file(&parsed(diff), &|p| p == "src/first.rs")
+                .unwrap()
+                .text,
             "@@ -10,5 +9,0 @@\n-removed one\n-r2\n-r3\n-r4\n-r5\n"
         );
         assert_eq!(
-            hunks_for_file(diff, &|p| p == "src/last.rs").unwrap().text,
+            hunks_for_file(&parsed(diff), &|p| p == "src/last.rs")
+                .unwrap()
+                .text,
             "@@ -3,2 +2,0 @@\n-removed two\n-r7\n"
         );
-    }
-
-    #[test]
-    fn hunk_header_parses_headers_with_and_without_counts() {
-        assert_eq!(hunk_header("@@ -10,5 +9,0 @@"), Some((5, 9, 0)));
-        assert_eq!(hunk_header("@@ -10 +12 @@ fn x()"), Some((1, 12, 1)));
-        assert_eq!(hunk_header("@@ -1,3 +5 @@"), Some((3, 5, 1)));
-        assert_eq!(hunk_header("--- a/x"), None);
     }
 
     /// #762: a file over the kept fraction used to go as a bare numbered
@@ -769,25 +631,33 @@ mod tests {
     #[test]
     fn hunks_for_file_reads_creation_from_the_file_header() {
         let prepend = "diff --git a/x.rs b/x.rs\nindex 1..2 100644\n--- a/x.rs\n+++ b/x.rs\n@@ -0,0 +1 @@\n+// header\n";
-        let h = hunks_for_file(prepend, &|p| p == "x.rs").unwrap();
+        let h = hunks_for_file(&parsed(prepend), &|p| p == "x.rs").unwrap();
         assert!(!h.creates_file, "a -U0 prepend is an edit");
         let git_new = "diff --git a/x.rs b/x.rs\nnew file mode 100644\nindex 0000000..2\n--- /dev/null\n+++ b/x.rs\n@@ -0,0 +1,2 @@\n+a\n+b\n";
         assert!(
-            hunks_for_file(git_new, &|p| p == "x.rs")
+            hunks_for_file(&parsed(git_new), &|p| p == "x.rs")
                 .unwrap()
                 .creates_file
         );
         // Plain `diff -u` has no `new file mode`; `--- /dev/null` says it.
         let plain_new = "--- /dev/null\n+++ b/x.rs\n@@ -0,0 +1 @@\n+a\n";
         assert!(
-            hunks_for_file(plain_new, &|p| p == "x.rs")
+            hunks_for_file(&parsed(plain_new), &|p| p == "x.rs")
                 .unwrap()
                 .creates_file
         );
         // A new file elsewhere in the diff does not make this one new.
         let two = format!("{git_new}{}", prepend.replace("x.rs", "y.rs"));
-        assert!(!hunks_for_file(&two, &|p| p == "y.rs").unwrap().creates_file);
-        assert!(hunks_for_file(&two, &|p| p == "x.rs").unwrap().creates_file);
+        assert!(
+            !hunks_for_file(&parsed(&two), &|p| p == "y.rs")
+                .unwrap()
+                .creates_file
+        );
+        assert!(
+            hunks_for_file(&parsed(&two), &|p| p == "x.rs")
+                .unwrap()
+                .creates_file
+        );
     }
 
     /// CodeRabbit on #773: `in_file` survived into the next file's section
@@ -804,7 +674,7 @@ mod tests {
             "--- a/a.rs\n+++ b/a.rs\n{own}--- a/z.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-z1\n-z2\n"
         );
         for (name, diff) in [("git", git), ("plain", plain)] {
-            let h = hunks_for_file(&diff, &|p| p == "a.rs").unwrap();
+            let h = hunks_for_file(&parsed(&diff), &|p| p == "a.rs").unwrap();
             assert_eq!(h.text, own, "{name}: only a.rs's own hunks");
             assert!(!h.creates_file, "{name}");
         }
@@ -861,7 +731,9 @@ mod tests {
         diff.push_str("@@ -900,1 +900,1 @@\n-a\n+b\n@@ -990,1 +990,1 @@\n-c\n+d\n");
         // Another file after the cut: its lines are not this file's loss.
         diff.push_str("--- a/y.rs\n+++ b/y.rs\n@@ -1,1 +1,1 @@\n-e\n+f\n");
-        let h = hunks_for_file(&diff, &|p| p == "x.rs").unwrap().text;
+        let h = hunks_for_file(&parsed(&diff), &|p| p == "x.rs")
+            .unwrap()
+            .text;
         // Shown: the first header and 399 body lines. Dropped: 101 body
         // lines of hunk one, then hunks two and three (3 lines each).
         assert!(
@@ -884,7 +756,7 @@ mod tests {
         let diff = format!(
             "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n{own}diff --git a/src/z.rs b/src/z.rs\n--- a/src/z.rs\n+++ b/src/z.rs\n@@ -4,1 +4,1 @@\n-x\n+y\n"
         );
-        let ranges = crate::hydration::parse_unified_diff(&diff);
+        let ranges = parsed(&diff).ranges();
         assert_eq!(
             ranges,
             vec![
@@ -895,15 +767,17 @@ mod tests {
         );
         for (path, _) in &ranges {
             assert!(
-                hunks_for_file(&diff, &|p| p == path).is_some(),
+                hunks_for_file(&parsed(&diff), &|p| p == path).is_some(),
                 "{path}: ranges without hunk text"
             );
         }
         assert_eq!(
-            hunks_for_file(&diff, &|p| p == "src/a.rs").unwrap().text,
+            hunks_for_file(&parsed(&diff), &|p| p == "src/a.rs")
+                .unwrap()
+                .text,
             own
         );
-        assert!(hunks_for_file(&diff, &|p| p == "src/other.rs").is_none());
+        assert!(hunks_for_file(&parsed(&diff), &|p| p == "src/other.rs").is_none());
     }
 
     #[test]

@@ -438,6 +438,39 @@ fn a_body_line_that_looks_like_a_header_is_not_a_file() {
     }
 }
 
+/// #769: a hunk that ends before its header's counts are used up puts the
+/// next file's headers inside it. Reading on would attribute that file's
+/// hunks to this one, so the run stops (exit 3) and says where, before any
+/// file is reviewed or any model is called.
+#[test]
+fn a_malformed_diff_file_is_exit_3_naming_the_line_and_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (subject_path, diff_path) = write_fixture(tmp.path());
+    std::fs::write(
+        &diff_path,
+        "--- a/src/subject.rs\n+++ b/src/subject.rs\n@@ -1,3 +1,4 @@\n+x\n--- a/src/db.rs\n+++ b/src/db.rs\n@@ -1 +1 @@\n-a\n+b\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(&subject_path)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("malformed diff at line 5:") && stderr.contains("of src/subject.rs)"),
+        "the error must name the line and the file:\n{stderr}"
+    );
+    assert!(sent.is_empty(), "no model call on a malformed diff");
+}
+
 /// The diff names a changed line in small.rs, but no hunk text can be cut
 /// out for it: its only hunk header is longer than the hunk byte cap, so
 /// nothing of it fits. The run must say so on stderr, and the model must

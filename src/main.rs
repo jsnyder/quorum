@@ -8,6 +8,7 @@ pub use quorum::calibrator;
 pub use quorum::calibrator_model;
 pub use quorum::calibrator_trace;
 pub use quorum::category;
+pub use quorum::diff;
 pub use quorum::domain;
 pub use quorum::embeddings;
 pub use quorum::feedback;
@@ -1740,7 +1741,7 @@ fn build_review_file(
     source: &str,
     lang: Option<parser::Language>,
     parse_cache: &cache::ParseCache,
-    diff_text: Option<&str>,
+    parsed_diff: Option<&diff::ParsedDiff>,
     diff_ranges: Option<&hydration::DiffRanges>,
     context: Option<String>,
 ) -> quorum::skill_executor::ReviewFile {
@@ -1757,7 +1758,8 @@ fn build_review_file(
     // One resolver for every `+++ b/` line of the diff, not one project-root
     // walk per line.
     let resolver = pipeline::ReviewPathResolver::for_diff(file_str);
-    let hunks = diff_text.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
+    let hunks =
+        parsed_diff.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
     // The pipeline parsed this file moments ago; the cache makes this a
     // lookup rather than a second parse. No changed line, no span to find.
     let spans = lang
@@ -1775,10 +1777,13 @@ fn build_review_file(
     // told what changed on every path (#762).
     match quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref()) {
         Some(view) => {
-            // The ranges and the hunks come from one parse (#769), so this
-            // is a file whose hunk text did not fit the cap at all (a hunk
-            // header longer than `MAX_HUNK_BYTES`). Said, not hidden: the
-            // model gets the line numbers but not the edit.
+            // `changed` and `hunks` come from one `ParsedDiff` matched by the
+            // same resolver (#769), and a section with a changed range has a
+            // hunk whose `@@` line `hunks_for_file` emits first. So this fires
+            // only when that header line alone exceeds `MAX_HUNK_BYTES`
+            // (pinned by `changed_lines_without_hunk_text_are_announced_and_listed`
+            // in tests/diff_first_input.rs). Said, not hidden: the model gets
+            // the line numbers but not the edit.
             if view.kind.hunks_missing() {
                 eprintln!("{}", hunks_missing_warning(file_str));
             }
@@ -3010,14 +3015,28 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
 
     // Parse diff file if provided for change-scoped review
-    // The raw text is kept for the focused review input, which shows the
+    // The parsed diff is kept for the focused review input, which shows the
     // model the hunks themselves; the ranges alone lose every deleted line.
-    let mut diff_text: Option<String> = None;
+    // One parse feeds both (#769), so they cannot disagree about a file.
+    let mut parsed_diff: Option<diff::ParsedDiff> = None;
     let diff_ranges = if let Some(ref diff_path) = opts.diff_file {
         match std::fs::read_to_string(diff_path) {
             Ok(diff_content) => {
-                let ranges = hydration::parse_unified_diff(&diff_content);
-                diff_text = Some(diff_content);
+                let parsed = match diff::ParsedDiff::parse(&diff_content) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // Untrusted file content (the path) reaches the
+                        // terminal: neutralised like every other log sink.
+                        eprintln!(
+                            "Error: {}: {}. Regenerate it with `git diff` (hunk counts must match their bodies).",
+                            redact::for_log(&diff_path.display().to_string(), 1024),
+                            redact::for_log(&e.to_string(), 2048)
+                        );
+                        return 3;
+                    }
+                };
+                let ranges = parsed.ranges();
+                parsed_diff = Some(parsed);
                 if !ranges.is_empty() {
                     eprintln!(
                         "Diff-aware: scoping hydration to {} changed file(s)",
@@ -3056,7 +3075,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         None
     };
 
-    let diff_text = std::sync::Arc::new(diff_text);
+    let parsed_diff = std::sync::Arc::new(parsed_diff);
 
     // Create semaphore for parallel LLM concurrency control
     let semaphore = if opts.parallel > 1 {
@@ -3659,7 +3678,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &source,
                             lang,
                             &parse_cache,
-                            diff_text.as_deref(),
+                            parsed_diff.as_ref().as_ref(),
                             pipeline_cfg.diff_ranges.as_ref(),
                             axes_context,
                         )];
@@ -3840,7 +3859,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let file_path = file_path.clone();
             let pipeline_cfg = pipeline_cfg.clone();
             let suppress_rules = suppress_rules.clone();
-            let diff_text = diff_text.clone();
+            let parsed_diff = parsed_diff.clone();
             let deep = opts.deep;
             let llm_client = llm_client.clone();
             let resolved_axes = resolved_axes_arc.clone();
@@ -4031,7 +4050,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     &parse_cache,
 
-    diff_text.as_deref(),
+    parsed_diff.as_ref().as_ref(),
                                     pipeline_cfg.diff_ranges.as_ref(),
                                     axes_context,
                                 )];

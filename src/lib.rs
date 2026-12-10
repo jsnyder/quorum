@@ -68,6 +68,7 @@ pub mod analysis;
 pub mod ast_grep;
 
 // Code hydration: turning raw findings into rich, navigable findings.
+pub mod diff;
 pub mod focus;
 pub mod hydration;
 
