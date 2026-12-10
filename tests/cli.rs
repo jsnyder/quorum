@@ -863,6 +863,29 @@ fn an_identical_manifest_next_to_the_binary_is_accepted() {
     assert_eq!(sent.len(), 2, "correctness and security only");
 }
 
+/// #782: axis names are matched case-insensitively, so a stale copy renamed
+/// `Testing-Antipatterns` beside the binary loaded next to the built-in,
+/// sorted first and was selected in its place. It is the same axis, so it
+/// must stop the run like any other differing copy.
+#[test]
+fn a_case_variant_beside_the_binary_cannot_replace_a_built_in_axis() {
+    let (_, stale) = shipped_and_stale_testing_manifest();
+    let renamed = stale.replacen(
+        "name = \"testing-antipatterns\"",
+        "name = \"Testing-Antipatterns\"",
+        1,
+    );
+    assert_ne!(renamed, stale, "the fixture must rename the skill");
+    let (out, sent, path) = review_with_testing_manifest(&renamed, true);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 0, "no call may be made; stderr: {stderr}");
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&path),
+        "the error must name the file: {stderr}"
+    );
+}
+
 /// #780: a user override in `$QUORUM_HOME/skills` that does not parse used
 /// to be skipped with a hidden warning, so the built-in ran in its place.
 /// It must stop the run, naming the file, before any call.

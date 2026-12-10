@@ -403,6 +403,6 @@ Each skill axis (the default set is correctness, security and testing-antipatter
 The axis manifests (`skills/*.toml`) are compiled into the binary. `skill_manifest::load_skills` adds two directories, each tagged with a `SkillOrigin`:
 
 - `BesideBinary`, `<exe dir>/skills/`: identical copies of a built-in, or skills the build lacks. A different copy of a built-in is a load error naming the file. A stale `target/release/skills/` from June 2026 once silently replaced three axes and dropped `test_files_only` (#780).
-- `User`, `$QUORUM_HOME/skills/`: the deliberate override. Replacing a built-in needs its own `calibration_namespace`, because a namespace shared with a bundled skill is an error.
+- `User`, `$QUORUM_HOME/skills/` (`$HOME/.quorum/skills/` when `QUORUM_HOME` is unset): the deliberate override. Replacing a built-in needs its own `calibration_namespace`, because a namespace shared with a bundled skill is an error.
 
 A manifest that cannot be read, parsed or validated, or a `skills` path that is a file or a symlink, fails the load with its path, and `review` exits 3. Only a missing directory means "no skills there".

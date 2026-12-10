@@ -5,8 +5,8 @@
 //! namespace, severity cap, and capability mode. Manifests are loaded from
 //! two directories:
 //!
-//! 1. **Bundled** — `skills/*.toml` shipped with the quorum binary.
-//! 2. **User**   — `~/.quorum/skills/*.toml` provided by the user.
+//! 1. **Bundled** — `skills/*.toml` compiled in, plus `<exe dir>/skills/*.toml` (new skills or identical copies only).
+//! 2. **User**   — `$QUORUM_HOME/skills/*.toml` (`$HOME/.quorum/skills/` when unset).
 //!
 //! On name collision the user manifest wins, mirroring the ast-grep two-tier
 //! loader in `src/ast_grep.rs`. Calibration namespace collisions between
@@ -623,9 +623,12 @@ fn load_from_dir(
         // in (June 2026), so a file there that differs from the built-in of
         // the same name is a stale copy; replacing the built-in quietly is
         // what let `target/release` run June's prompts without
-        // `test_files_only`. Identical copies are harmless.
+        // `test_files_only`. Identical copies are harmless. "The same name"
+        // ignores case, as axis selection does (#782).
         if origin == SkillOrigin::BesideBinary
-            && let Some(built_in) = skills.get(&manifest.name)
+            && let Some(built_in) = skills
+                .values()
+                .find(|s| s.manifest.name.eq_ignore_ascii_case(&manifest.name))
             && built_in.origin == SkillOrigin::Embedded
             && built_in.manifest_sha256 != sha
         {
@@ -633,7 +636,24 @@ fn load_from_dir(
                 "{} differs from the built-in {:?} skill (stale copy?). Delete it; \
                  to override, put it in $QUORUM_HOME/skills with its own calibration_namespace",
                 path.display(),
+                built_in.manifest.name,
+            );
+        }
+
+        // Axis selection ignores case and takes the first match, so two
+        // skills whose names differ only in case are one axis with two
+        // definitions, and which one runs depends on sort order (#782). An
+        // exact-name match is an override, handled above and by `insert`.
+        if let Some(alias) = skills.values().find(|s| {
+            s.manifest.name != manifest.name && s.manifest.name.eq_ignore_ascii_case(&manifest.name)
+        }) {
+            bail!(
+                "skills {:?} ({}) and {:?} ({}) differ only in case; axis names \
+                 ignore case. Rename or delete one",
                 manifest.name,
+                path.display(),
+                alias.manifest.name,
+                alias.source_path.display(),
             );
         }
 
@@ -1833,6 +1853,46 @@ primary = "prompt"
             load_skills(bundled.path(), user.path()).expect_err("broken override")
         );
         assert!(err.contains("testing-antipatterns.toml"), "{err}");
+    }
+
+    /// #782: axis selection ignores case, so two loaded skills whose names
+    /// differ only in case are one axis with two definitions. A user
+    /// `Testing-Antipatterns` (its own namespace, so nothing else objects)
+    /// next to the built-in, or two such names in one directory, is an
+    /// error naming both files.
+    #[test]
+    fn skill_names_that_differ_only_in_case_are_an_error() {
+        let bundled = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "mine.toml",
+            &shipped_testing_manifest_with(
+                "name = \"testing-antipatterns\"\n",
+                "name = \"Testing-Antipatterns\"\ncalibration_namespace = \"mine\"\n",
+            ),
+        );
+        let err = format!(
+            "{:#}",
+            load_skills(bundled.path(), user.path()).expect_err("a case alias of a built-in")
+        );
+        assert!(
+            err.contains("mine.toml") && err.contains("<embedded>/testing-antipatterns.toml"),
+            "{err}"
+        );
+
+        let same_dir = tempdir().unwrap();
+        write_skill(same_dir.path(), "a.toml", &minimal_toml("probe"));
+        write_skill(
+            same_dir.path(),
+            "b.toml",
+            &minimal_toml("Probe").replace(
+                "max_severity",
+                "calibration_namespace = \"b\"\nmax_severity",
+            ),
+        );
+        let err = load_error(bundled.path(), same_dir.path());
+        assert!(err.contains("a.toml") && err.contains("b.toml"), "{err}");
     }
 
     /// #780: a `skills` path the loader cannot read as a directory of
