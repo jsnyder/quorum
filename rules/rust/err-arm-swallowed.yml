@@ -2,7 +2,7 @@ id: err-arm-swallowed
 language: Rust
 severity: hint
 message: "This `Err` arm does nothing, or returns an empty default (`None`, `{}`, `continue`, an empty collection), so the error is discarded. Check whether a caller needs to know: a permission error or a corrupt file that reads as \"absent\" makes the run look clean when it is not. Handle the cases you expect (e.g. `ErrorKind::NotFound`) and report or propagate the rest. Noise is expected here; the judge decides."
-note: "#760 (umbrella #759). Arms guarded on `NotFound` are excluded (the missing-file case is usually the documented default), and so are matches on `std::env::var` (unset is not an error). An optional `return` before the default counts. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759). Arms guarded on `NotFound` are excluded (the missing-file case is usually the documented default), and so are matches on `std::env::var` (unset is not an error). An optional `return` before the default counts, and so does a block holding only that default (`{ None }`, `{ return Vec::new(); }`). Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -45,4 +45,9 @@ rule:
         regex: '^Err\b'
     - has:
         field: value
-        regex: '^(return\s+)?(\{\s*\}|\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))$'
+        any:
+          - regex: '^(return\s+)?(\{\s*\}|\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))$'
+          # The same default as the block's only content, after any line
+          # comments: `{ None }`, `{ return Vec::new(); }`, `{ continue; }`.
+          - kind: block
+            regex: '^\{(\s|//[^\n]*\n)*((return\s+)?(\(\)|continue|None|Vec::new\(\)|String::new\(\)|Default::default\(\)|false|0|0\.0|HashMap::new\(\)|HashSet::new\(\)|BTreeMap::new\(\)|Ok\(\(\)\))|return)\s*;?\s*\}$'

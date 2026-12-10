@@ -1261,7 +1261,7 @@ rule:
         serde_yaml::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
-    /// Two #760 rules skip what silent-error-conversion already reports, via a
+    /// Three #760 rules skip what silent-error-conversion already reports, via a
     /// local util that copies that rule's `rule:` block (rules are loaded one
     /// file at a time, so there is no shared util to reference). If either side
     /// is edited alone, a shape is reported twice or by neither rule.
@@ -1270,7 +1270,11 @@ rule:
         let source = bundled_rust_rule_yaml("silent-error-conversion");
         let expected = &source["rule"];
         assert!(expected.is_mapping(), "silent-error-conversion has no rule");
-        for stem in ["unwrap-or-default-on-fallible", "let-underscore-result"] {
+        for stem in [
+            "unwrap-or-default-on-fallible",
+            "let-underscore-result",
+            "filter-map-ok",
+        ] {
             let copy = &bundled_rust_rule_yaml(stem)["utils"]["covered-by-silent-error-conversion"];
             assert_eq!(
                 copy, expected,

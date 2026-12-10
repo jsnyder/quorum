@@ -24,7 +24,32 @@ fn load_rules(roots: &[PathBuf]) -> Vec<Rule> {
     }
     match load_all() {
         Ok(v) => v,
-        Err(e) => return Vec::new(), // ruleid: err-arm-swallowed
+        Err(_e) => return Vec::new(), // ruleid: err-arm-swallowed
+    }
+    // Block forms of the same defaults.
+    let parsed = match serde_json::from_str::<Model>(&text) {
+        Ok(m) => Some(m),
+        Err(_) => { None } // ruleid: err-arm-swallowed
+    };
+    match load_all() {
+        Ok(v) => v,
+        Err(_) => { // ruleid: err-arm-swallowed
+            return Vec::new();
+        }
+    }
+    for p in paths {
+        match fs::metadata(p) {
+            Ok(m) => total += m.len(),
+            Err(_) => { continue; } // ruleid: err-arm-swallowed
+        }
+    }
+    // A block that does something else is not a swallowed arm.
+    match save(&model) {
+        Ok(()) => {}
+        Err(e) => { // ok: err-arm-swallowed
+            failures.push(e);
+            return Vec::new();
+        }
     }
 }
 

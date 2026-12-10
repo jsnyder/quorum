@@ -2,7 +2,7 @@ id: filter-map-ok
 language: Rust
 severity: hint
 message: "Items whose `Result` is `Err` are dropped from the iterator (`filter_map(.. .ok())`, `filter_map(Result::ok)`, `lines().flatten()`, `lines().map_while(Result::ok)`), so a malformed record or a read error disappears without a trace. Check whether a caller needs to know: a corrupt ledger or store line that silently vanishes changes what the program believes it has. Count the failures and report them, or collect into `Result<Vec<_>, _>`. Noise is expected here; the judge decides."
-note: "#760 (umbrella #759). `.metadata().ok()` inside filter_map is excluded (a file that vanished between listing and stat is not an error). `flatten()` counts only directly after `.lines()`, so flattening Options does not match. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+note: "#760 (umbrella #759). `.metadata().ok()` inside filter_map is excluded (a file that vanished between listing and stat is not an error). `flatten()` counts only directly after `.lines()`, so flattening Options does not match. A closure body silent-error-conversion already reports (`l.parse().ok()`, `serde_json::from_str(l).ok()`) is left to it. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
 metadata:
   precision: speculative
   judge: required
@@ -24,13 +24,40 @@ utils:
               - kind: block_comment
         kind: attribute_item
         regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+  # A verbatim copy of silent-error-conversion's `rule:`, so a shape it
+  # already reports is not reported twice. Pinned equal by
+  # silent_failure_rules_dedupe_against_silent_error_conversion_verbatim.
+  covered-by-silent-error-conversion:
+    kind: call_expression
+    has:
+      field: function
+      kind: field_expression
+      all:
+        - has:
+            field: field
+            regex: "^(ok|unwrap_or_default)$"
+        - has:
+            field: value
+            kind: call_expression
+            has:
+              field: function
+              regex: "(fs::(read_to_string|read|read_dir|metadata)|serde_json::from_str|std::env::var|\\.parse|::from_str)"
+              stopBy: end
 rule:
   not:
     matches: in-test-code
   any:
     - pattern: $X.filter_map(|$A| $B.ok())
       not:
-        pattern: $X.filter_map(|$A| $C.metadata().ok())
+        any:
+          - pattern: $X.filter_map(|$A| $C.metadata().ok())
+          - has:
+              field: arguments
+              has:
+                kind: closure_expression
+                has:
+                  field: body
+                  matches: covered-by-silent-error-conversion
     - pattern: $X.filter_map(Result::ok)
     - pattern: $Y.lines().flatten()
     - pattern: $Y.lines().map_while(Result::ok)
