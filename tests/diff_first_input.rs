@@ -63,16 +63,32 @@ fn user_messages(sent: &[serde_json::Value]) -> String {
     user_message_per_request(sent).join("\n")
 }
 
-/// The `filename` the `<code_to_review>` metadata line names, per request.
-fn filename_of(body: &str) -> String {
+/// The `<code_to_review>` metadata line, parsed; `Null` when absent.
+fn metadata_of(body: &str) -> serde_json::Value {
     let start = body
         .find("<code_to_review>\n")
         .map(|i| i + "<code_to_review>\n".len());
     let line = start.and_then(|i| body[i..].lines().next()).unwrap_or("");
-    serde_json::from_str::<serde_json::Value>(line)
-        .ok()
-        .and_then(|v| v["filename"].as_str().map(str::to_string))
+    serde_json::from_str(line).unwrap_or(serde_json::Value::Null)
+}
+
+/// The `filename` the `<code_to_review>` metadata line names, per request.
+fn filename_of(body: &str) -> String {
+    metadata_of(body)["filename"]
+        .as_str()
         .unwrap_or_default()
+        .to_string()
+}
+
+/// The metadata's `view` as (`kind`, `diff_follows`, `new_file`), read from
+/// the parsed JSON so the assertion does not depend on key order.
+fn view_of(body: &str) -> (String, bool, bool) {
+    let v = &metadata_of(body)["view"];
+    (
+        v["kind"].as_str().unwrap_or("<none>").to_string(),
+        v["diff_follows"].as_bool().unwrap_or(false),
+        v["new_file"].as_bool().unwrap_or(false),
+    )
 }
 
 #[test]
@@ -95,8 +111,9 @@ fn diff_file_sends_the_focused_view_not_the_whole_file() {
     // Every axis is a separate request; each one must carry the complete
     // focused payload, not just the union of them.
     for body in user_message_per_request(&sent) {
-        assert!(
-            body.contains("\"view\":{\"diff_follows\":true,\"kind\":\"focused\""),
+        assert_eq!(
+            view_of(&body),
+            ("focused".to_string(), true, false),
             "the metadata must state the focused view:\n{body}"
         );
         assert!(
@@ -190,9 +207,14 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
             name == "deletion-only",
             "{name}: diff section presence:\n{body}"
         );
+        let expected = if name == "deletion-only" {
+            ("whole".to_string(), true, false)
+        } else {
+            ("<none>".to_string(), false, false)
+        };
         assert_eq!(
-            body.contains("\"kind\":\"whole\""),
-            name == "deletion-only",
+            view_of(&body),
+            expected,
             "{name}: a deletion-only change is a whole view under the diff; an unmentioned file is plain:\n{body}"
         );
     }
@@ -234,8 +256,9 @@ fn whole_file_fallback_still_sends_the_diff() {
     )
     .unwrap();
     for body in review_with_diff(&small, &diff_path) {
-        assert!(
-            body.contains("\"view\":{\"diff_follows\":true,\"kind\":\"whole\",\"new_file\":false"),
+        assert_eq!(
+            view_of(&body),
+            ("whole".to_string(), true, false),
             "the metadata must state a whole view with a diff:\n{body}"
         );
         let code = body
@@ -270,8 +293,9 @@ fn new_file_is_announced_not_repeated_as_a_diff() {
     )
     .unwrap();
     for body in review_with_diff(&fresh, &diff_path) {
-        assert!(
-            body.contains("\"view\":{\"diff_follows\":false,\"kind\":\"whole\",\"new_file\":true"),
+        assert_eq!(
+            view_of(&body),
+            ("whole".to_string(), false, true),
             "the metadata must state a new file:\n{body}"
         );
         assert!(
@@ -333,8 +357,9 @@ fn changed_lines_without_hunk_text_are_announced_and_listed() {
             body.contains("===== changed lines (no diff text found for this file): 2 ====="),
             "the changed lines must reach the model:\n{body}"
         );
-        assert!(
-            body.contains("\"diff_follows\":false,\"kind\":\"whole\""),
+        assert_eq!(
+            view_of(&body),
+            ("whole".to_string(), false, false),
             "{body}"
         );
     }

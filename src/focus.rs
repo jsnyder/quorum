@@ -294,7 +294,8 @@ pub fn diff_view(
         last_line: u32::try_from(total.max(1)).unwrap_or(u32::MAX),
         kept_lines: total,
         total_lines: total,
-        regions: 1,
+        // An emptied file has no line to show, so no region either.
+        regions: usize::from(total > 0),
         kind,
     })
 }
@@ -623,6 +624,18 @@ mod tests {
             Some(v),
             focus_source(&src, &[(50, 50)], &[(45, 55)], Some(hunks))
         );
+    }
+
+    /// A change that empties the file: the view has no line to show, so it
+    /// claims no region and keeps nothing. `line_range` stays `(1, 1)`, the
+    /// convention the plain whole-file path already uses for an empty file.
+    #[test]
+    fn emptied_file_view_claims_no_region() {
+        let hunks = "@@ -1,2 +0,0 @@\n-a\n-b\n";
+        let v = diff_view("", &[], &[], Some(hunks)).expect("a view");
+        assert_eq!(v.kind, ViewKind::Whole(ChangeNote::Hunks));
+        assert_eq!((v.regions, v.kept_lines, v.total_lines), (0, 0, 0));
+        assert!(v.text.ends_with(hunks), "{}", v.text);
     }
 
     #[test]

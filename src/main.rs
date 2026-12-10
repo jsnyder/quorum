@@ -1762,10 +1762,7 @@ fn build_review_file(
             // header to the former only). Said, not hidden: the model gets
             // the line numbers but not the edit.
             if view.kind.hunks_missing() {
-                eprintln!(
-                    "warning: {file_str}: the diff marks changed lines in this file but no hunk text \
-                     could be read for it; the model gets the changed line numbers, not the diff"
-                );
+                eprintln!("{}", hunks_missing_warning(file_str));
             }
             tracing::info!(
                 file = %file_str,
@@ -1791,6 +1788,18 @@ fn build_review_file(
         }
         None => whole(file_sha),
     }
+}
+
+/// The stderr warning for a file whose changed lines have no hunk text
+/// (#762; the parser disagreement is #769). The path is repository content,
+/// so it goes through `redact::for_log`, which neutralises control
+/// characters before they reach a terminal.
+fn hunks_missing_warning(file_str: &str) -> String {
+    format!(
+        "warning: {}: the diff marks changed lines in this file but no hunk text \
+         could be read for it; the model gets the changed line numbers, not the diff",
+        quorum::redact::for_log(file_str, 1024)
+    )
 }
 
 /// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
@@ -2003,6 +2012,19 @@ fn resolve_axes(
 #[cfg(test)]
 mod axes_tests {
     use super::*;
+
+    /// A file name is repository content: under review of someone else's
+    /// branch it can carry an ANSI escape that rewrites the terminal line
+    /// the warning is read on.
+    #[test]
+    fn hunks_missing_warning_neutralises_control_characters_in_the_path() {
+        let w = hunks_missing_warning("src/\u{1b}[2K\u{1b}[1Gok.rs\nforged line");
+        assert!(!w.chars().any(char::is_control), "{w:?}");
+        assert!(
+            w.starts_with("warning: src/\u{FFFD}[2K\u{FFFD}[1Gok.rs forged line: the diff marks"),
+            "{w:?}"
+        );
+    }
 
     fn mock_skill(name: &str) -> crate::skill_manifest::LoadedSkill {
         crate::skill_manifest::LoadedSkill {
