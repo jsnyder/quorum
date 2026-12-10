@@ -296,6 +296,15 @@ const RESPONSES_API_MODELS: &[&str] = &[
     "gpt-5-codex",
 ];
 
+/// Whether `model` is served only by the Responses API (`/responses`), not
+/// `/chat/completions`. The one predicate for that routing: the single-turn
+/// path picks its endpoint by it, and `--deep`, whose tool-calling loop
+/// (`chat_with_tools`) exists only for chat completions, refuses such a model
+/// up front by it (#776).
+pub fn is_responses_only_model(model: &str) -> bool {
+    RESPONSES_API_MODELS.contains(&model)
+}
+
 /// Output cap for a review call, sent explicitly so no provider default
 /// applies (LiteLLM's Anthropic default of 4096 truncated Fable's answers).
 /// It is an upper bound, not a spend: a model stops when its answer ends.
@@ -988,7 +997,7 @@ impl OpenAiClient {
     }
 
     fn needs_responses_api(model: &str) -> bool {
-        RESPONSES_API_MODELS.contains(&model)
+        is_responses_only_model(model)
     }
 
     async fn call_model(

@@ -1677,6 +1677,26 @@ fn settle_file_findings(
     sup.suppressed
 }
 
+/// The model `--deep` runs its agent loop with: the first resolved model.
+/// Both deep paths (sequential and `--parallel`) and the up-front check in
+/// [`deep_model_refusal`] read it here, so they cannot disagree.
+fn deep_model(models: &[String]) -> &str {
+    models.first().map_or("gpt-5.4", String::as_str)
+}
+
+/// Why `--deep` cannot run with these models, if it cannot (#776). The agent
+/// loop calls tools over `/chat/completions` only; a Responses-only model is
+/// not served there, so every turn of every file would fail. Checked with the
+/// predicate the single-turn path routes by, before any model call.
+fn deep_model_refusal(models: &[String]) -> Option<String> {
+    let model = deep_model(models);
+    llm_client::is_responses_only_model(model).then(|| {
+        format!(
+            "--deep cannot use model '{model}': it is served only by the Responses API, and --deep's tool-calling loop uses chat completions. Use a chat-completions model for --deep (--model), or drop --deep."
+        )
+    })
+}
+
 /// What `--deep` sends for a file: its diff view and the view's metadata
 /// under `--diff-file` (#767), else the plain source.
 fn deep_input<'a>(
@@ -3041,6 +3061,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         vec![cfg.model.clone()]
     };
 
+    // #776: a model `--deep` cannot call fails the run here, before any
+    // request, rather than once per turn of every file.
+    if opts.deep
+        && llm_client.is_some()
+        && let Some(reason) = deep_model_refusal(&models)
+    {
+        eprintln!("error: {reason}");
+        return 3;
+    }
+
     // Load feedback for calibration. Honor QUORUM_HOME via quorum_dir() so
     // hermetic tests and alternate installs route through the same dir as
     // stats/feedback. Without this, `review` could ingest from one inbox
@@ -3583,11 +3613,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let project_root = deep_tool_root(file_path);
                 let tool_reg = tools::ToolRegistry::new(&project_root);
                 let agent_cfg = agent::AgentConfig::default();
-                let model = pipeline_cfg
-                    .models
-                    .first()
-                    .map(|s| s.as_str())
-                    .unwrap_or("gpt-5.4");
+                let model = deep_model(&pipeline_cfg.models);
                 // #767: the agent gets the same diff view the axes do.
                 let view =
                     match review_view_for(file_path, &source, lang, &parse_cache, &pipeline_cfg) {
@@ -3998,11 +4024,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
                     let agent_cfg = agent::AgentConfig::default();
-                    let model = pipeline_cfg
-                        .models
-                        .first()
-                        .map(|s| s.as_str())
-                        .unwrap_or("gpt-5.4");
+                    let model = deep_model(&pipeline_cfg.models);
                     // #767: the agent gets the same diff view the axes do.
                     let view = match review_view_for(
                         &file_path,
