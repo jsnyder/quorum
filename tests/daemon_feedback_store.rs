@@ -27,7 +27,20 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start_daemon(quorum_home: &std::path::Path, port: u16) -> Daemon {
+/// Start the daemon on a free port. The port is probed then released, so
+/// another process can take it first; the daemon then exits on bind, and
+/// this retries on a new port rather than flaking.
+fn start_daemon(quorum_home: &std::path::Path) -> (Daemon, u16) {
+    for _ in 0..3 {
+        let port = free_port();
+        if let Some(daemon) = try_start_daemon(quorum_home, port) {
+            return (daemon, port);
+        }
+    }
+    panic!("daemon did not start on any of three ports");
+}
+
+fn try_start_daemon(quorum_home: &std::path::Path, port: u16) -> Option<Daemon> {
     let child = support::quorum_std_with_quorum_home(quorum_home)
         .args([
             "daemon",
@@ -45,12 +58,13 @@ fn start_daemon(quorum_home: &std::path::Path, port: u16) -> Daemon {
     let deadline = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         if let Some(status) = daemon.0.try_wait().unwrap() {
-            panic!("daemon exited before listening: {status}");
+            eprintln!("daemon exited before listening on {port} ({status}); retrying");
+            return None;
         }
         assert!(Instant::now() < deadline, "daemon never listened on {port}");
         std::thread::sleep(Duration::from_millis(50));
     }
-    daemon
+    Some(daemon)
 }
 
 #[test]
@@ -63,8 +77,7 @@ fn unreadable_feedback_store_fails_the_daemon_review_with_the_reason() {
         b"\xff\xfe not utf-8\n",
     )
     .unwrap();
-    let port = free_port();
-    let _daemon = start_daemon(daemon_home.path(), port);
+    let (_daemon, port) = start_daemon(daemon_home.path());
 
     let client_home = TempDir::new().unwrap();
     let file = client_home.path().join("input.rs");

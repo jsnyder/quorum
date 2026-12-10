@@ -4837,7 +4837,16 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                 // example an unreadable feedback store). The status alone
                 // left the user with nothing to act on.
                 let status = resp.status();
-                let reason = resp.text().unwrap_or_default();
+                // Bounded: only the first 500 characters are shown, so a
+                // large or endless body must not be read into memory.
+                let mut body = Vec::new();
+                let reason = match std::io::Read::read_to_end(
+                    &mut std::io::Read::take(resp, 8 * 1024),
+                    &mut body,
+                ) {
+                    Ok(_) => String::from_utf8_lossy(&body).into_owned(),
+                    Err(e) => format!("(could not read the response body: {e})"),
+                };
                 let reason = reason.trim();
                 if reason.is_empty() {
                     eprintln!("Error: Daemon returned {status}");
@@ -5929,8 +5938,6 @@ fn backfill_linkage_with_options(
         ..Default::default()
     };
 
-    let log = review_log::ReviewLog::open_for_feedback(quorum_home)?;
-
     // #494: lock the sidecar, never the data file. The rewrite renames a
     // replacement over `feedback_path`, and an advisory lock held on the old
     // inode does not protect the path afterwards.
@@ -6004,6 +6011,21 @@ fn backfill_linkage_with_options(
         .count();
     let parsed_total = rows.iter().filter(|r| matches!(r, Row::Parsed(_))).count();
     report.candidates = parsed_total - already_linked;
+
+    // Nothing to link: the review log is not needed, so its state cannot
+    // fail the run (quorum review of #758).
+    if report.candidates == 0 {
+        report.rows_out = report.rows_in;
+        let _ = lock_file.unlock();
+        return Ok(report);
+    }
+    let log = match review_log::ReviewLog::open_for_feedback(quorum_home) {
+        Ok(log) => log,
+        Err(e) => {
+            let _ = lock_file.unlock();
+            return Err(e);
+        }
+    };
 
     for row in &mut rows {
         let Row::Parsed(entry) = row else { continue };
@@ -7915,6 +7937,24 @@ mod backfill_linkage_tests {
         let (linked2, cand2) = (r2.newly_linked, r2.candidates);
         assert_eq!(linked2, 0, "second run must link 0 — already done");
         assert_eq!(cand2, 0, "no unlinked candidates remain");
+    }
+
+    /// Quorum review of #758: with nothing to link, a review log that cannot
+    /// be opened is not the backfill's problem. Opening it first made every
+    /// `review` warn, and `backfill-linkage` exit 3, on a fresh state dir.
+    #[test]
+    fn backfill_with_no_unlinked_verdicts_does_not_open_the_review_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let qhome = dir.path().to_path_buf();
+        drop(quorum::storage::initialize(&qhome).unwrap());
+        rusqlite::Connection::open(qhome.join("quorum.db"))
+            .unwrap()
+            .pragma_update(None, "user_version", 9999)
+            .unwrap();
+
+        let report = backfill_linkage_inner(&qhome)
+            .expect("no feedback.jsonl means nothing to link, whatever the review log says");
+        assert_eq!(report.newly_linked, 0);
     }
 }
 

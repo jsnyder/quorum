@@ -79,6 +79,29 @@ fn review_clean_rs(home: &Path) -> (Option<i32>, String) {
     )
 }
 
+/// #145 keeps the bundled rule when a user copy reuses its id (a user who
+/// copied a rule to customise it must not start failing reviews); #758 makes
+/// the skipped copy visible.
+#[test]
+fn a_user_copy_of_a_bundled_rule_is_skipped_with_a_note() {
+    let home = TempDir::new().unwrap();
+    let rust = home.path().join("rules").join("rust");
+    std::fs::create_dir_all(&rust).unwrap();
+    std::fs::copy(
+        "rules/rust/expect-empty-message.yml",
+        rust.join("expect-empty-message.yml"),
+    )
+    .unwrap();
+
+    let (code, stderr) = review_clean_rs(home.path());
+
+    assert_eq!(code, Some(0), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("note: user rule") && stderr.contains("expect-empty-message"),
+        "stderr:\n{stderr}"
+    );
+}
+
 /// The #120 guard refuses a symlinked rules root; #758 makes the refusal
 /// visible and fatal instead of a hidden `tracing::warn`.
 #[test]

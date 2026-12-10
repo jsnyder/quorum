@@ -149,6 +149,28 @@ fn dir_entries(dir: &Path, strict: bool) -> std::io::Result<Vec<std::path::PathB
     }
 }
 
+/// Say on stderr, once per file per process, that a user rule is skipped
+/// because a bundled or project rule already has its id (#145, #758).
+/// `load_rules` runs once per reviewed file, so without the once this would
+/// repeat for every file.
+fn note_shadowed_user_rule(path: &Path, id: &str) {
+    static NOTED: std::sync::Mutex<Option<HashSet<std::path::PathBuf>>> =
+        std::sync::Mutex::new(None);
+    let mut noted = NOTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if noted
+        .get_or_insert_with(HashSet::new)
+        .insert(path.to_path_buf())
+    {
+        eprintln!(
+            "note: user rule {} is skipped: a bundled or project rule already uses id `{id}`. \
+             Give it a different id to run both.",
+            path.display()
+        );
+    }
+}
+
 /// The rules [`load_rules`] found, with each rule's metadata keyed by id.
 pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>);
 
@@ -173,8 +195,13 @@ pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetada
 /// covers a root that is a symlink, not a directory, or unreadable; a
 /// language directory that is a symlink or unreadable; and a rule file that
 /// cannot be read (symlink, non-regular file, over the size cap), does not
-/// parse, or reuses an id already loaded. A missing root is fine and loads
-/// no user rules.
+/// parse, or reuses the id of another user rule. A missing root is fine and
+/// loads no user rules.
+///
+/// A user rule that reuses a bundled or project rule's id is not an error:
+/// the first-seen rule wins (#145) and a note on stderr names the skipped
+/// file. A directory that is both the project's `rules/` and the user root
+/// is loaded once.
 pub fn load_rules(
     project_dir: &Path,
     user_rules_dir: Option<&Path>,
@@ -187,6 +214,14 @@ pub fn load_rules(
     // ast-grep would double-fire and the user-vs-bundled override semantics
     // would be ambiguous (#145).
     let mut seen_ids: HashSet<(SupportLang, String)> = HashSet::new();
+    // #758: ids loaded from the user root alone. A user rule reusing a
+    // bundled or project id keeps the #145 outcome (first seen wins, with a
+    // note); two user rules with one id is an error.
+    let mut user_ids: HashSet<(SupportLang, String)> = HashSet::new();
+    // Roots already loaded, by canonical path: project `rules/` and the user
+    // root can be one directory (QUORUM_HOME inside the project), and loading
+    // it twice made every rule in it a "duplicate" of itself.
+    let mut loaded_roots: HashSet<std::path::PathBuf> = HashSet::new();
     let globals = GlobalRules::default();
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -243,6 +278,13 @@ pub fn load_rules(
                     rules_dir.display()
                 );
             }
+            continue;
+        }
+        // After the symlink check, so a symlinked user root is still refused
+        // rather than matched to the directory it points at.
+        if let Ok(canonical) = std::fs::canonicalize(rules_dir)
+            && !loaded_roots.insert(canonical)
+        {
             continue;
         }
         let lang_dirs = match dir_entries(rules_dir, is_user_root) {
@@ -334,19 +376,27 @@ pub fn load_rules(
                             // and a structured warning surfaces the shadow attempt. This
                             // prevents both silent-shadow bugs and double-fire on every
                             // match (one finding per duplicate rule).
-                            // #758: a user rule dropped here never runs, so
-                            // under the user root the collision is an error.
-                            if !seen_ids.insert((rule.language, rule.id.clone())) {
+                            let key = (rule.language, rule.id.clone());
+                            // #758: two user rules with one id is an error;
+                            // only one of them could ever run.
+                            if is_user_root && !user_ids.insert(key.clone()) {
+                                return Err(refuse(
+                                    &rule_path,
+                                    &format!(
+                                        "rule id `{}` is used by another user rule for {}; \
+                                         give one of them a different id",
+                                        rule.id,
+                                        lang_name(&rule.language)
+                                    ),
+                                ));
+                            }
+                            if !seen_ids.insert(key) {
+                                // #758: a user copy of a bundled or project
+                                // rule keeps the #145 outcome, but is said
+                                // out loud: a tracing::warn is hidden.
                                 if is_user_root {
-                                    return Err(refuse(
-                                        &rule_path,
-                                        &format!(
-                                            "rule id `{}` is already loaded for {}; give it a \
-                                             different id",
-                                            rule.id,
-                                            lang_name(&rule.language)
-                                        ),
-                                    ));
+                                    note_shadowed_user_rule(&rule_path, &rule.id);
+                                    continue;
                                 }
                                 tracing::warn!(
                                     rule_id = %rule.id,
@@ -1868,12 +1918,12 @@ rule:
     // ── #145: duplicate rule IDs across bundled+user dirs ──
 
     #[test]
-    fn load_rules_refuses_user_rule_reusing_a_loaded_id() {
+    fn load_rules_keeps_the_bundled_rule_when_a_user_rule_reuses_its_id() {
         // Adversarial: a user rule shares its `id` with a bundled rule.
         // Before #145 the loader emitted both and `scan_file` double-fired.
-        // #145 then kept the first and dropped the user's copy behind a
-        // tracing::warn, so the user's rule silently never ran. #758: a user
-        // rule that would be dropped fails the load, naming file and id.
+        // #145: the first-seen rule wins and the user's copy is skipped.
+        // #758 keeps that (a user who copied a bundled rule must not start
+        // failing every review) but says so on stderr, once per file.
         let project = tempfile::tempdir().unwrap();
         let bundled_ts = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&bundled_ts).unwrap();
@@ -1898,11 +1948,52 @@ rule:
 "#;
         std::fs::write(user_ts.join("shared.yml"), user_yaml).unwrap();
 
-        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        let (rules, _metadata) = load_with_home(project.path(), home.path());
+        let kept: Vec<_> = rules.iter().filter(|r| r.id == "shared-id").collect();
+        assert_eq!(kept.len(), 1, "duplicate rule id must be deduplicated");
         assert!(
-            err.contains("shared.yml") && err.contains("shared-id"),
-            "got: {err}"
+            matches!(kept[0].severity, AstSeverity::Warning),
+            "the first-seen (bundled) rule wins, not the user copy"
         );
+    }
+
+    /// #758: two user rules with one id is the user's configuration
+    /// contradicting itself; only one could ever run.
+    #[test]
+    fn load_rules_refuses_a_duplicate_id_within_the_user_root() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        let yaml = "id: twice\nlanguage: TypeScript\nseverity: warning\nmessage: m\nrule:\n  pattern: eval($$$A)\n";
+        std::fs::write(user_ts.join("a.yml"), yaml).unwrap();
+        std::fs::write(user_ts.join("b.yml"), yaml).unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(err.contains("b.yml") && err.contains("twice"), "got: {err}");
+    }
+
+    /// Quorum review of #758: when the project's `rules/` and the user rules
+    /// root are the same directory (QUORUM_HOME pointed at the project), its
+    /// rules were loaded twice and the second pass rejected every one of them
+    /// as a duplicate within the user root. A root already loaded is skipped.
+    #[test]
+    fn load_rules_loads_a_directory_shared_by_project_and_user_roots_once() {
+        let project = tempfile::tempdir().unwrap();
+        let ts = project.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&ts).unwrap();
+        std::fs::write(
+            ts.join("one.yml"),
+            "id: shared-root\nlanguage: TypeScript\nseverity: warning\nmessage: m\nrule:\n  pattern: eval($$$A)\n",
+        )
+        .unwrap();
+
+        // The same directory, spelled differently.
+        let user_root = project.path().join(".").join("rules");
+        let Ok((rules, _)) = load_rules(project.path(), Some(&user_root)) else {
+            panic!("a root shared by project and user must load");
+        };
+        assert_eq!(rules.iter().filter(|r| r.id == "shared-root").count(), 1);
     }
 
     #[test]
