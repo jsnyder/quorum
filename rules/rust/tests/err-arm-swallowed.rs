@@ -53,8 +53,12 @@ fn load_rules(roots: &[PathBuf]) -> Vec<Rule> {
         // A guard that also admits other kinds swallows those too.
         Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::PermissionDenied => String::new(), // ruleid: err-arm-swallowed
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => String::new(), // ruleid: err-arm-swallowed
-        // Narrowed further, still only NotFound: exempt.
-        Err(e) if e.kind() == ErrorKind::NotFound && optional => String::new(), // ok: err-arm-swallowed
+        Err(e) if !(e.kind() == ErrorKind::NotFound) => String::new(), // ruleid: err-arm-swallowed
+        // Only a guard that is exactly one positive NotFound test is exempt;
+        // anything compound goes to the judge, even when it only narrows.
+        Err(e) if e.kind() == ErrorKind::NotFound && optional => String::new(), // ruleid: err-arm-swallowed
+        Err(err) if ErrorKind::NotFound == err.kind() => String::new(), // ok: err-arm-swallowed
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(), // ok: err-arm-swallowed
         Err(e) => return Err(e.into()),
     };
     // Only a bare env::var is exempt; a chained parse error is a real error.
