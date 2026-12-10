@@ -3565,7 +3565,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // only the reviewed ones, so every config it can consult is checked
         // first, with the reviewed files' rule (exit 3 naming the file). A
         // broken config must not fail open and send that file's hunks.
-        if let Some(first) = opts.files.first() {
+        if pipeline::whole_diff_applies(&diff)
+            && let Some(first) = opts.files.first()
+        {
             let root = pipeline::diff_root(first);
             let changed: Vec<std::path::PathBuf> = pipeline::whole_diff_paths(&diff)
                 .into_iter()

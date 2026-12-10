@@ -2171,6 +2171,13 @@ fn whole_diff_hunks(
     root: &Path,
     exclude: &dyn Fn(&Path, &str) -> bool,
 ) -> Result<quorum::focus::FileHunks, String> {
+    // quorum on #806: git diffs a symlink as its target path, never the
+    // target's text, and scopes resolve through the link: showing the
+    // target would send a file under the rules of a path the diff never
+    // named. Named instead.
+    if std::fs::symlink_metadata(root.join(path)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("a symlink".to_owned());
+    }
     let file = std::fs::canonicalize(root.join(path)).map_err(|_| "not on disk".to_owned())?;
     // A `../` path or a symlink out of the tree: nothing outside the
     // repository is read for the model.

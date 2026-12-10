@@ -26,7 +26,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// `src` without its inline test modules (`#[cfg(test)] mod x { .. }`,
-/// matched by braces): unit tests build sections to feed what they test,
+/// up to the `}` at column 0 that closes it): unit tests build sections to feed what they test,
 /// and send no prompt. Unlike a cut at the first one, code after a test
 /// module (most of `main.rs`) is still scanned.
 fn without_tests(src: &str) -> String {
@@ -42,21 +42,11 @@ fn without_tests(src: &str) -> String {
             continue;
         }
         out.push_str(&rest[..i]);
-        let mut depth = 0i32;
-        let mut end = rest.len();
-        for (j, c) in rest[header..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = header + j + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+        // rustfmt closes a top-level module with `}` alone at column 0;
+        // counting braces would count them inside strings too.
+        let end = rest[header..]
+            .find("\n}\n")
+            .map_or(rest.len(), |n| header + n + 2);
         rest = &rest[end..];
     }
     out.push_str(rest);
@@ -174,4 +164,14 @@ fn the_whole_diff_is_built_and_set_in_one_place() {
         (1, 1, 1),
         "one wrap_whole_diff call in pipeline::whole_diff, one whole_diff_for_run call and one assignment from it in main.rs"
     );
+}
+
+/// quorum on #806: braces were counted inside strings, so a test module
+/// holding `"{"` swallowed the production code after it, unscanned.
+#[test]
+fn a_brace_in_a_test_string_does_not_hide_the_code_after_it() {
+    let src = "fn a() {}\n#[cfg(test)]\nmod tests {\n    const S: &str = \"{\";\n}\nfn after() { wrap_whole_diff(x) }\n";
+    let kept = without_tests(src);
+    assert!(kept.contains("fn after()"), "{kept}");
+    assert!(!kept.contains("const S"), "{kept}");
 }

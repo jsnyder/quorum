@@ -247,6 +247,35 @@ fn a_file_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
     );
 }
 
+/// quorum on #806: the exclusion was checked against a symlink's target,
+/// so a path the config keeps from the model, symlinked to a file it does
+/// not, was sent. A symlink is named, never followed.
+#[cfg(unix)]
+#[test]
+fn a_symlink_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
+    let (dir, a, b, diff) = project();
+    let real = dir.path().join("real.rs");
+    std::fs::rename(&b, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &b).unwrap();
+    std::fs::create_dir_all(dir.path().join(".quorum")).unwrap();
+    std::fs::write(
+        dir.path().join(".quorum").join("review.toml"),
+        "[[scope]]\npaths = [\"src/b.rs\"]\naxes = []\n",
+    )
+    .unwrap();
+    let (out, prompts) = review(&["--diff-file".as_ref(), diff.as_os_str(), a.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!prompts.is_empty(), "a.rs is reviewed:\n{stderr}");
+    for p in &prompts {
+        let section = section_of(p);
+        assert!(
+            !section.contains(B_HUNK_LINE),
+            "b.rs's hunk was sent:\n{section}"
+        );
+        assert!(section.contains("src/b.rs: a symlink"), "{section}");
+    }
+}
+
 /// `--no-whole-diff` is the opt-out, for measuring before and after: no
 /// request carries the section, and each still carries its own hunks.
 #[test]
@@ -320,10 +349,41 @@ fn a_broken_config_governing_another_changed_file_is_exit_3() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(
-        stderr.contains("nested/.quorum/review.toml"),
+        stderr.contains(
+            &std::path::Path::new("nested")
+                .join(".quorum")
+                .join("review.toml")
+                .display()
+                .to_string()
+        ),
         "the config is named:\n{stderr}"
     );
     for p in &prompts {
         assert!(!p.contains(B_HUNK_LINE), "b.rs's hunk was sent:\n{p}");
     }
+}
+
+/// quorum on #806: the configs were validated before checking whether a
+/// whole diff applies, so a one-file diff (no section, nothing of that
+/// file sent) failed on a broken config governing only that file.
+#[test]
+fn a_broken_config_is_not_consulted_when_no_whole_diff_applies() {
+    let (dir, a, _b, _) = project();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir_all(nested.join(".quorum")).unwrap();
+    std::fs::write(
+        nested.join(".quorum").join("review.toml"),
+        "[[scope]\nnot valid",
+    )
+    .unwrap();
+    std::fs::write(nested.join("b.rs"), B_SRC).unwrap();
+    let diff = dir.path().join("nested.patch");
+    let only_b = format!(
+        "diff --git a/src/b.rs{}",
+        DIFF.split("diff --git a/src/b.rs").nth(1).unwrap()
+    );
+    std::fs::write(&diff, only_b.replace("src/b.rs", "nested/b.rs")).unwrap();
+    let (out, _) = review(&["--diff-file".as_ref(), diff.as_os_str(), a.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(3), "{stderr}");
 }

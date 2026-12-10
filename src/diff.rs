@@ -268,6 +268,10 @@ impl ParsedDiff {
         let mut old_name = String::new();
         let mut name = String::from("(no file header)");
         let mut state = HunkState::Header;
+        // A deletion named by `diff --git` + `deleted file mode`, until a
+        // `--- ` header settles it: an empty or binary file has none.
+        let mut git_path: Option<String> = None;
+        let mut pending_delete: Option<String> = None;
         for (i, &line) in lines.iter().enumerate() {
             let n = i + 1;
             let first = line.as_bytes().first().copied();
@@ -334,14 +338,24 @@ impl ParsedDiff {
                 continue;
             }
             // Between hunks: headers, boundaries and the allowed tolerances.
-            if line.starts_with("diff --git ") {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                deleted.extend(pending_delete.take());
+                // ponytail: unquoted, same-name sides only (a deletion's are).
+                git_path = rest
+                    .strip_prefix("a/")
+                    .and_then(|r| r.get(..r.len().saturating_sub(3) / 2))
+                    .filter(|p| rest == format!("a/{p} b/{p}"))
+                    .map(str::to_owned);
                 open = false;
                 in_file = false;
                 section_creates = false;
                 state = HunkState::Header;
             } else if line.starts_with("new file mode ") {
                 section_creates = true;
+            } else if !in_file && line.starts_with("deleted file mode ") {
+                pending_delete.clone_from(&git_path);
             } else if let Some(header) = line.strip_prefix("--- ") {
+                pending_delete = None;
                 let Some(path) = header_path(header) else {
                     return Err(fail(MalformedKind::BadQuotedPath, state, &name));
                 };
@@ -421,6 +435,7 @@ impl ParsedDiff {
                 },
             });
         }
+        deleted.extend(pending_delete);
         Ok(Self { sections, deleted })
     }
 
@@ -545,6 +560,12 @@ mod tests {
         );
         assert_eq!(d.deleted, vec!["z.rs".to_owned()]);
         assert_eq!(d.sections.len(), 1);
+        // quorum on #806: an empty or binary file's deletion has no `---`
+        // / `+++` lines; its name comes from `diff --git`.
+        let d = parse(
+            "diff --git a/e.txt b/e.txt\ndeleted file mode 100644\nindex e69de29..0000000\ndiff --git a/b.png b/b.png\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/b.png and /dev/null differ\n",
+        );
+        assert_eq!(d.deleted, vec!["e.txt".to_owned(), "b.png".to_owned()]);
         assert!(
             parse("--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+n\n")
                 .deleted

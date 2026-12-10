@@ -137,12 +137,32 @@ def summary(model, results):
     return "\n".join(lines)
 
 
+def parse_args(argv):
+    """Left to right, so a `--quorum-arg` value is never read as an option."""
+    opts = {"cases": None, "model": None, "quorum": "quorum", "jobs": 4, "extra": []}
+    it = iter(argv)
+    for a in it:
+        if a in ("--model", "--quorum", "--jobs", "--quorum-arg"):
+            v = next(it, None)
+            if v is None:
+                sys.exit(f"{a} needs a value\n{__doc__}")
+            if a == "--quorum-arg":
+                opts["extra"].append(v)
+            else:
+                opts[a[2:]] = int(v) if a == "--jobs" else v
+        elif opts["cases"] is None and not a.startswith("--"):
+            opts["cases"] = a
+        else:
+            sys.exit(f"unexpected argument {a!r}\n{__doc__}")
+    if opts["cases"] is None or opts["model"] is None:
+        sys.exit(f"cases.json and --model are required\n{__doc__}")
+    return opts
+
+
 def main():
-    cases = json.loads(Path(sys.argv[1]).read_text())
-    model = sys.argv[sys.argv.index("--model") + 1]
-    quorum = sys.argv[sys.argv.index("--quorum") + 1] if "--quorum" in sys.argv else "quorum"
-    jobs = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
-    extra = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--quorum-arg"]
+    opts = parse_args(sys.argv[1:])
+    cases = json.loads(Path(opts["cases"]).read_text())
+    model, quorum, jobs, extra = opts["model"], opts["quorum"], opts["jobs"], opts["extra"]
     WORK.mkdir(parents=True, exist_ok=True)
     for c in cases:  # worktrees serially: git locks the repo
         prepare(c)
