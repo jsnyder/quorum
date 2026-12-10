@@ -72,6 +72,19 @@ fn shows_model_finding(out: &std::process::Output) -> bool {
     String::from_utf8_lossy(&out.stdout).contains(MODEL_FINDING)
 }
 
+/// A local review that ran to completion and produced JSON: the absence of
+/// the finding then means it was suppressed, not that the run failed.
+fn assert_completed(out: &std::process::Output) {
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "the local review must complete; stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str::<serde_json::Value>(&stdout)
+        .unwrap_or_else(|e| panic!("the local review must print JSON ({e}):\n{stdout}"));
+}
+
 /// Without a rule the daemon's finding is shown, so the tests below cannot
 /// pass because the finding never arrived.
 #[test]
@@ -96,6 +109,7 @@ fn suppress_toml_hides_the_finding_under_daemon_as_without_it() {
     );
 
     let local = local_review(&src);
+    assert_completed(&local);
     assert!(
         !shows_model_finding(&local),
         "precondition: hidden without --daemon; stdout:\n{}",
@@ -127,6 +141,7 @@ fn review_toml_suppress_hides_the_finding_under_daemon_as_without_it() {
     );
 
     let local = local_review(&src);
+    assert_completed(&local);
     assert!(
         !shows_model_finding(&local),
         "precondition: hidden without --daemon; stdout:\n{}",
