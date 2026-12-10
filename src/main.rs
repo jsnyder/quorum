@@ -435,10 +435,9 @@ async fn main() -> anyhow::Result<()> {
                     // findings already render, but only for ids that are actually
                     // declared -- see `derive_rule_id`.
                     //
-                    // Degrades to today's behaviour rather than failing: if the
-                    // rules directory is unreadable (an installed binary whose
-                    // CARGO_MANIFEST_DIR no longer exists), the set is empty,
-                    // nothing is derived, and only recorded rule_ids are grouped.
+                    // The bundled rules are compiled in (#604), so the set is
+                    // never empty for want of a source checkout; the project's
+                    // and the user's rules add to it.
                     let known_rule_ids: std::collections::HashSet<String> = {
                         let cwd = std::env::current_dir()
                             .unwrap_or_else(|_| std::path::PathBuf::from("."));
