@@ -138,6 +138,17 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
     }
 }
 
+/// The paths in `dir`. With `strict`, an entry that cannot be read is an
+/// error; otherwise it is skipped (bundled and project roots).
+fn dir_entries(dir: &Path, strict: bool) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let entries = std::fs::read_dir(dir)?;
+    if strict {
+        entries.map(|e| e.map(|e| e.path())).collect()
+    } else {
+        Ok(entries.flatten().map(|e| e.path()).collect())
+    }
+}
+
 /// The rules [`load_rules`] found, with each rule's metadata keyed by id.
 pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>);
 
@@ -149,13 +160,21 @@ pub type LoadedRules = (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetada
 /// `~/.quorum`) via `state_dir::user_rules_dir`, and tests pass a temp dir or
 /// `None`. `None` loads no user rules.
 ///
-/// Skips malformed rules with a warning. Returns sorted rule list for deterministic ordering.
+/// Returns the rules sorted by id, for deterministic ordering.
+///
+/// Bundled and project roots are lenient: a rule file that cannot be read, a
+/// symlink, or a duplicate id is skipped (a malformed rule with a note on
+/// stderr).
 ///
 /// # Errors
 ///
-/// When the user rules root exists but cannot be read (#758). It is the
-/// user's configuration, so dropping every rule in it silently is wrong. A
-/// missing root is fine and loads none.
+/// The user rules root is strict (#758): it is the user's configuration, so
+/// anything under it that would be skipped is an error naming the path. That
+/// covers a root that is a symlink, not a directory, or unreadable; a
+/// language directory that is a symlink or unreadable; and a rule file that
+/// cannot be read (symlink, non-regular file, over the size cap), does not
+/// parse, or reuses an id already loaded. A missing root is fine and loads
+/// no user rules.
 pub fn load_rules(
     project_dir: &Path,
     user_rules_dir: Option<&Path>,
@@ -200,6 +219,16 @@ pub fn load_rules(
             Err(_) => continue,
         };
         if rules_meta.file_type().is_symlink() {
+            // #758: the #120 guard still refuses to descend, but for the
+            // user root it says so and fails rather than dropping every
+            // user rule behind a hidden tracing::warn.
+            if is_user_root {
+                anyhow::bail!(
+                    "refusing the user rules directory {}: it is a symlink, and user rules \
+                     are read only from a real directory (#120). Replace it with a directory.",
+                    rules_dir.display()
+                );
+            }
             tracing::warn!(
                 path = %rules_dir.display(),
                 "ast-grep: skipping symlinked rules root"
@@ -207,22 +236,38 @@ pub fn load_rules(
             continue;
         }
         if !rules_meta.file_type().is_dir() {
+            if is_user_root {
+                anyhow::bail!(
+                    "the user rules path {} is not a directory. Replace it with a directory \
+                     of <language>/*.yml rules, or remove it.",
+                    rules_dir.display()
+                );
+            }
             continue;
         }
-        let lang_entries = match std::fs::read_dir(rules_dir) {
+        let lang_dirs = match dir_entries(rules_dir, is_user_root) {
             Ok(entries) => entries,
             // #758: a root that stats but cannot be listed (mode 000) is the
             // common form of "unreadable".
             Err(e) if is_user_root => return Err(unreadable(e)),
             Err(_) => continue,
         };
-        for lang_entry in lang_entries.flatten() {
-            let lang_dir = lang_entry.path();
+        // #758: under the user root, everything that would be skipped is an
+        // error naming the path. Those are the user's rules; a hidden
+        // tracing::warn dropped them with no signal.
+        let refuse = |path: &Path, why: &dyn std::fmt::Display| {
+            anyhow::anyhow!(
+                "cannot load user rules from {}: {why}. Fix or remove it.",
+                path.display()
+            )
+        };
+        for lang_dir in lang_dirs {
             // #120: per-lang-dir symlink check. Same threat model: a symlink
             // at ~/.quorum/rules/python -> /etc/ssh/ would let read_to_string
             // exfiltrate target content if we naively descended.
             let lang_meta = match std::fs::symlink_metadata(&lang_dir) {
                 Ok(m) => m,
+                Err(e) if is_user_root => return Err(refuse(&lang_dir, &e)),
                 Err(e) => {
                     tracing::warn!(
                         path = %lang_dir.display(),
@@ -233,21 +278,30 @@ pub fn load_rules(
                 }
             };
             if lang_meta.file_type().is_symlink() {
+                if is_user_root {
+                    return Err(refuse(
+                        &lang_dir,
+                        &"it is a symlink, and user rules are read only from real directories (#120)",
+                    ));
+                }
                 tracing::warn!(
                     path = %lang_dir.display(),
                     "ast-grep: skipping symlinked lang directory"
                 );
                 continue;
             }
+            // A plain file beside the language dirs (README, .DS_Store) is
+            // not a rule and is ignored under every root.
             if !lang_meta.file_type().is_dir() {
                 continue;
             }
-            let Ok(rule_entries) = std::fs::read_dir(&lang_dir) else {
-                continue;
+            let rule_entries = match dir_entries(&lang_dir, is_user_root) {
+                Ok(entries) => entries,
+                Err(e) if is_user_root => return Err(refuse(&lang_dir, &e)),
+                Err(_) => continue,
             };
             let mut rule_files: Vec<_> = rule_entries
-                .flatten()
-                .map(|e| e.path())
+                .into_iter()
                 .filter(|p| {
                     p.extension()
                         .and_then(|e| e.to_str())
@@ -260,6 +314,7 @@ pub fn load_rules(
             for rule_path in rule_files {
                 let yaml = match read_rule_file(&rule_path) {
                     Ok(y) => y,
+                    Err(e) if is_user_root => return Err(refuse(&rule_path, &e)),
                     Err(e) => {
                         tracing::warn!(
                             path = %rule_path.display(),
@@ -279,7 +334,20 @@ pub fn load_rules(
                             // and a structured warning surfaces the shadow attempt. This
                             // prevents both silent-shadow bugs and double-fire on every
                             // match (one finding per duplicate rule).
+                            // #758: a user rule dropped here never runs, so
+                            // under the user root the collision is an error.
                             if !seen_ids.insert((rule.language, rule.id.clone())) {
+                                if is_user_root {
+                                    return Err(refuse(
+                                        &rule_path,
+                                        &format!(
+                                            "rule id `{}` is already loaded for {}; give it a \
+                                             different id",
+                                            rule.id,
+                                            lang_name(&rule.language)
+                                        ),
+                                    ));
+                                }
                                 tracing::warn!(
                                     rule_id = %rule.id,
                                     language = ?rule.language,
@@ -293,6 +361,9 @@ pub fn load_rules(
                             metadata_map.insert(meta_key, meta.clone());
                             rules.push(rule);
                         }
+                    }
+                    Err(e) if is_user_root => {
+                        return Err(refuse(&rule_path, &format!("the rule does not parse: {e}")));
                     }
                     Err(e) => {
                         eprintln!(
@@ -440,6 +511,19 @@ mod tests {
     ) -> (Vec<RuleConfig<SupportLang>>, HashMap<String, RuleMetadata>) {
         let user = home.join(".quorum").join("rules");
         load_rules(project_dir, Some(&user)).expect("load_rules in a test")
+    }
+
+    /// The error `load_rules` returns for `user_root`, which must name it.
+    fn user_rules_error(project_dir: &Path, user_root: &Path) -> String {
+        let Err(e) = load_rules(project_dir, Some(user_root)) else {
+            panic!("load_rules must fail for {}", user_root.display());
+        };
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains(&user_root.display().to_string()),
+            "the error must name the user rules path; got: {msg}"
+        );
+        msg
     }
 
     use super::*;
@@ -704,6 +788,20 @@ rule:
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
         assert!(ids.contains(&"good-rule"), "should keep good rule");
         assert!(!ids.contains(&"bad"), "should skip bad rule");
+    }
+
+    /// #758: under the user root a rule that does not parse is the user's
+    /// configuration failing, not something to skip.
+    #[test]
+    fn load_rules_refuses_malformed_user_rule() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_ts = home.path().join("rules").join("typescript");
+        std::fs::create_dir_all(&user_ts).unwrap();
+        std::fs::write(user_ts.join("bad.yml"), "not: valid: yaml: rule:").unwrap();
+
+        let err = user_rules_error(project.path(), &home.path().join("rules"));
+        assert!(err.contains("bad.yml"), "got: {err}");
     }
 
     #[test]
@@ -1623,23 +1721,15 @@ rule:
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_lang_directory() {
+    fn load_rules_refuses_symlinked_user_lang_directory() {
         // Adversarial: ~/.quorum/rules is a regular directory, but
         // ~/.quorum/rules/<lang> is a symlink to an arbitrary tree.
-        // Per-lang-dir symlink_metadata gate must reject.
+        // Per-lang-dir symlink_metadata gate must reject; #758: loudly.
         use std::os::unix::fs::symlink;
         use tempfile::tempdir;
 
         let project = tempdir().expect("project tempdir");
         let home = tempdir().expect("home tempdir");
-
-        // Bundled-side control.
-        let bundled_lang = project.path().join("rules").join("python");
-        std::fs::create_dir_all(&bundled_lang).unwrap();
-        std::fs::write(
-            bundled_lang.join("safe.yml"),
-            "id: safe-rule\nmessage: safe\nseverity: warning\nlanguage: python\nrule:\n  pattern: print($X)\n",
-        ).unwrap();
 
         // Adversarial: lang dir is a symlink.
         let user_rules = home.path().join(".quorum").join("rules");
@@ -1652,21 +1742,17 @@ rule:
         ).unwrap();
         symlink(&evil_target, user_rules.join("python")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
+        let err = user_rules_error(project.path(), &user_rules);
         assert!(
-            ids.contains(&"safe-rule".to_string()),
-            "bundled rule should still load"
-        );
-        assert!(
-            !ids.contains(&"evil-langlink".to_string()),
-            "rule loaded from symlinked lang directory must be rejected; ids={ids:?}"
+            err.contains(&user_rules.join("python").display().to_string())
+                && err.contains("is a symlink"),
+            "got: {err}"
         );
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_rule_file() {
+    fn load_rules_refuses_symlinked_user_rule_file() {
         // Adversarial: rules tree + lang dir are real, but a single rule
         // file inside is a symlink to content outside the rules tree.
         // O_NOFOLLOW open must reject (raw_os_error == ELOOP).
@@ -1693,21 +1779,14 @@ rule:
         ).unwrap();
         symlink(&outside, user_python.join("smuggled.yml")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"real-rule".to_string()),
-            "real rule should load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"smuggled-rule".to_string()),
-            "symlinked rule file must be rejected (O_NOFOLLOW); ids={ids:?}"
-        );
+        // O_NOFOLLOW rejects it; #758: the rejection fails the load.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        assert!(err.contains("smuggled.yml"), "got: {err}");
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_non_regular_rule_file() {
+    fn load_rules_refuses_non_regular_user_rule_file() {
         // Adversarial: a Unix socket file at the rule path. open() with
         // O_NOFOLLOW + O_NONBLOCK succeeds (sockets are not symlinks and
         // O_NONBLOCK prevents the open from hanging on FIFOs/devices) —
@@ -1739,22 +1818,18 @@ rule:
         let _listener = UnixListener::bind(&socket_path).expect("bind unix socket");
 
         // load_rules must complete (no hang on open) AND not load any
-        // rule from the socket file.
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"real-rule".to_string()),
-            "real rule should still load"
-        );
-        // No assertion on rule count — the socket has no rule id to check
-        // against by name. The PRIMARY assertion is that load_rules
-        // RETURNS within the test timeout, demonstrating no FIFO-class
-        // hang. cargo test will kill the test on hang.
+        // rule from the socket file; #758: it refuses, naming the file. The
+        // other assertion is that load_rules RETURNS within the test
+        // timeout, demonstrating no FIFO-class hang.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        // The reason varies by platform: macOS fails the open itself
+        // (EOPNOTSUPP), Linux opens it and the is_file() check rejects it.
+        assert!(err.contains("evil.yml"), "got: {err}");
     }
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_oversized_rule_file() {
+    fn load_rules_refuses_oversized_user_rule_file() {
         // Adversarial: a 2 MiB YAML file that PARSES (block scalar with
         // x...x padding). If the size cap is removed, this loads as a real
         // rule. With the cap, read_rule_file rejects it before parse and
@@ -1781,28 +1856,24 @@ rule:
         let oversized = format!("{prefix}  {padding}\n");
         std::fs::write(user_python.join("oversized.yml"), oversized).unwrap();
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
+        // The size cap rejects it before parse; #758: the rejection fails
+        // the load rather than dropping the rule behind a tracing::warn.
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
         assert!(
-            ids.contains(&"small-rule".to_string()),
-            "small rule should load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"oversized-rule".to_string()),
-            "rule file >1 MiB must be skipped; ids={ids:?}"
+            err.contains("oversized.yml") && err.contains("exceeds cap"),
+            "got: {err}"
         );
     }
 
     // ── #145: duplicate rule IDs across bundled+user dirs ──
 
     #[test]
-    fn load_rules_deduplicates_user_overriding_bundled_id() {
+    fn load_rules_refuses_user_rule_reusing_a_loaded_id() {
         // Adversarial: a user rule shares its `id` with a bundled rule.
-        // Today the loader silently emits both — `scan_file` then double-fires
-        // on every match (one finding per duplicate rule). The bug is silent
-        // shadowing / duplication. Expected behavior: the first-seen rule
-        // wins, the duplicate is skipped with a structured warning, and the
-        // returned set has at most one rule per id.
+        // Before #145 the loader emitted both and `scan_file` double-fired.
+        // #145 then kept the first and dropped the user's copy behind a
+        // tracing::warn, so the user's rule silently never ran. #758: a user
+        // rule that would be dropped fails the load, naming file and id.
         let project = tempfile::tempdir().unwrap();
         let bundled_ts = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&bundled_ts).unwrap();
@@ -1827,13 +1898,10 @@ rule:
 "#;
         std::fs::write(user_ts.join("shared.yml"), user_yaml).unwrap();
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let count = rules.iter().filter(|r| r.id == "shared-id").count();
-        assert_eq!(
-            count,
-            1,
-            "duplicate rule id `shared-id` must be deduplicated; found {count} copies in {:?}",
-            rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        let err = user_rules_error(project.path(), &home.path().join(".quorum").join("rules"));
+        assert!(
+            err.contains("shared.yml") && err.contains("shared-id"),
+            "got: {err}"
         );
     }
 
@@ -1841,6 +1909,8 @@ rule:
     fn load_rules_no_double_fire_on_duplicate_rule_id() {
         // Behavioral consequence of dedup: scan_file must produce exactly one
         // finding per match site, not N where N = number of rule copies.
+        // Both copies sit outside the user root, where a duplicate is still
+        // skipped (a user duplicate is an error, see above).
         let project = tempfile::tempdir().unwrap();
         let bundled_ts = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&bundled_ts).unwrap();
@@ -1852,12 +1922,9 @@ rule:
   pattern: eval($$$ARGS)
 "#;
         std::fs::write(bundled_ts.join("a.yml"), yaml).unwrap();
+        std::fs::write(bundled_ts.join("b.yml"), yaml).unwrap();
 
         let home = tempfile::tempdir().unwrap();
-        let user_ts = home.path().join(".quorum").join("rules").join("typescript");
-        std::fs::create_dir_all(&user_ts).unwrap();
-        std::fs::write(user_ts.join("b.yml"), yaml).unwrap();
-
         let (rules, metadata) = load_with_home(project.path(), home.path());
         let findings = scan_file("eval('x');", "ts", &rules, &metadata, "src/lib.rs");
         let dup_findings = findings
@@ -1906,24 +1973,18 @@ rule:
 
     #[test]
     #[cfg(unix)]
-    fn load_rules_skips_symlinked_top_level_rules_dir() {
+    fn load_rules_refuses_symlinked_user_rules_root() {
         // Adversarial: ~/.quorum/rules itself is a symlink to /etc/. The
         // top-level rules-root check must reject the whole tree before
         // descending — without it, every subsequent guard is moot.
         // (Codex review of #120 plan flagged this gap.)
+        // #758: refused out loud. It used to be skipped behind a
+        // tracing::warn, which dropped every user rule with no signal.
         use std::os::unix::fs::symlink;
         use tempfile::tempdir;
 
         let project = tempdir().expect("project tempdir");
         let home = tempdir().expect("home tempdir");
-
-        // Bundled-side control: a real rule the loader must still find.
-        let bundled_lang = project.path().join("rules").join("python");
-        std::fs::create_dir_all(&bundled_lang).unwrap();
-        std::fs::write(
-            bundled_lang.join("safe.yml"),
-            "id: safe-rule\nmessage: safe\nseverity: warning\nlanguage: python\nrule:\n  pattern: print($X)\n",
-        ).unwrap();
 
         // Adversarial: ~/.quorum/rules is itself a symlink pointing at a
         // fully populated rules tree elsewhere. The loader must NOT descend.
@@ -1938,16 +1999,21 @@ rule:
         std::fs::create_dir_all(&user_quorum).unwrap();
         symlink(&evil_root, user_quorum.join("rules")).expect("symlink");
 
-        let (rules, _metadata) = load_with_home(project.path(), home.path());
-        let ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
-        assert!(
-            ids.contains(&"safe-rule".to_string()),
-            "bundled rule should still load; ids={ids:?}"
-        );
-        assert!(
-            !ids.contains(&"evil-toplevel".to_string()),
-            "rule loaded via symlinked top-level ~/.quorum/rules must be rejected; ids={ids:?}"
-        );
+        let err = user_rules_error(project.path(), &user_quorum.join("rules"));
+        assert!(err.contains("is a symlink"), "got: {err}");
+    }
+
+    /// #758: a regular file where the user rules directory should be was
+    /// skipped silently.
+    #[test]
+    fn load_rules_refuses_user_rules_root_that_is_a_file() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("rules");
+        std::fs::write(&root, "not a directory").unwrap();
+
+        let err = user_rules_error(project.path(), &root);
+        assert!(err.contains("is not a directory"), "got: {err}");
     }
 
     // ── Rule metadata parsing tests ──

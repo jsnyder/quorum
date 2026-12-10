@@ -67,3 +67,51 @@ fn a_missing_user_rules_dir_is_fine() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn review_clean_rs(home: &Path) -> (Option<i32>, String) {
+    let out = support::quorum_with_quorum_home(home)
+        .args(["review", "--json", "tests/fixtures/rust/clean.rs"])
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The #120 guard refuses a symlinked rules root; #758 makes the refusal
+/// visible and fatal instead of a hidden `tracing::warn`.
+#[test]
+fn a_symlinked_user_rules_dir_is_refused_with_exit_3() {
+    let home = TempDir::new().unwrap();
+    let elsewhere = TempDir::new().unwrap();
+    std::fs::create_dir_all(elsewhere.path().join("rust")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), home.path().join("rules")).unwrap();
+
+    let (code, stderr) = review_clean_rs(home.path());
+
+    assert_eq!(code, Some(3), "stderr:\n{stderr}");
+    assert!(stderr.contains("is a symlink"), "stderr:\n{stderr}");
+}
+
+/// A mode-000 language dir under the user root dropped all of that
+/// language's user rules behind a `let Ok(..) = read_dir else { continue }`.
+#[test]
+fn an_unreadable_user_rules_language_dir_fails_the_review_with_exit_3() {
+    let home = TempDir::new().unwrap();
+    let rust = home.path().join("rules").join("rust");
+    std::fs::create_dir_all(&rust).unwrap();
+    let _guard = Unreadable::new(&rust);
+    if std::fs::read_dir(&rust).is_ok() {
+        eprintln!("skipping: permissions are not enforced for this user");
+        return;
+    }
+
+    let (code, stderr) = review_clean_rs(home.path());
+
+    assert_eq!(code, Some(3), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains(&rust.display().to_string()),
+        "stderr must name the language dir; got:\n{stderr}"
+    );
+}
