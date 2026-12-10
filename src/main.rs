@@ -5124,16 +5124,26 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         .filter(|m| !m.is_empty())
         .collect();
 
+    // The largest `/review` body the daemon takes: what its `/health`
+    // advertises, else the limit this build's daemon has (#786).
+    let mut request_limit = http_server::MAX_REQUEST_BYTES;
+
     // Check if daemon is running
     match client.get(format!("{}/health", base)).send() {
         Ok(resp) if resp.status().is_success() => {
+            // Without a diff the body was never read; one that does not
+            // decode leaves the default limit.
+            let health = resp.json::<http_server::HealthResponse>();
+            if let Ok(Some(limit)) = health.as_ref().map(|h| h.max_request_bytes) {
+                request_limit = limit;
+            }
             // #786: a daemon older than the `diff` field would ignore it and
             // review the whole file, at full cost. Its `/health` does not
             // advertise the capability, so it is refused before any review.
             if diff_text.is_some() {
                 // A body that cannot be read or decoded is reported as
                 // such: it says nothing about the daemon's version.
-                let health = match resp.json::<http_server::HealthResponse>() {
+                let health = match health {
                     Ok(h) => h,
                     Err(e) => {
                         eprintln!(
@@ -5217,15 +5227,50 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         // Whether this client matches the file to the diff; the daemon,
         // which resolves the path itself, must agree.
         let names_file = pipeline::diff_names_file(file_path, &diff_cfg);
-        let body = serde_json::json!({
+        let body = match serde_json::to_vec(&serde_json::json!({
             "file_path": sent_path.to_string_lossy(),
             "code": source,
             "models": daemon_models,
             "complexity_threshold": opts.complexity_threshold,
             "diff": diff_text,
-        });
+        })) {
+            Ok(body) => body,
+            Err(e) => {
+                eprintln!("Error: cannot encode the request for {shown_path}: {e}");
+                return 3;
+            }
+        };
 
-        match client.post(format!("{}/review", base)).json(&body).send() {
+        // #786: every request carries the file (and, under --diff-file, the
+        // whole diff), so it can exceed the daemon's body limit. Checked
+        // here, before sending: a daemon that rejects the body may close the
+        // connection before it is sent, and the client then sees a transport
+        // error, not the 413 (macOS CI on #794). Without a diff it is one
+        // failed file, as a 413 was; under --diff-file it stops the run like
+        // the other diff failures.
+        let body_len = body.len();
+        if body_len > request_limit {
+            eprintln!(
+                "Error: the request for {} ({} KiB of file{}) is over the daemon's request size limit ({} KiB). Drop --daemon for this review.",
+                shown_path,
+                body_len / 1024,
+                if diff_text.is_some() { " and diff" } else { "" },
+                request_limit / 1024
+            );
+            had_errors = true;
+            if diff_text.is_some() {
+                diff_failed = true;
+                break;
+            }
+            continue;
+        }
+
+        match client
+            .post(format!("{}/review", base))
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .send()
+        {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<http_server::ReviewResponse>() {
                     // #786: a daemon older than the `diff` field ignores it
@@ -5298,16 +5343,15 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             // large patch can exceed the daemon's body limit. Said plainly,
             // and fatal like the other diff failures. Without a diff a 413 is
             // one failed file, reported by the arm below, as before.
+            // The fallback for a limit the pre-check above did not know.
             Ok(resp)
                 if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
                     && diff_text.is_some() =>
             {
-                let kib = (source.len() + diff_text.as_ref().map_or(0, String::len)) / 1024;
                 eprintln!(
-                    "Error: the request for {} ({} KiB of file and diff) is over the daemon's request size limit ({} MiB). Drop --daemon for this review.",
+                    "Error: the daemon refused the request for {} as too large (413, {} KiB of file and diff). Drop --daemon for this review.",
                     shown_path,
-                    kib,
-                    http_server::MAX_REQUEST_BYTES / (1024 * 1024)
+                    body_len / 1024
                 );
                 diff_failed = true;
                 break;

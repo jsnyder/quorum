@@ -78,6 +78,11 @@ pub struct HealthResponse {
     /// refused before any review is paid for.
     #[serde(default)]
     pub diff: bool,
+    /// The largest `/review` body this daemon accepts, in bytes (#786). The
+    /// CLI checks each request against it before sending; absent (an older
+    /// daemon), it uses its own `MAX_REQUEST_BYTES`.
+    #[serde(default)]
+    pub max_request_bytes: Option<usize>,
 }
 
 /// The largest `/review` body the daemon accepts: axum's default for
@@ -119,6 +124,7 @@ async fn health(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
         cache_hits: cs.hits,
         cache_misses: cs.misses,
         diff: true,
+        max_request_bytes: Some(MAX_REQUEST_BYTES),
     })
 }
 
@@ -385,6 +391,7 @@ mod tests {
             health.diff,
             "the daemon advertises that /review takes a diff (#786)"
         );
+        assert_eq!(health.max_request_bytes, Some(MAX_REQUEST_BYTES));
     }
 
     #[tokio::test]

@@ -1039,12 +1039,38 @@ fn an_oversized_daemon_request_without_a_diff_fails_that_file_only() {
         Some(1),
         "a partial daemon failure with findings, as partial_daemon_failure_is_never_reported_clean pins; stderr:\n{stderr}"
     );
-    assert!(stderr.contains("413"), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit"),
+        "the pre-check, not a 413 or a transport error: {stderr}"
+    );
     assert_eq!(
         stdout
             .matches("\"rule_id\": \"local-ast:rust/unwrap-in-non-test\"")
             .count(),
         2,
         "both small files are reviewed and written: {stdout}"
+    );
+}
+
+/// The CLI checks each request against the limit the daemon's `/health`
+/// advertises, before sending it: a request over it never reaches
+/// `/review`.
+#[test]
+fn a_request_over_the_advertised_limit_is_never_sent() {
+    let daemon = FakeDaemon::start(
+        r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0,"diff":true,"max_request_bytes":100}"#,
+        UNCONFIRMED_REVIEW,
+    );
+    let out = review_on_fake_daemon(&daemon);
+    let seen = daemon.stop();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("over the daemon's request size limit (0 KiB)"),
+        "{stderr}"
+    );
+    assert!(
+        !seen.iter().any(|r| r.starts_with("POST /review")),
+        "{seen:?}"
     );
 }
