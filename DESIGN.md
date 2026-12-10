@@ -326,7 +326,7 @@ Files with findings listed first, clean files last. Summary at bottom.
 
 ## 10. Provenance Display
 
-When `--verbose` or `--provenance`:
+Planned, not implemented. `review --provenance` was removed in #797 because nothing read it; findings carry their source in the JSON output. A provenance display would look like:
 
 ```
   ! Unvalidated input passed to SQL query                          [security] L42
