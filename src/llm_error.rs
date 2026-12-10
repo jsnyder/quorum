@@ -1,54 +1,65 @@
 //! What kind of failure a model call was (#761).
 //!
 //! Every reviewer failure used to reach the skill audit as `network_error`.
-//! In the eval/real fable runs of 2026-12-09 about 630 of those were a
-//! LiteLLM budget cap (HTTP 400, `BudgetExceededError`) and 18 were the
-//! proxy's own 60 s timeout. The fixes differ (raise the budget, raise the
-//! proxy's `request_timeout`, re-run), so the kind is carried as a type from
-//! the client to the audit record instead of being guessed from a string.
+//! In the eval/real fable runs of 2026-12-09 about 630 of those were a spent
+//! budget at the proxy (HTTP 400) and 18 were the proxy's own 60 s timeout.
+//! The fixes differ (raise the budget, raise the proxy's timeout, re-run), so
+//! the kind is carried as a type from the client to the audit record instead
+//! of being guessed from a string later.
 //!
 //! The client (`OpenAiClient`, in the binary) builds this error; the skill
-//! executor reads it. `message` is stored already redacted and capped: the
+//! executor maps the kind to its audit `FailureReason`, whose variants carry
+//! the same names. `message` is stored already redacted and capped: the
 //! client sanitises the provider's body before it constructs the error, so
 //! no consumer can print an unredacted body by accident.
 
-use crate::skill_audit::FailureReason;
-
 /// The kind of a failed model call, decided once where the response is seen.
+/// Named like the `FailureReason` each is logged as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmErrorKind {
-    /// The key's spend cap was hit (LiteLLM `BudgetExceededError`): raise the
-    /// budget; retrying cannot help.
-    Budget,
+    /// The key's spend cap or quota is used up: raise it; retrying, or
+    /// falling back to another model on the same key, cannot help.
+    ProviderBudget,
     /// HTTP 401/403: the key is wrong, revoked, or not allowed this model.
-    Auth,
+    ProviderAuth,
     /// Any other 4xx: the endpoint refused the request as sent (unknown
     /// model, unsupported parameter).
-    Rejected,
+    ProviderRejected,
     /// HTTP 429 after quorum's own retries.
-    RateLimited,
+    ModelRateLimit,
     /// The call ran out of time: quorum's client timeout, or a proxy's own
-    /// (HTTP 408, or LiteLLM's `litellm.Timeout` under any status).
-    Timeout,
+    /// (HTTP 408/504, or a 5xx whose body says it timed out).
+    ModelTimeout,
     /// 5xx after quorum's own retries.
-    Server,
+    ProviderServerError,
     /// No answer at all: connect or read failure.
-    Network,
+    NetworkError,
 }
 
 impl LlmErrorKind {
-    /// The audit-log reason this kind is recorded under.
+    /// Every kind, for tests that must cover them all.
+    pub const ALL: [Self; 7] = [
+        Self::ProviderBudget,
+        Self::ProviderAuth,
+        Self::ProviderRejected,
+        Self::ModelRateLimit,
+        Self::ModelTimeout,
+        Self::ProviderServerError,
+        Self::NetworkError,
+    ];
+
+    /// Whether the same call might succeed if sent again. A spent budget, a
+    /// rejected key, or a refused request will not: retrying those, or
+    /// falling back to another model on the same key, only repeats them.
     #[must_use]
-    pub fn failure_reason(self) -> FailureReason {
-        match self {
-            Self::Budget => FailureReason::ProviderBudget,
-            Self::Auth => FailureReason::ProviderAuth,
-            Self::Rejected => FailureReason::ProviderRejected,
-            Self::RateLimited => FailureReason::ModelRateLimit,
-            Self::Timeout => FailureReason::ModelTimeout,
-            Self::Server => FailureReason::ProviderServerError,
-            Self::Network => FailureReason::NetworkError,
-        }
+    pub fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::ModelRateLimit
+                | Self::ModelTimeout
+                | Self::ProviderServerError
+                | Self::NetworkError
+        )
     }
 }
 
@@ -79,87 +90,126 @@ impl std::error::Error for LlmCallError {}
 
 /// The kind of an HTTP error answer, from its status and raw body.
 ///
-/// The body is consulted because LiteLLM reports a spent budget as HTTP 400,
-/// the same status as a malformed request.
+/// The body is consulted because a spent budget arrives under whatever
+/// status the endpoint picks (LiteLLM: 400, the same as a malformed request;
+/// OpenAI: 429, the same as a rate limit). The wording matched is generic,
+/// not one provider's exception names: quorum has no provider-specific paths.
 #[must_use]
 pub fn classify_http(status: u16, raw_body: &str) -> LlmErrorKind {
     let body = raw_body.to_ascii_lowercase();
-    if body.contains("budget has been exceeded")
-        || body.contains("budget_exceeded")
-        || body.contains("budgetexceedederror")
-    {
-        return LlmErrorKind::Budget;
+    if says_budget_spent(&body) {
+        return LlmErrorKind::ProviderBudget;
     }
-    if status == 408 || body.contains("litellm.timeout") {
-        return LlmErrorKind::Timeout;
+    // A timeout is only read from the body of a non-4xx answer: a 4xx that
+    // mentions "timeout" is a refused request (an unsupported parameter).
+    let timed_out =
+        !(400..=499).contains(&status) && (body.contains("timed out") || body.contains("timeout"));
+    if status == 408 || status == 504 || timed_out {
+        return LlmErrorKind::ModelTimeout;
     }
     match status {
-        401 | 403 => LlmErrorKind::Auth,
-        429 => LlmErrorKind::RateLimited,
-        500..=599 => LlmErrorKind::Server,
-        _ => LlmErrorKind::Rejected,
+        401 | 403 => LlmErrorKind::ProviderAuth,
+        429 => LlmErrorKind::ModelRateLimit,
+        500..=599 => LlmErrorKind::ProviderServerError,
+        _ => LlmErrorKind::ProviderRejected,
     }
+}
+
+/// A budget or quota that is used up, in any provider's words ("budget has
+/// been exceeded", "over budget", "exceeded your current quota",
+/// `insufficient_quota`). `body` is lowercase.
+fn says_budget_spent(body: &str) -> bool {
+    let limit = body.contains("budget") || body.contains("quota");
+    let spent = body.contains("exceed")
+        || body.contains("over budget")
+        || body.contains("over the budget")
+        || body.contains("over your budget")
+        || body.contains("insufficient_quota");
+    limit && spent
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use LlmErrorKind as K;
 
     const LITELLM_BUDGET: &str = r#"{"error":{"message":"Budget has been exceeded! Current cost: 100.02, Max budget: 100.0","type":"budget_exceeded","param":null,"code":"400"}}"#;
 
     #[test]
     fn litellm_budget_error_is_budget_not_a_bad_request() {
-        assert_eq!(classify_http(400, LITELLM_BUDGET), LlmErrorKind::Budget);
+        assert_eq!(classify_http(400, LITELLM_BUDGET), K::ProviderBudget);
     }
 
     #[test]
     fn status_alone_decides_the_other_http_kinds() {
         let body = r#"{"error":{"message":"nope"}}"#;
-        assert_eq!(classify_http(401, body), LlmErrorKind::Auth);
-        assert_eq!(classify_http(403, body), LlmErrorKind::Auth);
-        assert_eq!(classify_http(429, body), LlmErrorKind::RateLimited);
-        assert_eq!(classify_http(400, body), LlmErrorKind::Rejected);
-        assert_eq!(classify_http(404, body), LlmErrorKind::Rejected);
-        assert_eq!(classify_http(500, body), LlmErrorKind::Server);
-        assert_eq!(classify_http(503, body), LlmErrorKind::Server);
+        assert_eq!(classify_http(401, body), K::ProviderAuth);
+        assert_eq!(classify_http(403, body), K::ProviderAuth);
+        assert_eq!(classify_http(429, body), K::ModelRateLimit);
+        assert_eq!(classify_http(400, body), K::ProviderRejected);
+        assert_eq!(classify_http(404, body), K::ProviderRejected);
+        assert_eq!(classify_http(500, body), K::ProviderServerError);
+        assert_eq!(classify_http(503, body), K::ProviderServerError);
     }
 
     #[test]
     fn a_budget_body_wins_over_its_status() {
         // Whatever status a proxy picks for a spent budget, retrying or
         // re-running cannot help, so the body decides.
-        assert_eq!(classify_http(429, LITELLM_BUDGET), LlmErrorKind::Budget);
-        assert_eq!(classify_http(500, LITELLM_BUDGET), LlmErrorKind::Budget);
+        assert_eq!(classify_http(429, LITELLM_BUDGET), K::ProviderBudget);
+        assert_eq!(classify_http(500, LITELLM_BUDGET), K::ProviderBudget);
     }
 
     #[test]
     fn a_proxy_timeout_is_a_timeout_whatever_its_status() {
         // #761: LiteLLM's own per-request timeout (60 s by default) cut off
         // long reviews well inside quorum's 300 s; the fix is the proxy's
-        // `request_timeout`, so it must not read as a server or bad request.
+        // timeout, so it must not read as a server or bad request.
         let litellm = r#"{"error":{"message":"litellm.Timeout: Connection timed out. Timeout passed=60.0, time taken=60.004 seconds","type":null,"param":null,"code":"408"}}"#;
-        assert_eq!(classify_http(408, "{}"), LlmErrorKind::Timeout);
-        assert_eq!(classify_http(408, litellm), LlmErrorKind::Timeout);
-        assert_eq!(classify_http(500, litellm), LlmErrorKind::Timeout);
+        assert_eq!(classify_http(408, "{}"), K::ModelTimeout);
+        assert_eq!(classify_http(408, litellm), K::ModelTimeout);
+        assert_eq!(classify_http(500, litellm), K::ModelTimeout);
+    }
+
+    /// Provider-agnostic: the matching is on generic wording, so a spent
+    /// budget or quota is recognised from any OpenAI-compatible endpoint, not
+    /// only from LiteLLM's exception names. LiteLLM bodies stay as fixtures.
+    #[test]
+    fn budget_and_quota_wording_is_recognised_from_any_provider() {
+        // LiteLLM, user / end-user budget.
+        let litellm_user = r#"{"error":{"message":"ExceededBudget: User=u-42 over budget. Spend=10.2, Budget=10.0","type":"auth_error","param":"None","code":"400"}}"#;
+        // OpenAI, account quota (HTTP 429, which would otherwise be retried).
+        let openai_quota = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#;
+        // Any gateway's own wording.
+        let plain = "Monthly spend limit: budget exceeded for this API key";
+        assert_eq!(classify_http(400, litellm_user), K::ProviderBudget);
+        // The same without the exception name: "over budget" alone decides.
         assert_eq!(
-            LlmErrorKind::Timeout.failure_reason(),
-            FailureReason::ModelTimeout
+            classify_http(400, "End user u-42 is over budget. Spend: 2.0, Budget: 1.0"),
+            K::ProviderBudget
+        );
+        assert_eq!(classify_http(429, litellm_user), K::ProviderBudget);
+        assert_eq!(classify_http(429, openai_quota), K::ProviderBudget);
+        assert_eq!(classify_http(402, plain), K::ProviderBudget);
+        // "budget" alone is not a spent budget.
+        assert_eq!(
+            classify_http(400, "max_budget must be a number"),
+            K::ProviderRejected
         );
     }
 
     #[test]
-    fn each_kind_has_its_own_audit_reason() {
-        use FailureReason as R;
-        let cases = [
-            (LlmErrorKind::Budget, R::ProviderBudget),
-            (LlmErrorKind::Auth, R::ProviderAuth),
-            (LlmErrorKind::Rejected, R::ProviderRejected),
-            (LlmErrorKind::RateLimited, R::ModelRateLimit),
-            (LlmErrorKind::Server, R::ProviderServerError),
-            (LlmErrorKind::Network, R::NetworkError),
-        ];
-        for (kind, reason) in cases {
-            assert_eq!(kind.failure_reason(), reason, "{kind:?}");
-        }
+    fn timeout_wording_is_recognised_from_any_server_error() {
+        assert_eq!(classify_http(504, "{}"), K::ModelTimeout);
+        assert_eq!(
+            classify_http(502, "upstream request timed out"),
+            K::ModelTimeout
+        );
+        // A request the endpoint refused for naming a timeout parameter is
+        // still a refusal.
+        assert_eq!(
+            classify_http(400, "unknown parameter: timeout"),
+            K::ProviderRejected
+        );
     }
 }

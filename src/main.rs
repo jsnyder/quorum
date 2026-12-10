@@ -1813,20 +1813,18 @@ fn report_failed_skill_cells(
     cell_results: &[quorum::skill_executor::CellResult],
     file: &str,
 ) -> Vec<String> {
-    let failed_results: Vec<&quorum::skill_executor::CellResult> = cell_results
+    let failed: Vec<(String, &quorum::skill_executor::CellResult)> = cell_results
         .iter()
-        .filter(|c| c.parse_error_class.is_some() || c.failure_reason.is_some())
-        .collect();
-    let failed: Vec<String> = failed_results
-        .iter()
-        .map(|c| match (&c.parse_error_class, &c.failure_reason) {
-            (Some(class), _) => format!("{}/{} ({class})", c.skill_name, c.actual_model),
-            // A budget cap and a transport failure call for opposite actions
-            // (raise the cap vs. re-run), so the reason is part of the label.
-            (None, Some(reason)) => {
-                format!("{}/{} ({})", c.skill_name, c.actual_model, reason.as_str())
-            }
-            (None, None) => format!("{}/{}", c.skill_name, c.actual_model),
+        .filter_map(|c| {
+            let what = match (&c.parse_error_class, &c.failure_reason) {
+                (Some(class), _) => class.to_string(),
+                // A budget cap and a transport failure call for opposite
+                // actions (raise the cap vs. re-run), so the reason is part
+                // of the label.
+                (None, Some(reason)) => reason.as_str().to_owned(),
+                (None, None) => return None,
+            };
+            Some((format!("{}/{} ({what})", c.skill_name, c.actual_model), c))
         })
         .collect();
     if !failed.is_empty() {
@@ -1836,19 +1834,27 @@ fn report_failed_skill_cells(
             failed.len(),
             cell_results.len(),
             file,
-            failed.join(", "),
+            failed
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
         );
         // The label says which kind; the provider's message says what to do
-        // (raise the budget, fix the key, re-run). Already redacted by
-        // `redact::for_log` in the executor. Kept out of the returned labels,
-        // which reach `_meta.incomplete` and the PR body.
-        for (label, cell) in failed.iter().zip(&failed_results) {
+        // (raise the budget, fix the key, re-run). This is the only place a
+        // failed call's message is printed. Already redacted and capped by
+        // `redact::for_log` in the executor; kept out of the returned
+        // labels, which reach `_meta.incomplete` and the PR body.
+        for (label, cell) in &failed {
             if let Some(detail) = &cell.failure_detail {
                 eprintln!("  {label}: {detail}");
             }
         }
     }
-    failed.into_iter().map(|c| format!("{file}: {c}")).collect()
+    failed
+        .into_iter()
+        .map(|(label, _)| format!("{file}: {label}"))
+        .collect()
 }
 
 /// Resolve the review axis set from CLI flags and available skills.
@@ -4134,7 +4140,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             || file_results
                 .iter()
                 .any(|r| r.usage.prompt_tokens > 0 || r.usage.completion_tokens > 0);
-        let engine_label = if !llm_ran {
+        let engine_label = if !llm_ran && review_incomplete.axes_failed > 0 {
+            // #761: every model call failed. "AST-only" would read as a
+            // review that was configured without a model.
+            "with all model calls failed".to_string()
+        } else if !llm_ran {
             "AST-only".to_string()
         } else if pipeline_cfg.models.len() > 1 {
             format!("using {}", pipeline_cfg.models.join(","))

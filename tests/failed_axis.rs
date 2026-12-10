@@ -227,6 +227,22 @@ fn provider_budget_cap_names_axis_kind_and_message() {
         report.contains("Budget has been exceeded! Current cost: 100.0213, Max budget: 100.0"),
         "the report carries the provider's message:\n{stderr}"
     );
+    // One event, one line: the message is printed by the per-file report
+    // only, not also by a per-call warning.
+    assert_eq!(
+        stderr.matches("Budget has been exceeded!").count(),
+        1,
+        "the provider's message is printed once:\n{stderr}"
+    );
+    // Every model call failed: that is not an AST-only review.
+    let summary = stderr
+        .lines()
+        .find(|l| l.starts_with("Reviewed 1 file(s)"))
+        .unwrap_or_else(|| panic!("no summary line:\n{stderr}"));
+    assert!(
+        summary.contains("model calls failed") && !summary.contains("AST-only"),
+        "{summary}"
+    );
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json output");

@@ -789,6 +789,20 @@ fn http_error(context: &'static str, status: reqwest::StatusCode, raw_body: &str
     .into()
 }
 
+/// #761: an `error` object in a 2xx answer (some gateways send one instead
+/// of a completion), typed like a non-success answer. `None` when the answer
+/// carries no error.
+fn error_in_ok_body(
+    context: &'static str,
+    status: reqwest::StatusCode,
+    json: &serde_json::Value,
+) -> Option<anyhow::Error> {
+    match json.get("error") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => Some(http_error(context, status, &json.to_string())),
+    }
+}
+
 /// #761: a call that got no HTTP answer, typed as a timeout or a network
 /// failure. The message carries reqwest's source chain ("connection
 /// refused", "operation timed out"), which its `Display` alone drops.
@@ -801,9 +815,9 @@ fn transport_error(what: &str, e: &reqwest::Error) -> anyhow::Error {
     }
     quorum::llm_error::LlmCallError {
         kind: if e.is_timeout() {
-            quorum::llm_error::LlmErrorKind::Timeout
+            quorum::llm_error::LlmErrorKind::ModelTimeout
         } else {
-            quorum::llm_error::LlmErrorKind::Network
+            quorum::llm_error::LlmErrorKind::NetworkError
         },
         status: None,
         message: sanitize_error_body(&message),
@@ -941,7 +955,7 @@ impl OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url);
         let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req).await?;
+        let resp = self.send_with_retry(req, "Judge API Error").await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -950,6 +964,9 @@ impl OpenAiClient {
         }
 
         let json: serde_json::Value = resp.json().await?;
+        if let Some(e) = error_in_ok_body("Judge API Error", status, &json) {
+            return Err(e);
+        }
         let usage = parse_usage(&json);
 
         let finish_reason = json["choices"][0]["finish_reason"]
@@ -985,13 +1002,19 @@ impl OpenAiClient {
     ) -> anyhow::Result<serde_json::Value> {
         let body = serde_json::json!({"model": model, "input": input, "questions": questions});
         let url = format!("{}/decisions", self.base_url);
-        let resp = self.send_with_retry(self.post_json(&url, body)).await?;
+        let resp = self
+            .send_with_retry(self.post_json(&url, body), "Decision API Error")
+            .await?;
         let status = resp.status();
         if !status.is_success() {
             let text = read_capped_error_body(resp).await;
             return Err(http_error("Decision API Error", status, &text));
         }
-        Ok(resp.json().await?)
+        let json: serde_json::Value = resp.json().await?;
+        match error_in_ok_body("Decision API Error", status, &json) {
+            Some(e) => Err(e),
+            None => Ok(json),
+        }
     }
 
     /// The single point where a request body becomes an outbound request.
@@ -1038,9 +1061,13 @@ impl OpenAiClient {
     /// upstream and the wait fits the remaining budget; otherwise uses
     /// jittered exponential backoff. Only retries truly transient transport
     /// errors (timeout/connect/request); decode/builder errors bail.
+    ///
+    /// `context` names the call (`"API Error"`, ...) for the typed error
+    /// returned when a retriable status carries a non-transient answer.
     async fn send_with_retry(
         &self,
         req: reqwest::RequestBuilder,
+        context: &'static str,
     ) -> anyhow::Result<reqwest::Response> {
         let started_at = std::time::Instant::now();
         let overall_deadline = self.overall_retry_deadline;
@@ -1124,6 +1151,14 @@ impl OpenAiClient {
                 // Return the last response so the caller's error path fires.
                 return Ok(resp);
             }
+            // #761: a 429 or 5xx can carry an answer retrying cannot change
+            // (OpenAI reports a spent quota as 429). Read the body before
+            // waiting, and return a non-transient kind at once.
+            let body = read_capped_error_body(resp).await;
+            let kind = quorum::llm_error::classify_http(status.as_u16(), &body);
+            if !kind.is_transient() {
+                return Err(http_error(context, status, &body));
+            }
             tracing::warn!(
                 status = %status,
                 attempt,
@@ -1163,7 +1198,7 @@ impl OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url);
         let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req).await?;
+        let resp = self.send_with_retry(req, "API Error").await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -1172,6 +1207,9 @@ impl OpenAiClient {
         }
 
         let json: serde_json::Value = resp.json().await?;
+        if let Some(e) = error_in_ok_body("API Error", status, &json) {
+            return Err(e);
+        }
         let usage = parse_usage(&json);
 
         let finish_reason = json["choices"][0]["finish_reason"]
@@ -1221,7 +1259,7 @@ impl OpenAiClient {
 
         let url = format!("{}/responses", self.base_url);
         let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req).await?;
+        let resp = self.send_with_retry(req, "Responses API Error").await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -1230,6 +1268,9 @@ impl OpenAiClient {
         }
 
         let json: serde_json::Value = resp.json().await?;
+        if let Some(e) = error_in_ok_body("Responses API Error", status, &json) {
+            return Err(e);
+        }
         let usage = parse_usage(&json);
 
         if json["status"].as_str() == Some("incomplete") {
@@ -1299,7 +1340,7 @@ impl OpenAiClient {
 
         let url = format!("{}/chat/completions", self.base_url);
         let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req).await?;
+        let resp = self.send_with_retry(req, "API Error").await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -1308,6 +1349,9 @@ impl OpenAiClient {
         }
 
         let json: serde_json::Value = resp.json().await?;
+        if let Some(e) = error_in_ok_body("API Error", status, &json) {
+            return Err(e);
+        }
         parse_chat_response(&json)
     }
 
@@ -3243,6 +3287,72 @@ mod tests {
         );
     }
 
+    /// #761: a spent budget or quota can arrive as a 429 (OpenAI's
+    /// `insufficient_quota`). Retrying it with backoff only delays the same
+    /// answer, so the body is read before a retry and a non-transient kind
+    /// returns at once.
+    #[tokio::test]
+    async fn a_spent_quota_on_429_is_not_retried() {
+        use quorum::llm_error::{LlmCallError, LlmErrorKind};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(429).set_body_string(
+                r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota"}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri());
+        let e = client
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("a spent quota is an error");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::ProviderBudget, Some(429)),
+            "{e:#}"
+        );
+        let hits = server.received_requests().await.unwrap().len();
+        assert_eq!(hits, 1, "a spent quota must not be retried");
+    }
+
+    /// #761: some gateways answer HTTP 200 with an `error` object instead of
+    /// a completion. That used to surface as "Unexpected API response
+    /// structure" (`other`); the error object is classified like any other.
+    #[tokio::test]
+    async fn an_error_object_in_a_200_answer_is_classified() {
+        use quorum::llm_error::{LlmCallError, LlmErrorKind};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"error":{"message":"Budget has been exceeded! Current cost: 100.02, Max budget: 100.0","type":"budget_exceeded","param":null,"code":"400"}}"#,
+            ))
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri());
+        let e = client
+            .chat_completion("gpt-5.4", "p", "s")
+            .await
+            .expect_err("an error object is not a completion");
+        let call = e
+            .downcast_ref::<LlmCallError>()
+            .unwrap_or_else(|| panic!("untyped: {e:#}"));
+        assert_eq!(
+            (call.kind, call.status),
+            (LlmErrorKind::ProviderBudget, Some(200)),
+            "{e:#}"
+        );
+        assert!(call.message.contains("Budget has been exceeded"), "{e:#}");
+    }
+
     /// #761: a call that got no answer at all is typed too, so the skill
     /// audit can tell a refused connection (network) from a client timeout,
     /// and neither from a provider's refusal.
@@ -3268,7 +3378,7 @@ mod tests {
             .unwrap_or_else(|| panic!("untyped transport error: {e:#}"));
         assert_eq!(
             (call.kind, call.status),
-            (LlmErrorKind::Network, None),
+            (LlmErrorKind::NetworkError, None),
             "{e:#}"
         );
 
@@ -3293,7 +3403,7 @@ mod tests {
             .unwrap_or_else(|| panic!("untyped transport error: {e:#}"));
         assert_eq!(
             (call.kind, call.status),
-            (LlmErrorKind::Timeout, None),
+            (LlmErrorKind::ModelTimeout, None),
             "{e:#}"
         );
     }
