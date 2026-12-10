@@ -243,28 +243,15 @@ impl QuorumHandler {
         // "no match"; both used to record the verdict unlinked, silently.
         let (finding_id, attribution) = match self.feedback_store.path().parent() {
             None => (params.finding_id.clone(), None),
-            Some(home) => {
-                let handle = crate::storage::initialize(home).map_err(|e| {
-                    format!(
-                        "cannot open the review log in {}: {e:#}; the verdict was not recorded",
-                        home.display()
+            Some(home) => crate::review_log::ReviewLog::open_for_feedback(home)
+                .and_then(|log| {
+                    log.link_verdict(
+                        params.finding_id.clone(),
+                        &params.file_path,
+                        &params.finding,
                     )
-                })?;
-                let log = crate::review_log::ReviewLog::with_storage(handle);
-                let fid = match params.finding_id.clone() {
-                    Some(fid) => Some(fid),
-                    None => log
-                        .resolve_finding_id(&params.file_path, &params.finding)
-                        .map_err(|e| {
-                            format!(
-                                "the finding id lookup in the review log failed: {e:#}; \
-                                 the verdict was not recorded (pass findingId to link it explicitly)"
-                            )
-                        })?,
-                };
-                let attr = fid.as_deref().and_then(|f| log.attribution_for(f));
-                (fid, attr)
-            }
+                })
+                .map_err(|e| format!("{e:#}; the verdict was not recorded"))?,
         };
         let attribution = attribution.unwrap_or_default();
         let entry = FeedbackEntry {
@@ -1560,6 +1547,43 @@ mod tests {
         assert_eq!(row.skill_name.as_deref(), Some("security"));
         assert_eq!(row.in_diff, Some(false));
         assert_eq!(row.finding_category, "security");
+    }
+
+    /// #758: a review log that cannot be read fails the MCP feedback tool,
+    /// as it fails `quorum feedback`. It used to record the verdict unlinked.
+    #[test]
+    fn feedback_tool_errors_when_the_review_log_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(crate::storage::initialize(dir.path()).unwrap());
+        // A schema written by a later quorum: `initialize` refuses it.
+        rusqlite::Connection::open(dir.path().join("quorum.db"))
+            .unwrap()
+            .pragma_update(None, "user_version", 9999)
+            .unwrap();
+
+        let handler = QuorumHandler {
+            config: Config {
+                base_url: "https://example.com".into(),
+                api_key: None,
+                model: "test".into(),
+            },
+            feedback_store: FeedbackStore::new(dir.path().join("feedback.jsonl")),
+            llm_reviewer: None,
+            parse_cache: Arc::new(ParseCache::new(10)),
+        };
+        let params: FeedbackTool = serde_json::from_value(serde_json::json!({
+            "filePath": "src/a.rs",
+            "finding": "Unchecked unwrap on parse result",
+            "verdict": "tp",
+            "reason": "real"
+        }))
+        .unwrap();
+
+        let err = handler
+            .handle_feedback(params)
+            .expect_err("an unreadable review log must fail the tool");
+        assert!(err.contains("cannot open the review log"), "got: {err}");
+        assert!(handler.feedback_store.load_all().unwrap().is_empty());
     }
 
     #[test]

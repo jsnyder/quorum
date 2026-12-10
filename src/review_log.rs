@@ -641,16 +641,59 @@ impl ReviewLog {
 
     // ── Finding-ID resolution ──────────────────────────────────────────
 
+    /// Open the review log in `quorum_home` to link a verdict against it.
+    ///
+    /// The one way `quorum feedback`, its `--from-agent` branch and the MCP
+    /// `feedback` tool open the log (#758), so they fail the same way.
+    pub fn open_for_feedback(quorum_home: &Path) -> anyhow::Result<Self> {
+        crate::storage::initialize(quorum_home)
+            .map(Self::with_storage)
+            .with_context(|| format!("cannot open the review log in {}", quorum_home.display()))
+    }
+
+    /// The finding id and attribution a verdict on `finding_title` in
+    /// `file_path` links to. `finding_id`, when given, wins over the lookup.
+    ///
+    /// `Ok((None, None))` is "no match". A lookup or attribution read that
+    /// fails is `Err` (#758); both used to read as "nothing found", so the
+    /// verdict was recorded unlinked, or linked without model and category.
+    pub fn link_verdict(
+        &self,
+        finding_id: Option<String>,
+        file_path: &str,
+        finding_title: &str,
+    ) -> anyhow::Result<(Option<String>, Option<FindingAttribution>)> {
+        let fid = match finding_id {
+            Some(fid) => Some(fid),
+            None => self
+                .resolve_finding_id(file_path, finding_title)
+                .context("the finding id lookup in the review log failed")?,
+        };
+        let attribution = match fid.as_deref() {
+            Some(f) => self.attribution_for(f).with_context(|| {
+                format!("reading the attribution of finding {f} from the review log failed")
+            })?,
+            None => None,
+        };
+        Ok((fid, attribution))
+    }
+
     /// Everything the log recorded about a finding, so `quorum feedback` can
     /// attribute a verdict without flags nobody passes. Empty strings
     /// (legacy rows) read as `None`.
-    pub fn attribution_for(&self, finding_id: &str) -> Option<FindingAttribution> {
+    ///
+    /// `Ok(None)` means the log has no row for `finding_id`. A database error
+    /// or a row that does not decode is `Err` (#758).
+    pub fn attribution_for(&self, finding_id: &str) -> anyhow::Result<Option<FindingAttribution>> {
+        use rusqlite::OptionalExtension;
         let Backend::Sqlite(handle) = &self.backend else {
-            return None;
+            return Ok(None);
         };
-        let conn = handle.lock().ok()?;
+        let conn = handle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("review log connection lock is poisoned"))?;
         let non_empty = |s: String| if s.is_empty() { None } else { Some(s) };
-        conn.query_row(
+        let attribution = conn.query_row(
             "SELECT rfi.rule_id, rfi.model, rfi.in_diff, rfi.skill_name, rfi.skill_version, rfi.manifest_sha256, rfi.category
              FROM review_finding_ids rfi
              JOIN reviews r ON r.run_id = rfi.run_id
@@ -670,7 +713,8 @@ impl ReviewLog {
                 })
             },
         )
-        .ok()
+        .optional()?;
+        Ok(attribution)
     }
 
     /// The finding id a verdict on `finding_title` in `file_path` refers to.
@@ -2045,7 +2089,7 @@ mod tests {
         ];
         log.record_with_meta(&entry, &meta).unwrap();
 
-        let a = log.attribution_for("F-skill").expect("recorded");
+        let a = log.attribution_for("F-skill").unwrap().expect("recorded");
         assert_eq!(a.model.as_deref(), Some("gpt-5.6"));
         assert_eq!(a.in_diff, Some(true));
         assert_eq!(a.skill_name.as_deref(), Some("correctness"));
@@ -2053,7 +2097,7 @@ mod tests {
         assert_eq!(a.manifest_sha256.as_deref(), Some("abc"));
         assert_eq!(a.category.as_deref(), Some("correctness"));
 
-        let l = log.attribution_for("F-legacy").expect("recorded");
+        let l = log.attribution_for("F-legacy").unwrap().expect("recorded");
         assert_eq!(l.in_diff, None);
         assert_eq!(l.skill_name, None);
         assert_eq!(l.category, None);
@@ -2061,7 +2105,7 @@ mod tests {
             l.model, None,
             "a row without a producing model gets none, whatever the review ran"
         );
-        assert!(log.attribution_for("nope").is_none());
+        assert!(log.attribution_for("nope").unwrap().is_none());
     }
 
     fn test_review_record(run_id: &str) -> ReviewRecord {

@@ -147,3 +147,31 @@ fn backfill_linkage_stops_with_exit_3_when_a_lookup_fails() {
         "a failed backfill must not rewrite feedback.jsonl"
     );
 }
+
+/// #758 review round: the id resolves, but reading what produced the
+/// finding fails. `attribution_for` turned that into "no attribution", so the
+/// verdict was linked with model and category silently missing.
+#[test]
+fn an_attribution_row_that_does_not_decode_fails_feedback_with_exit_3() {
+    let (home, run_id) = seeded_home();
+    // finding_id and title decode; model is a BLOB, which is not a String.
+    Connection::open(home.path().join("quorum.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO review_finding_ids (run_id, finding_id, title, file_path, model)
+             VALUES (?1, 'F1', 'SQL injection risk', 'src/auth.rs', X'00FF')",
+            [&run_id],
+        )
+        .unwrap();
+
+    let out = feedback(home.path(), "SQL injection risk");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(stderr.contains("attribution"), "stderr:\n{stderr}");
+    assert_eq!(
+        feedback_rows(home.path()),
+        0,
+        "no verdict may be recorded without its attribution"
+    );
+}
