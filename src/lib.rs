@@ -98,6 +98,10 @@ pub mod threshold_config;
 // Learned model for composite calibrator scoring.
 pub mod calibrator_model;
 
+// Loading/saving the calibrator state files: NotFound is absent, anything
+// else is an error (#757); writes are atomic.
+pub mod calibrator_files;
+
 // L2-regularized logistic regression (pure Rust, no external deps).
 pub mod decision_evidence;
 pub mod logistic;

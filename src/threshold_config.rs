@@ -4,7 +4,9 @@
 //! `~/.quorum/calibrator_thresholds.toml`. The calibrator reads this
 //! at startup and falls back to legacy behavior when no file exists.
 
+use crate::calibrator_files::StateFileError;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 /// A single path's computed threshold (suppress or boost).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,8 +34,12 @@ pub struct ThresholdConfig {
 
 impl ThresholdConfig {
     /// Serialize to a TOML string.
-    pub fn to_toml(&self) -> String {
-        toml::to_string_pretty(self).unwrap_or_default()
+    ///
+    /// # Errors
+    ///
+    /// [`StateFileError::Serialize`]; never an empty string (#757).
+    pub fn to_toml(&self) -> Result<String, StateFileError> {
+        crate::calibrator_files::to_toml_string("calibrator thresholds", self)
     }
 
     /// Deserialize from a TOML string.
@@ -46,62 +52,73 @@ impl ThresholdConfig {
         toml::from_str(s)
     }
 
-    /// Load from a file path. Returns `None` if the file does not exist or
-    /// is malformed (logs a warning on malformed content).
-    pub fn load_from(path: &str) -> Option<Self> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(e) => {
-                tracing::warn!(path, error = %e, "failed to read calibrator_thresholds.toml");
-                return None;
-            }
+    /// Load from a file path. A missing file is `Ok(None)` (legacy
+    /// behaviour, no data-driven thresholds). A read error, a file that does
+    /// not parse, or out-of-range values are errors, never "no thresholds"
+    /// (#757).
+    ///
+    /// # Errors
+    ///
+    /// [`StateFileError::Read`], [`StateFileError::Parse`] or
+    /// [`StateFileError::Invalid`], naming `path`.
+    pub fn load_from(path: &Path) -> Result<Option<Self>, StateFileError> {
+        let Some(content) = crate::calibrator_files::read_optional(path)? else {
+            return Ok(None);
         };
-        match Self::from_toml(&content) {
-            Ok(config) => config.validate(),
-            Err(e) => {
-                tracing::warn!(
-                    path,
-                    error = %e,
-                    "malformed calibrator_thresholds.toml, using defaults"
-                );
-                None
-            }
-        }
+        let config = Self::from_toml(&content).map_err(|source| StateFileError::Parse {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        config
+            .validate()
+            .map_err(|reason| StateFileError::Invalid {
+                path: path.to_path_buf(),
+                reason,
+            })?;
+        Ok(Some(config))
     }
 
-    fn validate(self) -> Option<Self> {
-        let valid = |p: &PathThreshold, composite: bool| {
-            p.precision_target.is_finite()
-                && p.threshold.is_finite()
-                && (0.0..=1.0).contains(&p.precision_target)
-                && (composite || (0.0..=1.0).contains(&p.threshold))
+    /// Check the thresholds are usable: finite, precision targets in [0, 1],
+    /// unit-range thresholds unless `composite_model`, and suppress below
+    /// boost.
+    ///
+    /// # Errors
+    ///
+    /// A description of the first violated constraint.
+    pub fn validate(&self) -> Result<(), String> {
+        let check = |name: &str, p: &PathThreshold| {
+            if !p.precision_target.is_finite() || !(0.0..=1.0).contains(&p.precision_target) {
+                return Err(format!(
+                    "{name}.precision_target {} is not in [0, 1]",
+                    p.precision_target
+                ));
+            }
+            if !p.threshold.is_finite() {
+                return Err(format!("{name}.threshold {} is not finite", p.threshold));
+            }
+            if !self.composite_model && !(0.0..=1.0).contains(&p.threshold) {
+                return Err(format!(
+                    "{name}.threshold {} is not in [0, 1] (composite_model = false)",
+                    p.threshold
+                ));
+            }
+            Ok(())
         };
-        if self
-            .suppress
-            .as_ref()
-            .is_some_and(|p| !valid(p, self.composite_model))
-            || self
-                .boost
-                .as_ref()
-                .is_some_and(|p| !valid(p, self.composite_model))
-        {
-            tracing::warn!(
-                "calibrator_thresholds.toml contains out-of-range values, using defaults"
-            );
-            return None;
+        if let Some(p) = &self.suppress {
+            check("suppress", p)?;
+        }
+        if let Some(p) = &self.boost {
+            check("boost", p)?;
         }
         if let (Some(s), Some(b)) = (&self.suppress, &self.boost)
             && s.threshold >= b.threshold
         {
-            tracing::warn!(
-                suppress = s.threshold,
-                boost = b.threshold,
-                "calibrator_thresholds.toml: suppress >= boost, using defaults"
-            );
-            return None;
+            return Err(format!(
+                "suppress.threshold {} is not below boost.threshold {}",
+                s.threshold, b.threshold
+            ));
         }
-        Some(self)
+        Ok(())
     }
 }
 
@@ -122,7 +139,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let toml_str = config.to_toml();
+        let toml_str = config.to_toml().unwrap();
         let parsed = ThresholdConfig::from_toml(&toml_str).unwrap();
         assert!((parsed.suppress.unwrap().threshold - 0.78).abs() < 1e-9);
         assert!((parsed.boost.unwrap().threshold - 0.42).abs() < 1e-9);
@@ -144,8 +161,25 @@ mod tests {
 
     #[test]
     fn read_from_missing_file_returns_none() {
-        let result = ThresholdConfig::load_from("/nonexistent/path/thresholds.toml");
-        assert!(result.is_none());
+        let result = ThresholdConfig::load_from(Path::new("/nonexistent/path/thresholds.toml"));
+        assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn load_from_out_of_range_values_is_an_error_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrator_thresholds.toml");
+        std::fs::write(
+            &path,
+            "[suppress]\nprecision_target = 0.95\nthreshold = 1.5\n",
+        )
+        .unwrap();
+        let err = ThresholdConfig::load_from(&path).unwrap_err();
+        assert!(matches!(err, StateFileError::Invalid { .. }), "{err}");
+        assert!(
+            err.to_string().contains("calibrator_thresholds.toml"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -158,7 +192,7 @@ mod tests {
             boost: None,
             ..Default::default()
         };
-        assert!(config.validate().is_none());
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -174,7 +208,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(config.validate().is_none());
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -190,7 +224,7 @@ mod tests {
             }),
             composite_model: false,
         };
-        assert!(config.validate().is_some());
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -206,7 +240,7 @@ mod tests {
             }),
             composite_model: true,
         };
-        assert!(config.validate().is_some());
+        assert!(config.validate().is_ok());
     }
 
     #[test]
@@ -222,7 +256,7 @@ mod tests {
             }),
             composite_model: true,
         };
-        assert!(config.validate().is_none());
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -235,7 +269,7 @@ mod tests {
             boost: None,
             composite_model: true,
         };
-        assert!(config.validate().is_none());
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -251,7 +285,7 @@ mod tests {
             }),
             composite_model: true,
         };
-        let toml_str = config.to_toml();
+        let toml_str = config.to_toml().unwrap();
         let parsed = ThresholdConfig::from_toml(&toml_str).unwrap();
         assert!(parsed.composite_model);
         assert!((parsed.suppress.unwrap().threshold - (-0.5)).abs() < 1e-9);
