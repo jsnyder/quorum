@@ -313,8 +313,13 @@ fn a_failed_github_post_is_exit_3_even_for_a_clean_review() {
     assert_eq!(posts, 1, "the post was attempted:\n{stderr}");
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("GitHub post failed"), "{stderr}");
+    // The review's own output, not just any JSON: the grouped findings
+    // array (empty for this clean file) must still be written (quorum CI
+    // on #823: `null` or an unrelated object passed the old check).
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("review output is JSON ({e}): {stdout}"));
     assert!(
-        serde_json::from_str::<serde_json::Value>(&stdout).is_ok(),
-        "the review output is still written: {stdout}"
+        parsed.is_array(),
+        "the grouped review output is still written: {stdout}"
     );
 }
