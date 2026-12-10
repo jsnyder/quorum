@@ -1531,6 +1531,27 @@ fn resolve_scope_axes(
 
 /// Every scope's axes must resolve, checked once before any file is
 /// reviewed: a typo should fail the run, not quietly review with fewer axes.
+/// The run's `.quorum/suppress.toml` rules, from the project root of the
+/// first file (not fixed here: #662). Shared by the local and `--daemon`
+/// paths so both settle a file's findings against the same rules (#793).
+fn load_run_suppressions(files: &[std::path::PathBuf]) -> Vec<suppress::SuppressionRule> {
+    let project_root = if let Some(first_file) = files.first() {
+        pipeline::find_project_root(first_file)
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    let suppress_path = project_root.join(".quorum/suppress.toml");
+    let rules = suppress::load_project_suppressions(&suppress_path);
+    if !rules.is_empty() {
+        tracing::debug!(
+            rules = rules.len(),
+            path = %suppress_path.display(),
+            "loaded project suppression rules"
+        );
+    }
+    rules
+}
+
 fn validate_repo_scopes(
     cfg: &review_config::ReviewConfig,
     available: &[crate::skill_manifest::LoadedSkill],
@@ -3502,14 +3523,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         ..Default::default()
     };
 
-    // Load project-level suppressions from target project root
-    let project_root = if let Some(first_file) = opts.files.first() {
-        pipeline::find_project_root(first_file)
-    } else {
-        std::env::current_dir().unwrap_or_default()
-    };
-    let suppress_path = project_root.join(".quorum/suppress.toml");
-    let suppress_rules = suppress::load_project_suppressions(&suppress_path);
+    let suppress_rules = load_run_suppressions(&opts.files);
     // #632: `.quorum/review.toml` -- per-path axes, project notes, and
     // suppressions, found per file. Scopes narrow the default set; an
     // explicit --axes outranks them, and the legacy paths (no resolved
@@ -3543,13 +3557,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 return 3;
             }
         }
-    }
-    if !suppress_rules.is_empty() {
-        tracing::debug!(
-            rules = suppress_rules.len(),
-            path = %suppress_path.display(),
-            "loaded project suppression rules"
-        );
     }
 
     // Arc-wrap shared config for parallel access
@@ -5264,6 +5271,20 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             "Note: --daemon does not send the whole diff (#800): each file is reviewed with its own hunks only. Drop --daemon to include it."
         );
     }
+    // #793: the repository's suppression rules, applied here when the
+    // daemon's findings are settled, as on the local path. Loaded client
+    // side: this process has the repository, the daemon may not. A
+    // review.toml that does not load stops the run before any request, as
+    // it does locally. Scopes are not applied (the daemon picks its own
+    // axes), so the client's skills are not needed; `validate` says so on
+    // stderr when the config has any.
+    let suppress_rules = load_run_suppressions(&opts.files);
+    let repo_scopes = RepoScopes::new(Vec::new(), false);
+    if let Err(e) = repo_scopes.validate(&opts.files) {
+        eprintln!("error: {e}");
+        return 3;
+    }
+    let mut suppressed_count = 0usize;
     // The rescue ranges for hiding out-of-diff findings, as `settle_file_findings`.
     let hide_outside = diff_cfg
         .diff_ranges
@@ -5487,9 +5508,8 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                     }
                     Ok(review) => {
                         // The daemon stamped `in_diff`; findings outside the
-                        // change are hidden here, in the one settle step. The
-                        // daemon path has never applied `.quorum/suppress.toml`
-                        // and still does not (no rules passed).
+                        // change are hidden here, and the repository's
+                        // suppressions applied, in the one settle step.
                         let file_str = file_path.to_string_lossy();
                         let mut settled =
                             file_result_from_findings(review.findings, file_path, &file_str, None);
@@ -5500,8 +5520,12 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                             parser::Language::from_path(file_path),
                             &parse_cache,
                             hide_outside,
-                            &[],
+                            &repo_scopes.suppress_rules_for(file_path, &suppress_rules),
                         );
+                        // `suppressed` also counts suppressed findings that
+                        // were hidden outside the diff; the returned list
+                        // holds only the shown ones (codex on #804).
+                        suppressed_count += settled.suppressed;
                         hidden_out_of_diff += settled.hidden_out_of_diff.len();
                         let findings = settled.findings;
                         let cache_note = if review.cache_hit { " (cached)" } else { "" };
@@ -5599,6 +5623,9 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         eprintln!(
             "{hidden_out_of_diff} outside the diff hidden (run with --show-out-of-diff to see them)"
         );
+    }
+    if suppressed_count > 0 {
+        eprintln!("{suppressed_count} suppressed by the repository's .quorum rules");
     }
 
     if diff_failed {
