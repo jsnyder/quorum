@@ -3779,7 +3779,7 @@ mod tests {
         let err = crate::hydration::parse_unified_diff(short).expect_err("a short hunk");
         assert_eq!(
             (err.line, err.hunk_line, err.file.as_str()),
-            (5, 3, "src/first.rs"),
+            (5, Some(3), "src/first.rs"),
             "{err}"
         );
         let diff = "diff --git a/src/first.rs b/src/first.rs\n\

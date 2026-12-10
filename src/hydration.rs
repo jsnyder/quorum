@@ -1120,11 +1120,18 @@ fn another_unrelated() -> i32 { 99 }
 +    cursor.execute(sql)
 ";
         let err = parse_unified_diff(diff).expect_err("a short hunk is malformed");
-        assert_eq!((err.line, err.hunk_line), (7, 3), "{err}");
-        assert_eq!(err.file, "src/auth.py", "{err}");
-        assert!(
-            err.to_string()
-                .contains("5 old-side and 5 new-side line(s) its header declares still missing"),
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str(), err.kind),
+            (
+                7,
+                Some(3),
+                "src/auth.py",
+                crate::diff::MalformedKind::HunkEndsShort {
+                    old_missing: 5,
+                    new_missing: 5,
+                    at_eof: false
+                }
+            ),
             "{err}"
         );
     }
@@ -1150,7 +1157,7 @@ fn another_unrelated() -> i32 { 99 }
         let err = parse_unified_diff(short).expect_err("a short hunk is malformed");
         assert_eq!(
             (err.line, err.hunk_line, err.file.as_str()),
-            (5, 3, "src/main.rs")
+            (5, Some(3), "src/main.rs")
         );
         let diff = "\
 --- a/src/main.rs

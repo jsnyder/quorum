@@ -465,7 +465,7 @@ fn a_malformed_diff_file_is_exit_3_naming_the_line_and_file() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(
-        stderr.contains("malformed diff at line 5:") && stderr.contains("of src/subject.rs)"),
+        stderr.contains("malformed diff at line 5 of src/subject.rs:"),
         "the error must name the line and the file:\n{stderr}"
     );
     assert!(sent.is_empty(), "no model call on a malformed diff");

@@ -7,22 +7,27 @@
 //! never mentioned and the real file lost every later hunk. Both now come
 //! from one [`ParsedDiff`], parsed once.
 //!
-//! A hunk's extent comes from its own header: `@@ -a,b +c,d @@` promises
-//! `b` old-side and `d` new-side lines, and the hunk is over when both are
-//! consumed. Inside it, a body line whose content starts with `-- ` or
-//! `++ ` renders as `--- ` / `+++ ` and is body, not a header; outside it,
-//! `--- ` / `+++ ` are headers whether or not a `diff --git` line precedes
-//! them (plain `diff -u` output has none).
+//! Every hunk goes through one state machine ([`HunkState`]): its `@@`
+//! header opens it with the old-side and new-side line counts it promises
+//! (a zero-count hunk is complete at once), each body line is charged to
+//! its side(s), and it is complete when both counts are used up. Inside a
+//! hunk, a body line whose content starts with `-- ` or `++ ` renders as
+//! `--- ` / `+++ ` and is body, not a header; outside one, `--- ` / `+++ `
+//! are headers whether or not a `diff --git` line precedes them (plain
+//! `diff -u` output has none).
 //!
-//! A hunk whose body disagrees with its header's counts is an error
-//! ([`MalformedDiff`]), never a guess: ending early (EOF, a line that
-//! cannot be body, or a `--- `/`+++ `/`@@` file header) or carrying more
-//! lines of a side than it declared. Guessing is how one file's hunks got
-//! attributed to another.
+//! A diff whose hunks disagree with their headers is an error
+//! ([`MalformedDiff`]), never a guess: a hunk that ends early, a body line
+//! a hunk has no room for, a body line in a file's section with no hunk
+//! open, a header that does not parse. Guessing is how one file's hunks
+//! got attributed to another, and how a change got dropped unannounced.
+//! What may sit between hunks is unchanged: blank lines,
+//! `\ No newline at end of file`, extended header lines (`index`, modes,
+//! renames, `Binary files ... differ`), and a `format-patch` signature.
 
 use std::fmt;
 
-/// `@@ -a,b +c,d @@`, the parts the parser uses. A missing count means 1.
+/// `@@ -a,b +c,d @@`, both sides validated. A missing count means 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HunkHeader {
     /// `b`: old-side lines the hunk carries.
@@ -34,27 +39,38 @@ pub struct HunkHeader {
 }
 
 impl HunkHeader {
-    /// `None` for any line that is not a hunk header.
+    /// `None` for any line that is not exactly `@@ -a[,b] +c[,d] @@`,
+    /// optionally followed by ` <section heading>`, with every number a
+    /// decimal `u32`.
     #[must_use]
     pub fn parse(line: &str) -> Option<Self> {
         let rest = line.strip_prefix("@@ -")?;
         let (old, rest) = rest.split_once(" +")?;
         let (new, tail) = rest.split_once(' ')?;
-        if !tail.starts_with("@@") {
+        let tail = tail.strip_prefix("@@")?;
+        if !(tail.is_empty() || tail.starts_with(' ')) {
             return None;
         }
-        let count = |s: &str| -> Option<u32> {
-            match s.split_once(',') {
-                Some((_, c)) => c.parse().ok(),
-                None => Some(1),
-            }
+        let side = |s: &str| -> Option<(u32, u32)> {
+            let (start, count) = s.split_once(',').unwrap_or((s, "1"));
+            Some((number(start)?, number(count)?))
         };
+        let (_, old_count) = side(old)?;
+        let (new_start, new_count) = side(new)?;
         Some(Self {
-            old_count: count(old)?,
-            new_start: new.split(',').next()?.parse().ok()?,
-            new_count: count(new)?,
+            old_count,
+            new_start,
+            new_count,
         })
     }
+}
+
+/// A decimal `u32` with no sign, as `str::parse` alone would accept `+1`.
+fn number(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 /// One hunk of a [`DiffSection`].
@@ -69,7 +85,8 @@ pub struct Hunk {
 /// One file's section of a diff: its `+++ b/` header and its hunks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffSection {
-    /// The path after `+++ b/`, without a `\t<timestamp>` suffix or `\r`.
+    /// The path after `+++ b/`: unquoted when git C-quoted it, without a
+    /// `\t<timestamp>` suffix or `\r`.
     pub path: String,
     /// The section's header says the diff creates the file (`new file
     /// mode`, or `--- /dev/null`). Not inferred from `@@ -0,0` hunks: with
@@ -93,25 +110,76 @@ impl DiffSection {
     }
 }
 
-/// A diff whose hunk bodies disagree with their headers.
+/// What is wrong with a [`MalformedDiff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MalformedKind {
+    /// The hunk ended (at `line`, or at the end of the diff) with lines its
+    /// header promised still missing.
+    HunkEndsShort {
+        old_missing: u32,
+        new_missing: u32,
+        at_eof: bool,
+    },
+    /// A body line for a side whose count is already used up.
+    HunkOverflows { old_left: u32, new_left: u32 },
+    /// A `+`/`-`/` ` body line in a file's section with no hunk open.
+    LineOutsideHunk,
+    /// An `@@` line in a file's section that is not a hunk header.
+    BadHunkHeader,
+    /// A `--- `/`+++ ` path in git's C quoting that does not unquote.
+    BadQuotedPath,
+}
+
+impl fmt::Display for MalformedKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::HunkEndsShort {
+                old_missing,
+                new_missing,
+                at_eof,
+            } => write!(
+                f,
+                "the {} with {old_missing} old-side and {new_missing} new-side line(s) its hunk header declares still missing",
+                if at_eof { "diff ends" } else { "hunk ends" }
+            ),
+            Self::HunkOverflows { old_left, new_left } => write!(
+                f,
+                "the hunk has more lines than its header declares ({old_left} old-side and {new_left} new-side left)"
+            ),
+            Self::LineOutsideHunk => write!(f, "a body line with no hunk open for it"),
+            Self::BadHunkHeader => {
+                write!(f, "a hunk header that does not parse (`@@ -a,b +c,d @@`)")
+            }
+            Self::BadQuotedPath => write!(f, "a quoted path that does not unquote"),
+        }
+    }
+}
+
+/// A diff whose hunks disagree with their headers, or that cannot be read
+/// as a diff where it claims to be one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MalformedDiff {
-    /// 1-based line of the diff where the disagreement shows.
+    /// 1-based line of the diff where the disagreement shows (one past the
+    /// last line for the end of the diff).
     pub line: usize,
-    /// 1-based line of the hunk's `@@` header.
-    pub hunk_line: usize,
-    /// The file the hunk belongs to, as its headers name it.
+    /// 1-based line of the `@@` header of the hunk concerned, if any.
+    pub hunk_line: Option<usize>,
+    /// The file the line belongs to, as its headers name it.
     pub file: String,
-    pub reason: String,
+    pub kind: MalformedKind,
 }
 
 impl fmt::Display for MalformedDiff {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "malformed diff at line {}: {} (hunk at line {} of {})",
-            self.line, self.reason, self.hunk_line, self.file
-        )
+            "malformed diff at line {} of {}: {}",
+            self.line, self.file, self.kind
+        )?;
+        if let Some(h) = self.hunk_line {
+            write!(f, " (hunk at line {h})")?;
+        }
+        Ok(())
     }
 }
 
@@ -125,37 +193,82 @@ pub struct ParsedDiff {
     pub sections: Vec<DiffSection>,
 }
 
-/// The hunk being read: where it started and what it still owes.
-struct OpenHunk {
-    line: usize,
-    old_left: u32,
-    new_left: u32,
+/// Where the parser is relative to hunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HunkState {
+    /// No hunk since the last boundary or file header.
+    Header,
+    /// Inside the hunk whose `@@` is at `line`, owing these lines.
+    Body {
+        line: usize,
+        old_left: u32,
+        new_left: u32,
+    },
+    /// The hunk whose `@@` is at `line` has all its lines.
+    Complete { line: usize },
+}
+
+impl HunkState {
+    /// The state after a hunk header at `line`: a zero-count hunk has
+    /// nothing to wait for.
+    fn open(line: usize, h: HunkHeader) -> Self {
+        if h.old_count == 0 && h.new_count == 0 {
+            Self::Complete { line }
+        } else {
+            Self::Body {
+                line,
+                old_left: h.old_count,
+                new_left: h.new_count,
+            }
+        }
+    }
+
+    fn hunk_line(self) -> Option<usize> {
+        match self {
+            Self::Header => None,
+            Self::Body { line, .. } | Self::Complete { line } => Some(line),
+        }
+    }
 }
 
 impl ParsedDiff {
     /// Parse `diff`. See the module documentation for what is an error.
     ///
     /// # Errors
-    /// [`MalformedDiff`] when a hunk's body disagrees with its header.
+    /// [`MalformedDiff`] naming the line, the file and what is wrong.
+    #[allow(clippy::too_many_lines)]
     pub fn parse(diff: &str) -> Result<Self, MalformedDiff> {
         let lines: Vec<&str> = diff.lines().collect();
         let mut sections: Vec<DiffSection> = Vec::new();
         // Hunks go to the last section only while it is open.
         let mut open = false;
+        // Inside a file's section (from its `--- `/`+++ ` header to the next
+        // boundary), where a body line needs a hunk to belong to. Before
+        // the first header, a format-patch preamble (commit message,
+        // diffstat) is free text.
+        let mut in_file = false;
         // Set by this section's header lines, settled at its `+++ ` line.
         let mut section_creates = false;
-        // The file the next hunks belong to, for errors: the `+++ ` path, or
-        // the `--- ` path when the new side is `/dev/null`.
+        // The file the lines belong to, for errors: the `+++ ` path, or the
+        // `--- ` path when the new side is `/dev/null`.
         let mut old_name = String::new();
         let mut name = String::from("(no file header)");
-        let mut hunk: Option<OpenHunk> = None;
-        // The `@@` line of the hunk that just completed, until a line that is
-        // neither blank nor `\ No newline at end of file` follows it.
-        let mut finished: Option<usize> = None;
+        let mut state = HunkState::Header;
         for (i, &line) in lines.iter().enumerate() {
             let n = i + 1;
-            if let Some(h) = hunk.as_mut() {
-                let first = line.as_bytes().first().copied();
+            let first = line.as_bytes().first().copied();
+            let fail = |kind: MalformedKind, state: HunkState, name: &str| MalformedDiff {
+                line: n,
+                hunk_line: state.hunk_line(),
+                file: name.to_string(),
+                kind,
+            };
+            if let HunkState::Body {
+                line: hunk_line,
+                old_left,
+                new_left,
+            } = state
+            {
                 // `--- `, `+++ `, `@@`: a file header. No hunk body is
                 // followed by a `@@` line (it is never body), so this is the
                 // next file starting inside a short hunk. Only a hunk that
@@ -166,85 +279,74 @@ impl ParsedDiff {
                     && lines
                         .get(i + 2)
                         .is_some_and(|l| HunkHeader::parse(l).is_some())
-                    && !(h.old_left == 1 && h.new_left == 1);
+                    && !(old_left == 1 && new_left == 1);
                 let is_body = matches!(first, Some(b'-' | b'+' | b' ' | b'\\') | None);
+                if header_triple || !is_body {
+                    return Err(fail(
+                        MalformedKind::HunkEndsShort {
+                            old_missing: old_left,
+                            new_missing: new_left,
+                            at_eof: false,
+                        },
+                        state,
+                        &name,
+                    ));
+                }
                 let (old, new) = match first {
                     Some(b'-') => (1, 0),
                     Some(b'+') => (0, 1),
                     Some(b'\\') => (0, 0),
                     _ => (1, 1),
                 };
-                let reason = if header_triple || !is_body {
-                    Some(format!(
-                        "the hunk ends with {} old-side and {} new-side line(s) its header declares still missing",
-                        h.old_left, h.new_left
-                    ))
-                } else if old > h.old_left || new > h.new_left {
-                    Some(format!(
-                        "the hunk has more lines than its header declares ({} old-side and {} new-side left)",
-                        h.old_left, h.new_left
-                    ))
-                } else {
-                    None
-                };
-                if let Some(reason) = reason {
-                    return Err(MalformedDiff {
-                        line: n,
-                        hunk_line: h.line,
-                        file: name,
-                        reason,
-                    });
+                if old > old_left || new > new_left {
+                    return Err(fail(
+                        MalformedKind::HunkOverflows { old_left, new_left },
+                        state,
+                        &name,
+                    ));
                 }
-                h.old_left -= old;
-                h.new_left -= new;
                 if open && let Some(last) = sections.last_mut().and_then(|s| s.hunks.last_mut()) {
                     last.lines.push(line.to_string());
                 }
-                if h.old_left == 0 && h.new_left == 0 {
-                    finished = Some(h.line);
-                    hunk = None;
-                }
+                state = if old_left == old && new_left == new {
+                    HunkState::Complete { line: hunk_line }
+                } else {
+                    HunkState::Body {
+                        line: hunk_line,
+                        old_left: old_left - old,
+                        new_left: new_left - new,
+                    }
+                };
                 continue;
             }
-            if let Some(hunk_line) = finished {
-                // Right after a complete hunk (blank lines and `\ No newline`
-                // aside), a body line is one the header has no room for:
-                // dropping it would drop a change unannounced. `--- `/`+++ `
-                // are the next file's headers; `-- ` is a format-patch
-                // signature.
-                let surplus = matches!(line.as_bytes().first(), Some(b'-' | b'+' | b' '))
-                    && !line.starts_with("--- ")
-                    && !line.starts_with("+++ ")
-                    && line != "-- ";
-                if surplus {
-                    return Err(MalformedDiff {
-                        line: n,
-                        hunk_line,
-                        file: name,
-                        reason: "a body line after the hunk's header counts are used up"
-                            .to_string(),
-                    });
-                }
-                if !line.is_empty() && !line.starts_with('\\') {
-                    finished = None;
-                }
-            }
+            // Between hunks: headers, boundaries and the allowed tolerances.
             if line.starts_with("diff --git ") {
                 open = false;
+                in_file = false;
                 section_creates = false;
+                state = HunkState::Header;
             } else if line.starts_with("new file mode ") {
                 section_creates = true;
             } else if let Some(header) = line.strip_prefix("--- ") {
+                let Some(path) = header_path(header) else {
+                    return Err(fail(MalformedKind::BadQuotedPath, state, &name));
+                };
                 open = false;
-                section_creates |= header_path(header) == "/dev/null";
-                old_name = strip_side(header_path(header), "a/").to_string();
+                in_file = true;
+                state = HunkState::Header;
+                section_creates |= path == "/dev/null";
+                old_name = strip_side(&path, "a/").to_string();
             } else if let Some(header) = line.strip_prefix("+++ ") {
+                let Some(path) = header_path(header) else {
+                    return Err(fail(MalformedKind::BadQuotedPath, state, &name));
+                };
                 open = false;
-                let path = header_path(header);
+                in_file = true;
+                state = HunkState::Header;
                 name = if path == "/dev/null" {
                     old_name.clone()
                 } else {
-                    strip_side(path, "b/").to_string()
+                    strip_side(&path, "b/").to_string()
                 };
                 if let Some(path) = path.strip_prefix("b/") {
                     sections.push(DiffSection {
@@ -256,44 +358,47 @@ impl ParsedDiff {
                 }
                 section_creates = false;
             } else if let Some(header) = HunkHeader::parse(line) {
-                if header.old_count > 0 || header.new_count > 0 {
-                    hunk = Some(OpenHunk {
-                        line: n,
-                        old_left: header.old_count,
-                        new_left: header.new_count,
-                    });
-                }
+                state = HunkState::open(n, header);
                 if open && let Some(section) = sections.last_mut() {
                     section.hunks.push(Hunk {
                         header,
                         lines: vec![line.to_string()],
                     });
                 }
-            } else if open && line.starts_with("@@") {
+            } else if in_file && line == "-- " {
+                // A format-patch signature: what follows is not the diff.
+                open = false;
+                in_file = false;
+                state = HunkState::Header;
+            } else if in_file && line.starts_with("@@") {
                 // Skipping it would skip its body with it, unannounced.
-                return Err(MalformedDiff {
-                    line: n,
-                    hunk_line: n,
-                    file: name,
-                    reason: "a hunk header that does not parse (`@@ -a,b +c,d @@`)".to_string(),
-                });
-            } else if line.starts_with('\\')
-                && open
-                && let Some(last) = sections.last_mut().and_then(|s| s.hunks.last_mut())
-            {
+                return Err(fail(MalformedKind::BadHunkHeader, state, &name));
+            } else if in_file && matches!(first, Some(b'-' | b'+' | b' ')) {
+                // No hunk is open for it: dropping it would drop a change.
+                return Err(fail(MalformedKind::LineOutsideHunk, state, &name));
+            } else if first == Some(b'\\') {
                 // `\ No newline at end of file` after a hunk's last line.
-                last.lines.push(line.to_string());
+                if matches!(state, HunkState::Complete { .. })
+                    && open
+                    && let Some(last) = sections.last_mut().and_then(|s| s.hunks.last_mut())
+                {
+                    last.lines.push(line.to_string());
+                }
             }
         }
-        if let Some(h) = hunk {
+        if let HunkState::Body {
+            old_left, new_left, ..
+        } = state
+        {
             return Err(MalformedDiff {
                 line: lines.len() + 1,
-                hunk_line: h.line,
+                hunk_line: state.hunk_line(),
                 file: name,
-                reason: format!(
-                    "the diff ends with {} old-side and {} new-side line(s) the hunk's header declares still missing",
-                    h.old_left, h.new_left
-                ),
+                kind: MalformedKind::HunkEndsShort {
+                    old_missing: old_left,
+                    new_missing: new_left,
+                    at_eof: true,
+                },
             });
         }
         Ok(Self { sections })
@@ -311,11 +416,59 @@ impl ParsedDiff {
     }
 }
 
-/// A `--- `/`+++ ` header's path: `diff -u` appends `\t<timestamp>`, and a
-/// CRLF patch can leave a `\r`.
-fn header_path(header: &str) -> &str {
+/// A `--- `/`+++ ` header's path. Git C-quotes a path holding a control
+/// character, `"`, `\` or a non-ASCII byte (`"b/caf\303\251.rs"`); that is
+/// unquoted, and `None` when the quoting is broken. Otherwise `diff -u`
+/// appends `\t<timestamp>` (git appends a bare `\t` to a path with a
+/// space), and a CRLF patch can leave a `\r`; both go.
+fn header_path(header: &str) -> Option<String> {
     let header = header.trim_end_matches('\r');
-    header.split('\t').next().unwrap_or(header)
+    if let Some(quoted) = header.strip_prefix('"') {
+        return unquote_c(quoted);
+    }
+    Some(header.split('\t').next().unwrap_or(header).to_string())
+}
+
+/// The body of a git C-quoted string after its opening `"`, up to the
+/// closing one: `\ooo` octal bytes (UTF-8 once collected), `\t`, `\n`,
+/// `\"`, `\\` and the other C escapes. `None` for an unterminated string,
+/// an unknown escape or bytes that are not UTF-8.
+fn unquote_c(s: &str) -> Option<String> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut bytes = s.bytes();
+    loop {
+        match bytes.next()? {
+            b'"' => break,
+            b'\\' => {
+                let b = match bytes.next()? {
+                    d @ b'0'..=b'3' => {
+                        let mut v = u32::from(d - b'0');
+                        for _ in 0..2 {
+                            let d = bytes.next()?;
+                            if !(b'0'..=b'7').contains(&d) {
+                                return None;
+                            }
+                            v = v * 8 + u32::from(d - b'0');
+                        }
+                        u8::try_from(v).ok()?
+                    }
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    _ => return None,
+                };
+                out.push(b);
+            }
+            b => out.push(b),
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn strip_side<'a>(path: &'a str, side: &str) -> &'a str {
@@ -353,7 +506,11 @@ mod tests {
         assert_eq!(HunkHeader::parse("@@ -1 +1 fn x() @@"), None);
         let err = ParsedDiff::parse("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1\n-a\n+b\n")
             .expect_err("an unclosed header is malformed");
-        assert_eq!((err.line, err.file.as_str()), (3, "x.rs"), "{err}");
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str(), err.kind),
+            (3, None, "x.rs", MalformedKind::BadHunkHeader),
+            "{err}"
+        );
     }
 
     /// Codex on #785: once a hunk's counts were used up the parser forgot
@@ -368,8 +525,8 @@ mod tests {
             let diff = format!("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new\n{gap}{surplus}\n");
             let err = ParsedDiff::parse(&diff).expect_err(&diff);
             assert_eq!(
-                (err.line, err.hunk_line, err.file.as_str()),
-                (line, 3, "x.rs"),
+                (err.line, err.hunk_line, err.file.as_str(), err.kind),
+                (line, Some(3), "x.rs", MalformedKind::LineOutsideHunk),
                 "{err}"
             );
         }
@@ -478,36 +635,114 @@ mod tests {
     #[test]
     fn a_body_that_disagrees_with_its_header_is_an_error() {
         let head = "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n";
+        let short = |at_eof| MalformedKind::HunkEndsShort {
+            old_missing: 1,
+            new_missing: 2,
+            at_eof,
+        };
         let cases = [
-            (
-                head.to_string(),
-                5,
-                "the diff ends with 1 old-side and 2 new-side",
-            ),
-            (
-                format!("{head}diff --git a/y b/y\n"),
-                5,
-                "the hunk ends with 1 old-side and 2 new-side",
-            ),
+            (head.to_string(), 5, short(true)),
+            (format!("{head}diff --git a/y b/y\n"), 5, short(false)),
             (
                 format!("{head}--- a/y.rs\n+++ b/y.rs\n@@ -1 +1 @@\n-p\n+q\n"),
                 5,
-                "the hunk ends with 1 old-side and 2 new-side",
+                short(false),
             ),
             (
                 format!("{head}-b\n-c\n"),
                 6,
-                "more lines than its header declares (0 old-side and 2 new-side left)",
+                MalformedKind::HunkOverflows {
+                    old_left: 0,
+                    new_left: 2,
+                },
             ),
         ];
-        for (diff, line, reason) in cases {
+        for (diff, line, kind) in cases {
             let err = ParsedDiff::parse(&diff).expect_err(&diff);
             assert_eq!(
-                (err.line, err.hunk_line, err.file.as_str()),
-                (line, 3, "x.rs"),
+                (err.line, err.hunk_line, err.file.as_str(), err.kind),
+                (line, Some(3), "x.rs", kind),
                 "{err}"
             );
-            assert!(err.to_string().contains(reason), "{err}");
+        }
+    }
+
+    /// Codex on #785: a zero-count hunk is complete at its header, so a
+    /// body line after it has no hunk to belong to. It used to parse and
+    /// drop the line.
+    #[test]
+    fn a_body_line_after_a_zero_count_hunk_is_an_error() {
+        let err =
+            ParsedDiff::parse("--- a/x.rs\n+++ b/x.rs\n@@ -1,0 +1,0 @@\n+unaccounted change\n")
+                .expect_err("no hunk is open for the line");
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str(), err.kind),
+            (4, Some(3), "x.rs", MalformedKind::LineOutsideHunk),
+            "{err}"
+        );
+        // A body line before any hunk in a file's section, likewise; a
+        // format-patch preamble before the first header is free text.
+        let err = ParsedDiff::parse("--- a/x.rs\n+++ b/x.rs\n+stray\n").expect_err("stray");
+        assert_eq!(
+            (err.line, err.hunk_line, err.kind),
+            (3, None, MalformedKind::LineOutsideHunk)
+        );
+        let patch = "Subject: [PATCH] x\n\n- a bullet\n---\n x.rs | 2 +-\n\ndiff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n-- \n2.47.0\n";
+        assert_eq!(
+            parse(patch).ranges(),
+            vec![("x.rs".to_string(), vec![(1, 1)])]
+        );
+    }
+
+    /// Quorum on #785: git C-quotes a path holding a non-ASCII byte, a
+    /// tab, `"` or `\`; those sections were dropped (as they were before
+    /// this branch: the old range parser matched `+++ b/` only). A space
+    /// is not quoted; git ends that path with a tab instead.
+    #[test]
+    fn git_quoted_and_spaced_paths_are_read() {
+        let section = |minus: &str, plus: &str| {
+            format!("diff --git x y\n--- {minus}\n+++ {plus}\n@@ -1 +1 @@\n-a\n+b\n")
+        };
+        for (minus, plus, want) in [
+            (r#""a/caf\303\251.rs""#, r#""b/caf\303\251.rs""#, "café.rs"),
+            (r#""a/x\ty.rs""#, r#""b/x\ty.rs""#, "x\ty.rs"),
+            (r#""a/q\"\\.rs""#, r#""b/q\"\\.rs""#, "q\"\\.rs"),
+            ("a/x y.rs\t", "b/x y.rs\t", "x y.rs"),
+        ] {
+            assert_eq!(
+                parse(&section(minus, plus)).ranges(),
+                vec![(want.to_string(), vec![(1, 1)])],
+                "{plus}"
+            );
+        }
+        for broken in [r#""b/unterminated"#, r#""b/bad\q""#, r#""b/\377.rs""#] {
+            let err = ParsedDiff::parse(&section("a/x", broken)).expect_err(broken);
+            assert_eq!(
+                (err.line, err.kind),
+                (3, MalformedKind::BadQuotedPath),
+                "{broken}"
+            );
+        }
+    }
+
+    /// Quorum on #785: both sides of a hunk header are validated, the old
+    /// side's start included.
+    #[test]
+    fn hunk_headers_are_strict_on_both_sides() {
+        for bad in [
+            "@@ -x,1 +1 @@",
+            "@@ -1,y +1 @@",
+            "@@ - +1 @@",
+            "@@ -+1 +1 @@",
+            "@@ -1 +1,z @@",
+            "@@ -1 ++1 @@",
+            "@@ -1 +1 @@@",
+            "@@ -1,2,3 +1 @@",
+        ] {
+            assert_eq!(HunkHeader::parse(bad), None, "{bad}");
+            let err =
+                ParsedDiff::parse(&format!("--- a/x.rs\n+++ b/x.rs\n{bad}\n")).expect_err(bad);
+            assert_eq!(err.kind, MalformedKind::BadHunkHeader, "{bad}");
         }
     }
 
