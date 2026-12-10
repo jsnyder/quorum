@@ -1674,9 +1674,15 @@ fn settle_file_findings(
 fn deep_input<'a>(
     view: Option<&'a quorum::focus::FocusedView>,
     source: &'a str,
-) -> (&'a str, Option<quorum::skill_prompt_defense::ViewMeta>) {
+) -> (&'a str, Option<agent::AgentView<'a>>) {
     match view {
-        Some(v) => (v.text.as_str(), Some(v.into())),
+        Some(v) => (
+            v.code_part(),
+            Some(agent::AgentView {
+                meta: v.into(),
+                change: v.change_part(),
+            }),
+        ),
         None => (source, None),
     }
 }

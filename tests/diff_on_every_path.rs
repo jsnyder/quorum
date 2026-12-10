@@ -404,6 +404,102 @@ fn a_whole_view_over_the_review_cap_is_truncated_and_says_so() {
     }
 }
 
+/// A focused view keeps fewer lines than the file by design; it is not a
+/// truncation. Labelling it one told the model "lines 1-N" for an excerpt
+/// elsewhere in the file, and stamped that range on every finding's
+/// `based_on_excerpt` (Codex on #787).
+#[test]
+fn a_focused_view_is_not_labelled_a_truncation() {
+    let (_dir, subject_path, diff_path) = project();
+    let home = tempfile::tempdir().unwrap();
+    let (out, prompts) = review(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--ensemble".as_ref(),
+            "--model".as_ref(),
+            "model-a".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!prompts.is_empty(), "the binary must have called the LLM");
+    for prompt in &prompts {
+        assert!(prompt.contains("\"kind\":\"focused\""), "{prompt}");
+        assert!(
+            !prompt.contains("<truncation_notice>"),
+            "a focused view is not a truncation:\n{prompt}"
+        );
+    }
+    assert!(
+        stdout.contains("unwrap() on a fallible parse can panic"),
+        "the model finding must be shown, or the next check proves nothing:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("based_on_excerpt"),
+        "no finding may claim an excerpt range for a focused view:\n{stdout}"
+    );
+    assert!(!stderr.contains("the diff view is capped"), "{stderr}");
+}
+
+/// `--deep` bounds its code by bytes (100 KB) and used to cut the tail,
+/// which is where the view's hunks are: a large view lost the whole diff
+/// while the request still said `diff_follows`. The change is reserved;
+/// the code before it is cut, and the cut is stated (Codex on #787).
+#[test]
+fn deep_keeps_the_diff_when_a_large_view_is_cut() {
+    let (dir, _subject, diff_path) = project();
+    let big = dir.path().join("src").join("big.rs");
+    let mut src = String::from("fn big() {\n");
+    for i in 0..3000 {
+        src.push_str(&format!(
+            "    let _pad_{i} = {i}; // padding padding padding\n"
+        ));
+    }
+    src.push_str("    let tail = 2;\n}\n");
+    std::fs::write(&big, &src).unwrap();
+    assert!(src.len() > 100_000, "the view must exceed --deep's budget");
+    let tail_line = src.lines().count() - 1;
+    std::fs::write(
+        &diff_path,
+        format!(
+            "diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -{tail_line},2 +{tail_line},2 @@\n-    let tail = 1;\n+    let tail = 2;\n }}\n"
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, prompts) = review(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--deep".as_ref(),
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            big.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(prompts.len(), 1, "{stderr}");
+    let prompt = &prompts[0];
+    assert!(
+        prompt.contains("\"kind\":\"whole\""),
+        "one function spanning the file is a whole view:\n{stderr}"
+    );
+    assert!(
+        prompt.contains(DIFF_HEADER) && prompt.contains("-    let tail = 1;"),
+        "the hunks must survive the byte budget:\n{}",
+        &prompt[prompt.len().saturating_sub(2000)..]
+    );
+    assert!(
+        prompt.contains("truncated"),
+        "the cut must be stated:\n{}",
+        &prompt[prompt.len().saturating_sub(2000)..]
+    );
+}
+
 /// The daemon has no diff path: it reviews whole files and never sees the
 /// patch. `--daemon --diff-file` used to accept the flag and ignore it.
 #[test]

@@ -991,7 +991,10 @@ pub async fn review_file(
                     warn_if_hunks_missing(&view, &file_str);
                     // A whole view over the cap shows its first lines and
                     // the whole change; the model and the user are told.
-                    let notice = (view.kept_lines < view.total_lines).then(|| {
+                    // Only a capped whole view: a focused view is an
+                    // excerpt by design, stated in its metadata, and
+                    // "lines 1-N" would misplace it (#787).
+                    let notice = view.is_capped().then(|| {
                         eprintln!(
                             "Note: {}: the diff view is capped at {} of {} lines (the review line cap); the change after it is sent in full",
                             redact::for_log(&file_str, 1024),

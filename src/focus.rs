@@ -95,6 +95,29 @@ pub struct FocusedView {
     /// Number of contiguous regions shown.
     pub regions: usize,
     pub kind: ViewKind,
+    /// Byte offset in `text` where the code ends and what changed (hunks,
+    /// new-file note or changed line numbers) begins; `text.len()` when
+    /// nothing follows. A reader with a byte budget cuts the code and
+    /// keeps the change (#787).
+    pub change_start: usize,
+}
+
+impl FocusedView {
+    /// The numbered code, with its omission markers.
+    pub fn code_part(&self) -> &str {
+        &self.text[..self.change_start]
+    }
+
+    /// What follows the code to say what changed.
+    pub fn change_part(&self) -> &str {
+        &self.text[self.change_start..]
+    }
+
+    /// A whole view cut at a line cap. A focused view keeps fewer lines
+    /// than the file by design, which is not a cut (#787).
+    pub fn is_capped(&self) -> bool {
+        !matches!(self.kind, ViewKind::Focused(_)) && self.kept_lines < self.total_lines
+    }
 }
 
 /// Expand each changed range to the function that contains it (or to
@@ -203,6 +226,7 @@ fn focus_source(
             cursor, total
         ));
     }
+    let change_start = text.len();
     push_change_note(&mut text, changed, hunks);
     let note = if hunks.is_some() {
         ChangeNote::Hunks
@@ -217,6 +241,7 @@ fn focus_source(
         total_lines: total,
         regions: ranges.len(),
         kind: ViewKind::Focused(note),
+        change_start,
     })
 }
 
@@ -317,6 +342,7 @@ pub fn whole_view(
     } else {
         number_lines(source)
     };
+    let change_start = text.len();
     let kind = match hunks {
         Some(h) if h.creates_file => {
             text.push_str(NEW_FILE_NOTE);
@@ -337,6 +363,7 @@ pub fn whole_view(
         // An emptied file has no line to show, so no region either.
         regions: usize::from(total > 0),
         kind,
+        change_start,
     })
 }
 
