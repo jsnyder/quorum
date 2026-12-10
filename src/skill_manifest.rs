@@ -1703,14 +1703,13 @@ primary = "prompt"
     #[test]
     fn a_differing_bundled_copy_of_a_built_in_skill_is_an_error() {
         let shipped = include_str!("../skills/testing-antipatterns.toml");
-        assert!(shipped.contains("\ntest_files_only = true\n"));
         let user = tempdir().unwrap();
 
         let stale = tempdir().unwrap();
         write_skill(
             stale.path(),
             "testing-antipatterns.toml",
-            &shipped.replace("\ntest_files_only = true\n", "\n"),
+            &shipped_testing_manifest_with("\ntest_files_only = true\n", "\n"),
         );
         let err = load_skills(stale.path(), user.path())
             .expect_err("a differing copy must not replace the built-in")
@@ -1730,6 +1729,36 @@ primary = "prompt"
         assert!(ta.manifest.test_files_only);
     }
 
+    /// The shipped `testing-antipatterns` manifest with one edit. Panics
+    /// unless `from` occurs exactly once, so a reformatted manifest breaks
+    /// the fixture loudly instead of yielding an identical "edited" copy.
+    fn shipped_testing_manifest_with(from: &str, to: &str) -> String {
+        let shipped = include_str!("../skills/testing-antipatterns.toml");
+        assert_eq!(
+            shipped.matches(from).count(),
+            1,
+            "fixture edit {from:?} must match the shipped manifest exactly once"
+        );
+        shipped.replace(from, to)
+    }
+
+    /// #780: no two embedded skills may share an effective calibration
+    /// namespace. The embedded loader claims each in a map, so a duplicate
+    /// would silently hand one skill's verdicts to the other.
+    #[test]
+    fn embedded_skill_namespaces_are_unique() {
+        let mut seen = HashMap::new();
+        for (file, body) in EMBEDDED_SKILLS {
+            let m = parse_embedded(file, body);
+            if let Some(other) = seen.insert(m.effective_namespace().to_owned(), *file) {
+                panic!(
+                    "{file} and {other} share calibration namespace {:?}",
+                    m.effective_namespace()
+                );
+            }
+        }
+    }
+
     /// #780: the stale-copy error's advice must work as stated. A user copy
     /// that keeps the built-in's namespace collides with it (here, as
     /// registered by an identical copy beside the binary); with its own
@@ -1741,7 +1770,7 @@ primary = "prompt"
         write_skill(
             stale.path(),
             "testing-antipatterns.toml",
-            &shipped.replace("\ntest_files_only = true\n", "\n"),
+            &shipped_testing_manifest_with("\ntest_files_only = true\n", "\n"),
         );
         let empty = tempdir().unwrap();
         let advice = load_skills(stale.path(), empty.path())
@@ -1755,7 +1784,8 @@ primary = "prompt"
 
         let beside = tempdir().unwrap();
         write_skill(beside.path(), "testing-antipatterns.toml", shipped);
-        let edited = shipped.replacen("version = \"1.0.0\"", "version = \"9.0.0\"", 1);
+        let edited =
+            shipped_testing_manifest_with("\nversion = \"1.0.0\"\n", "\nversion = \"9.0.0\"\n");
         let same_ns = tempdir().unwrap();
         write_skill(same_ns.path(), "testing-antipatterns.toml", &edited);
         let err = format!(

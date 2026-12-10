@@ -771,6 +771,21 @@ fn shipped_and_stale_testing_manifest() -> (String, String) {
     (shipped, stale)
 }
 
+/// Placing the binary twice in one directory must be refused, never a copy
+/// over the first placement: that is a hard link to the built binary, so
+/// the copy truncates the build itself. A stand-in file plays the binary.
+#[test]
+fn placing_the_binary_twice_in_one_dir_leaves_the_build_intact() {
+    let build = tempfile::tempdir().unwrap();
+    let built = build.path().join("quorum");
+    std::fs::write(&built, "the build").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    support::place_binary(&built, dir.path());
+    let again = std::panic::catch_unwind(|| support::place_binary(&built, dir.path()));
+    assert_eq!(std::fs::read_to_string(&built).unwrap(), "the build");
+    assert!(again.is_err(), "a second placement must be refused");
+}
+
 /// Review a plain (non-test) file off the cassette with `manifest` written
 /// to `skills/testing-antipatterns.toml` beside the binary (`beside_binary`)
 /// or in `$QUORUM_HOME/skills`. Returns the output, the requests sent and

@@ -316,12 +316,24 @@ pub fn with_cassette_status<T>(
 /// A hard link when `dir` is on the same filesystem as the build (cheap: the
 /// debug binary is over 100 MB), else a copy.
 pub fn quorum_relocated(home: &Path, dir: &Path) -> Command {
-    let built = assert_cmd::cargo::cargo_bin("quorum");
-    let placed = dir.join(built.file_name().expect("binary has a file name"));
-    if std::fs::hard_link(&built, &placed).is_err() {
-        std::fs::copy(&built, &placed).expect("copy the quorum binary");
-    }
+    let placed = place_binary(&assert_cmd::cargo::cargo_bin("quorum"), dir);
     isolate(Command::new(placed), home)
+}
+
+/// Put `built` in `dir` under its own name and return the new path. Panics
+/// if something is already there: an earlier placement is a hard link to
+/// `built`, and copying over it would truncate the build itself.
+pub fn place_binary(built: &Path, dir: &Path) -> std::path::PathBuf {
+    let placed = dir.join(built.file_name().expect("binary has a file name"));
+    assert!(
+        std::fs::symlink_metadata(&placed).is_err(),
+        "{} already exists; relocate into a fresh directory",
+        placed.display()
+    );
+    if std::fs::hard_link(built, &placed).is_err() {
+        std::fs::copy(built, &placed).expect("copy the quorum binary");
+    }
+    placed
 }
 
 /// [`with_cassette_status`] for a command built by another helper here, such
