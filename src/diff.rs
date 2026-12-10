@@ -149,6 +149,9 @@ impl ParsedDiff {
         let mut old_name = String::new();
         let mut name = String::from("(no file header)");
         let mut hunk: Option<OpenHunk> = None;
+        // The `@@` line of the hunk that just completed, until a line that is
+        // neither blank nor `\ No newline at end of file` follows it.
+        let mut finished: Option<usize> = None;
         for (i, &line) in lines.iter().enumerate() {
             let n = i + 1;
             if let Some(h) = hunk.as_mut() {
@@ -198,9 +201,33 @@ impl ParsedDiff {
                     last.lines.push(line.to_string());
                 }
                 if h.old_left == 0 && h.new_left == 0 {
+                    finished = Some(h.line);
                     hunk = None;
                 }
                 continue;
+            }
+            if let Some(hunk_line) = finished {
+                // Right after a complete hunk (blank lines and `\ No newline`
+                // aside), a body line is one the header has no room for:
+                // dropping it would drop a change unannounced. `--- `/`+++ `
+                // are the next file's headers; `-- ` is a format-patch
+                // signature.
+                let surplus = matches!(line.as_bytes().first(), Some(b'-' | b'+' | b' '))
+                    && !line.starts_with("--- ")
+                    && !line.starts_with("+++ ")
+                    && line != "-- ";
+                if surplus {
+                    return Err(MalformedDiff {
+                        line: n,
+                        hunk_line,
+                        file: name,
+                        reason: "a body line after the hunk's header counts are used up"
+                            .to_string(),
+                    });
+                }
+                if !line.is_empty() && !line.starts_with('\\') {
+                    finished = None;
+                }
             }
             if line.starts_with("diff --git ") {
                 open = false;
@@ -327,6 +354,30 @@ mod tests {
         let err = ParsedDiff::parse("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1\n-a\n+b\n")
             .expect_err("an unclosed header is malformed");
         assert_eq!((err.line, err.file.as_str()), (3, "x.rs"), "{err}");
+    }
+
+    /// Codex on #785: once a hunk's counts were used up the parser forgot
+    /// it, so a surplus body line was dropped from the ranges and the hunk
+    /// text without a word. It is a malformed diff. What may follow a
+    /// complete hunk is unchanged: `\ No newline at end of file`, blank
+    /// lines, the next header, and a `format-patch` signature (`-- `).
+    #[test]
+    fn a_body_line_after_a_complete_hunk_is_an_error() {
+        for (surplus, line) in [("+extra", 6), (" ctx", 6), ("-gone", 6), ("+extra", 7)] {
+            let gap = if line == 7 { "\n" } else { "" };
+            let diff = format!("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new\n{gap}{surplus}\n");
+            let err = ParsedDiff::parse(&diff).expect_err(&diff);
+            assert_eq!(
+                (err.line, err.hunk_line, err.file.as_str()),
+                (line, 3, "x.rs"),
+                "{err}"
+            );
+        }
+        let fine = "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n\n-- \n2.47.0\n";
+        assert_eq!(
+            parse(fine).ranges(),
+            vec![("x.rs".to_string(), vec![(1, 1)])]
+        );
     }
 
     /// An empty line inside a hunk is a context line whose leading space a
