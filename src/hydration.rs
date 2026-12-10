@@ -668,53 +668,22 @@ pub fn function_spans(tree: &tree_sitter::Tree, lang: Language) -> Vec<(u32, u32
 
 /// Parse a unified diff to extract changed line ranges per file.
 /// Returns Vec<(file_path, Vec<(start_line, end_line)>)>
-pub fn parse_unified_diff(diff: &str) -> DiffRanges {
-    let mut results = Vec::new();
-    let mut current_file: Option<String> = None;
-    let mut current_ranges: Vec<(u32, u32)> = Vec::new();
-
-    for line in diff.lines() {
-        if let Some(path) = line.strip_prefix("+++ b/") {
-            // Save previous file.
-            //
-            // #562: recorded even when it has no ranges. A deletion-only file
-            // legitimately contributes none, and dropping it here made it
-            // indistinguishable from a file the diff never mentioned --
-            // which is what let `classify_in_diff` stamp `Some(false)` on
-            // findings it could not possibly attribute.
-            if let Some(file) = current_file.take() {
-                results.push((file, std::mem::take(&mut current_ranges)));
-            }
-            current_file = Some(path.to_string());
-        } else if line.starts_with("@@ ") {
-            // Parse @@ -old,count +new,count @@ format
-            if let Some(plus_part) = line.split('+').nth(1) {
-                let nums: Vec<&str> = plus_part
-                    .split(|c: char| !c.is_ascii_digit())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if let Some(start_str) = nums.first()
-                    && let Ok(s) = start_str.parse::<u32>()
-                {
-                    // Count is optional in unified diff format (defaults to 1).
-                    // "@@ -10 +10 @@" means a single-line change at line 10.
-                    let count = nums.get(1).and_then(|c| c.parse::<u32>().ok()).unwrap_or(1);
-                    // Pure-deletion hunks (+N,0) have count==0 and contribute no
-                    // changed lines on the new side — skip rather than emit a
-                    // garbage (N, N-1) range from saturating_sub underflow.
-                    if count > 0 {
-                        current_ranges.push((s, s + count - 1));
-                    }
-                }
-            }
-        }
-    }
-    // Save last file (see above: kept even with no ranges).
-    if let Some(file) = current_file {
-        results.push((file, current_ranges));
-    }
-
-    results
+///
+/// Read off [`crate::diff::ParsedDiff`], the one diff parser (#769); a
+/// caller that also needs the hunk text parses once and keeps the
+/// `ParsedDiff` instead.
+///
+/// #562: a file is recorded even when it has no ranges. A deletion-only
+/// file legitimately contributes none, and dropping it made it
+/// indistinguishable from a file the diff never mentioned -- which is what
+/// let `classify_in_diff` stamp `Some(false)` on findings it could not
+/// possibly attribute.
+///
+/// # Errors
+/// [`crate::diff::MalformedDiff`] when a hunk's body disagrees with its
+/// header's counts.
+pub fn parse_unified_diff(diff: &str) -> Result<DiffRanges, crate::diff::MalformedDiff> {
+    crate::diff::ParsedDiff::parse(diff).map(|p| p.ranges())
 }
 
 fn find_callers_of(
@@ -1131,8 +1100,13 @@ fn another_unrelated() -> i32 { 99 }
 
     // -- Diff parser tests --
 
+    /// The original fixture of this test, unchanged: its first hunk promises
+    /// 5 old-side and 8 new-side lines and carries 3, so db.py's headers sit
+    /// inside auth.py's hunk. Reading by counts attributed db.py's hunk to
+    /// auth.py and lost db.py (#769 review). That is a malformed diff: an
+    /// error naming the line and the file, not a guess.
     #[test]
-    fn parse_diff_extracts_ranges() {
+    fn parse_diff_short_hunk_before_the_next_file_is_an_error() {
         let diff = "\
 --- a/src/auth.py
 +++ b/src/auth.py
@@ -1145,22 +1119,34 @@ fn another_unrelated() -> i32 { 99 }
 @@ -20,3 +20,5 @@ def query():
 +    cursor.execute(sql)
 ";
-        let parsed = parse_unified_diff(diff);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].0, "src/auth.py");
-        assert_eq!(parsed[0].1[0], (10, 17)); // +10,8
-        assert_eq!(parsed[1].0, "src/db.py");
-        assert_eq!(parsed[1].1[0], (20, 24)); // +20,5
+        let err = parse_unified_diff(diff).expect_err("a short hunk is malformed");
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str(), err.kind),
+            (
+                7,
+                Some(3),
+                "src/auth.py",
+                crate::diff::MalformedKind::HunkEndsShort {
+                    old_missing: 5,
+                    new_missing: 5,
+                    at_eof: false
+                }
+            ),
+            "{err}"
+        );
     }
 
     #[test]
     fn parse_diff_empty() {
-        assert!(parse_unified_diff("").is_empty());
+        assert!(parse_unified_diff("").unwrap().is_empty());
     }
 
+    /// The original fixture's first hunk promises 3 old-side and 4 new-side
+    /// lines and carries one: the next `@@` ends it short, an error. A
+    /// well-formed two-hunk file gets both ranges.
     #[test]
     fn parse_diff_multiple_hunks_same_file() {
-        let diff = "\
+        let short = "\
 --- a/src/main.rs
 +++ b/src/main.rs
 @@ -5,3 +5,4 @@ fn foo():
@@ -1168,7 +1154,27 @@ fn another_unrelated() -> i32 { 99 }
 @@ -20,2 +21,5 @@ fn baz():
 +    qux()
 ";
-        let parsed = parse_unified_diff(diff);
+        let err = parse_unified_diff(short).expect_err("a short hunk is malformed");
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str()),
+            (5, Some(3), "src/main.rs")
+        );
+        let diff = "\
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5,3 +5,4 @@ fn foo():
+ a
+ b
++    bar()
+ c
+@@ -20,2 +21,5 @@ fn baz():
+ d
++    qux()
++    quux()
++    corge()
+ e
+";
+        let parsed = parse_unified_diff(diff).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].0, "src/main.rs");
         assert_eq!(parsed[0].1.len(), 2);
@@ -1440,7 +1446,7 @@ fn process(data: &str) {
     fn parse_unified_diff_handles_omitted_count_in_hunk_header() {
         // Single-line hunks omit the ",1" count: "@@ -10 +10 @@"
         let diff = "diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n@@ -10 +10 @@\n-old\n+new\n";
-        let result = parse_unified_diff(diff);
+        let result = parse_unified_diff(diff).unwrap();
         assert_eq!(result.len(), 1, "expected one file");
         assert_eq!(result[0].0, "file.rs");
         assert_eq!(
@@ -1461,7 +1467,7 @@ fn process(data: &str) {
     fn parse_unified_diff_handles_asymmetric_omitted_count() {
         // -1,3 has count, +5 omits count (single-line add).
         let diff = "+++ b/x.rs\n@@ -1,3 +5 @@\n-a\n-b\n-c\n+x\n";
-        let result = parse_unified_diff(diff);
+        let result = parse_unified_diff(diff).unwrap();
         assert_eq!(result, vec![("x.rs".into(), vec![(5, 5)])]);
     }
 
@@ -1479,7 +1485,7 @@ fn process(data: &str) {
         // can be told from "not in the diff", and it contributes no
         // post-image range.
         let diff = "+++ b/y.rs\n@@ -10,3 +10,0 @@\n-a\n-b\n-c\n";
-        let result = parse_unified_diff(diff);
+        let result = parse_unified_diff(diff).unwrap();
 
         let (path, ranges) = result
             .first()
@@ -1649,7 +1655,7 @@ fn uses_map() {
         // count=0 must NOT push a (0, 0u32-1) underflow range, and must not panic.
         // That is the property this test exists for, and it is unchanged.
         let diff = "+++ b/foo.rs\n@@ -1 +0,0 @@\n-only line\n";
-        let result = parse_unified_diff(diff);
+        let result = parse_unified_diff(diff).unwrap();
 
         // #562 changed the incidental half. This used to assert foo.rs was
         // dropped entirely, which was a consequence of the drop-empty

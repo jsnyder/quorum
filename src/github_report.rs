@@ -622,6 +622,9 @@ pub enum GitHubReportError {
     /// malformed env var or flag, say). This used to `unwrap()` and abort the
     /// process; it is an error the caller can report.
     InvalidToken,
+    /// #769: the diff's hunk bodies disagree with their headers, so no
+    /// comment position read from it can be trusted.
+    MalformedDiff(crate::diff::MalformedDiff),
 }
 
 impl std::fmt::Display for GitHubReportError {
@@ -638,6 +641,7 @@ impl std::fmt::Display for GitHubReportError {
                 f,
                 "GitHub token contains characters that cannot appear in an HTTP header"
             ),
+            Self::MalformedDiff(e) => write!(f, "{}", e),
         }
     }
 }
@@ -1169,7 +1173,8 @@ pub async fn post_review(
     client: &reqwest::Client,
     req: &PostReviewRequest,
 ) -> Result<PostReviewResult, GitHubReportError> {
-    let diff_ranges = crate::hydration::parse_unified_diff(&req.diff_text);
+    let diff_ranges = crate::hydration::parse_unified_diff(&req.diff_text)
+        .map_err(GitHubReportError::MalformedDiff)?;
     let marker = build_review_marker(&req.run_id, &req.commit_sha, &req.version);
 
     // #572: dismissal happens AFTER the replacement exists, at the end of
@@ -1854,8 +1859,8 @@ mod tests {
 
     #[test]
     fn classify_finding_in_diff_and_commentable() {
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,5 +40,7 @@\n context\n+added line\n+another\n context\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,4 @@\n context\n+added line\n+another\n context\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let f = make_finding("test", 41, true);
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
         assert_eq!(target, PostingTarget::Inline);
@@ -1863,8 +1868,8 @@ mod tests {
 
     #[test]
     fn classify_finding_in_diff_but_not_commentable() {
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,3 +40,5 @@\n context\n+added\n+added\n context\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,4 @@\n context\n+added\n+added\n context\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let f = make_finding("test", 100, true);
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
         assert_eq!(target, PostingTarget::Body);
@@ -1872,8 +1877,8 @@ mod tests {
 
     #[test]
     fn classify_finding_not_in_diff() {
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,3 +40,5 @@\n context\n+added\n+added\n context\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,4 @@\n context\n+added\n+added\n context\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let f = make_finding("test", 41, false);
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
         assert_eq!(target, PostingTarget::Body);
@@ -1881,8 +1886,8 @@ mod tests {
 
     #[test]
     fn classify_finding_file_not_in_diff() {
-        let diff = "--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,3 +1,5 @@\n+new\n+new\n old\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,1 +1,3 @@\n+new\n+new\n old\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let f = make_finding("test", 1, true);
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
         assert_eq!(target, PostingTarget::Body);
@@ -1890,8 +1895,8 @@ mod tests {
 
     #[test]
     fn classify_multiline_both_ends_in_diff() {
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,5 +40,7 @@\n context\n+added line\n+another\n+third\n context\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,5 @@\n context\n+added line\n+another\n+third\n context\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let mut f = make_finding("test", 41, true);
         f.line_end = 43;
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
@@ -1900,12 +1905,32 @@ mod tests {
 
     #[test]
     fn classify_multiline_start_outside_diff() {
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,3 +40,5 @@\n context\n+added\n+added\n context\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,4 @@\n context\n+added\n+added\n context\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let mut f = make_finding("test", 42, true);
         f.line_start = 30; // outside diff hunk
         let target = classify_posting_target(&f, "src/auth.rs", &ranges);
         assert_eq!(target, PostingTarget::Body);
+    }
+
+    /// #769: an added line whose content is `++ b/src/other.rs` renders as
+    /// `+++ b/src/other.rs`. The old range parser took it for a header, so
+    /// auth.rs's second hunk became other.rs's: a finding there went to the
+    /// review body, and a finding on other.rs at that line would have been
+    /// posted inline on a file the PR never touched.
+    #[test]
+    fn classify_reads_ranges_through_a_body_line_that_looks_like_a_header() {
+        let diff = "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -1,1 +1,2 @@\n ctx\n+++ b/src/other.rs\n@@ -40,1 +41,2 @@\n ctx\n+added\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
+        let f = make_finding("test", 42, true);
+        assert_eq!(
+            classify_posting_target(&f, "src/auth.rs", &ranges),
+            PostingTarget::Inline
+        );
+        assert_eq!(
+            classify_posting_target(&f, "src/other.rs", &ranges),
+            PostingTarget::Body
+        );
     }
 
     // --- Task 4 tests: URL parsing ---
@@ -2036,7 +2061,7 @@ mod integration_tests {
             }
         });
 
-        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,3 +40,5 @@\n context\n+added\n+added\n context\n";
+        let diff = "--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -40,2 +40,4 @@\n context\n+added\n+added\n context\n";
 
         let f = crate::finding::Finding {
             id: "f1".into(),
@@ -2127,7 +2152,7 @@ mod integration_tests {
     /// A diff that changes lines 1..12 of `a.rs`, so a finding anywhere in
     /// that span is anchorable.
     fn diff_touching_a_rs() -> String {
-        "--- a/a.rs\n+++ b/a.rs\n@@ -1,12 +1,12 @@\n".to_string()
+        "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,12 @@\n".to_string()
             + &(1..=12).map(|_| "+x\n").collect::<String>()
     }
 
@@ -2214,6 +2239,25 @@ mod integration_tests {
         assert!(comments.is_empty(), "posted a comment with no path: {body}");
     }
 
+    /// #769: a diff whose hunk bodies disagree with their headers cannot
+    /// place a comment, so nothing is sent: no listing, no review, no
+    /// dismissal.
+    #[tokio::test]
+    async fn a_malformed_diff_fails_before_any_request() {
+        let server = mock_github(200, "quorum-bot", serde_json::json!([])).await;
+        let mut req = review_req(&server.uri(), vec![]);
+        req.diff_text = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-y\n+z\n".to_string();
+        let Err(err) = post_review(&reqwest::Client::new(), &req).await else {
+            panic!("a malformed diff must be an error");
+        };
+        assert!(
+            matches!(&err, GitHubReportError::MalformedDiff(e) if e.line == 5 && e.file == "a.rs"),
+            "{err}"
+        );
+        let sent = server.received_requests().await.unwrap_or_default();
+        assert!(sent.is_empty(), "requests sent: {}", sent.len());
+    }
+
     /// #572: a comment whose start is not strictly above its end is invalid to
     /// GitHub, and it travels inside the create-review POST -- so one such
     /// finding failed the whole review.
@@ -2239,7 +2283,7 @@ mod integration_tests {
 
         let server = mock_github(200, "quorum-bot", serde_json::json!([])).await;
         let mut req = review_req(&server.uri(), vec![at("a.rs", f)]);
-        req.diff_text = "--- a/a.rs\n+++ b/a.rs\n@@ -1,12 +1,12 @@\n".to_string()
+        req.diff_text = "--- a/a.rs\n+++ b/a.rs\n@@ -0,0 +1,12 @@\n".to_string()
             + &(1..=12).map(|_| "+x\n").collect::<String>();
 
         post_review(&reqwest::Client::new(), &req)

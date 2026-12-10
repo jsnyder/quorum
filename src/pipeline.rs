@@ -3759,12 +3759,16 @@ mod tests {
     /// from "not in the diff" downstream.
     #[test]
     fn parse_unified_diff_keeps_a_deletion_only_file() {
-        // Two deletion-only files, because the parser saves in two places: once
-        // mid-loop when the next `+++ b/` header appears, and once after the
-        // loop for the last file. A single-file diff exercises only the second,
-        // which is how the first version of this test stayed green while the
-        // mid-loop path still dropped empty files.
-        let diff = "--- a/src/first.rs\n\
+        // Two deletion-only files: a file followed by another and the last
+        // file of the diff. A single-file diff exercises only the last, which
+        // is how the first version of this test stayed green while a file
+        // followed by another was still dropped.
+        //
+        // The original fixture's first hunk declares 5 removed lines and
+        // carries one, so `--- a/src/last.rs` sits inside it. That is a
+        // malformed diff (#769): an error, not a guess about which file the
+        // following lines belong to.
+        let short = "--- a/src/first.rs\n\
                     +++ b/src/first.rs\n\
                     @@ -10,5 +9,0 @@\n\
                     -removed one\n\
@@ -3772,7 +3776,23 @@ mod tests {
                     +++ b/src/last.rs\n\
                     @@ -3,2 +2,0 @@\n\
                     -removed two\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let err = crate::hydration::parse_unified_diff(short).expect_err("a short hunk");
+        assert_eq!(
+            (err.line, err.hunk_line, err.file.as_str()),
+            (5, Some(3), "src/first.rs"),
+            "{err}"
+        );
+        let diff = "diff --git a/src/first.rs b/src/first.rs\n\
+                    --- a/src/first.rs\n\
+                    +++ b/src/first.rs\n\
+                    @@ -10,1 +9,0 @@\n\
+                    -removed one\n\
+                    diff --git a/src/last.rs b/src/last.rs\n\
+                    --- a/src/last.rs\n\
+                    +++ b/src/last.rs\n\
+                    @@ -3,1 +2,0 @@\n\
+                    -removed two\n";
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
 
         for name in ["src/first.rs", "src/last.rs"] {
             let entry = ranges.iter().find(|(p, _)| p == name).unwrap_or_else(|| {
@@ -3790,12 +3810,12 @@ mod tests {
     fn parse_unified_diff_mixed_file_keeps_its_added_ranges() {
         let diff = "--- a/src/mixed.rs\n\
                     +++ b/src/mixed.rs\n\
-                    @@ -10,5 +9,0 @@\n\
+                    @@ -10,1 +9,0 @@\n\
                     -removed\n\
                     @@ -30,0 +31,2 @@\n\
                     +added one\n\
                     +added two\n";
-        let ranges = crate::hydration::parse_unified_diff(diff);
+        let ranges = crate::hydration::parse_unified_diff(diff).unwrap();
         let entry = ranges.iter().find(|(p, _)| p == "src/mixed.rs").unwrap();
         assert_eq!(entry.1, vec![(31, 32)]);
     }

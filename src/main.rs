@@ -8,6 +8,7 @@ pub use quorum::calibrator;
 pub use quorum::calibrator_model;
 pub use quorum::calibrator_trace;
 pub use quorum::category;
+pub use quorum::diff;
 pub use quorum::domain;
 pub use quorum::embeddings;
 pub use quorum::feedback;
@@ -1740,7 +1741,7 @@ fn build_review_file(
     source: &str,
     lang: Option<parser::Language>,
     parse_cache: &cache::ParseCache,
-    diff_text: Option<&str>,
+    parsed_diff: Option<&diff::ParsedDiff>,
     diff_ranges: Option<&hydration::DiffRanges>,
     context: Option<String>,
 ) -> quorum::skill_executor::ReviewFile {
@@ -1757,7 +1758,8 @@ fn build_review_file(
     // One resolver for every `+++ b/` line of the diff, not one project-root
     // walk per line.
     let resolver = pipeline::ReviewPathResolver::for_diff(file_str);
-    let hunks = diff_text.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
+    let hunks =
+        parsed_diff.and_then(|d| quorum::focus::hunks_for_file(d, &|p| resolver.matches(p)));
     // The pipeline parsed this file moments ago; the cache makes this a
     // lookup rather than a second parse. No changed line, no span to find.
     let spans = lang
@@ -1775,9 +1777,12 @@ fn build_review_file(
     // told what changed on every path (#762).
     match quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref()) {
         Some(view) => {
-            // The range parser and the hunk reader disagree about this file
-            // (e.g. an added `++ b/x` line, which renders as a `+++ b/x`
-            // header to the former only). Said, not hidden: the model gets
+            // `changed` and `hunks` come from one `ParsedDiff` matched by the
+            // same resolver (#769), and a section with a changed range has a
+            // hunk whose `@@` line `hunks_for_file` emits first. So this fires
+            // only when that header line alone exceeds `MAX_HUNK_BYTES`
+            // (pinned by `changed_lines_without_hunk_text_are_announced_and_listed`
+            // in tests/diff_first_input.rs). Said, not hidden: the model gets
             // the line numbers but not the edit.
             if view.kind.hunks_missing() {
                 eprintln!("{}", hunks_missing_warning(file_str));
@@ -1809,7 +1814,7 @@ fn build_review_file(
 }
 
 /// The stderr warning for a file whose changed lines have no hunk text
-/// (#762; the parser disagreement is #769). The path is repository content,
+/// (#762). The path is repository content,
 /// so it goes through `redact::for_log`, which neutralises control
 /// characters before they reach a terminal.
 fn hunks_missing_warning(file_str: &str) -> String {
@@ -2039,6 +2044,53 @@ fn resolve_axes(
 // ---------------------------------------------------------------------------
 // Tests for resolve_axes
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod post_to_pr_tests {
+    use super::*;
+
+    fn req(base: &str, diff: &str) -> github_report::PostReviewRequest {
+        github_report::PostReviewRequest {
+            owner: "acme".into(),
+            repo: "widget".into(),
+            pr_number: 7,
+            token: "ghp_testtoken".into(),
+            findings: vec![],
+            diff_text: diff.into(),
+            version: "0.0.0".into(),
+            incomplete: None,
+            run_id: "01RUN".into(),
+            commit_sha: "deadbeef".into(),
+            api_base_url: Some(base.to_string()),
+            bot_login: None,
+        }
+    }
+
+    /// #769: a PR diff that does not parse posts nothing, and the run is
+    /// exit 3 whatever the review found (as a failed file is, #753). Any
+    /// other post failure keeps the review's code, as before.
+    #[tokio::test]
+    async fn a_malformed_pr_diff_is_exit_3_and_posts_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client = reqwest::Client::new();
+        let malformed = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n";
+        assert_eq!(
+            post_to_pr(&client, &req(&server.uri(), malformed), 1).await,
+            3
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+        // The server has no routes, so this post fails with a 404: the
+        // review's code stands.
+        let fine = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(post_to_pr(&client, &req(&server.uri(), fine), 1).await, 1);
+    }
+}
 
 #[cfg(test)]
 mod axes_tests {
@@ -3010,14 +3062,28 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
 
     // Parse diff file if provided for change-scoped review
-    // The raw text is kept for the focused review input, which shows the
+    // The parsed diff is kept for the focused review input, which shows the
     // model the hunks themselves; the ranges alone lose every deleted line.
-    let mut diff_text: Option<String> = None;
+    // One parse feeds both (#769), so they cannot disagree about a file.
+    let mut parsed_diff: Option<diff::ParsedDiff> = None;
     let diff_ranges = if let Some(ref diff_path) = opts.diff_file {
         match std::fs::read_to_string(diff_path) {
             Ok(diff_content) => {
-                let ranges = hydration::parse_unified_diff(&diff_content);
-                diff_text = Some(diff_content);
+                let parsed = match diff::ParsedDiff::parse(&diff_content) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // Untrusted file content (the path) reaches the
+                        // terminal: neutralised like every other log sink.
+                        eprintln!(
+                            "Error: {}: {}. Regenerate it with `git diff` (hunk counts must match their bodies).",
+                            redact::for_log(&diff_path.display().to_string(), 1024),
+                            redact::for_log(&e.to_string(), 2048)
+                        );
+                        return 3;
+                    }
+                };
+                let ranges = parsed.ranges();
+                parsed_diff = Some(parsed);
                 if !ranges.is_empty() {
                     eprintln!(
                         "Diff-aware: scoping hydration to {} changed file(s)",
@@ -3044,19 +3110,21 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 }
             }
             Err(e) => {
+                // A diff-scoped review was asked for: reviewing whole files
+                // instead would answer a different question (fail fast).
                 eprintln!(
-                    "Warning: Could not read diff file {}: {}",
-                    diff_path.display(),
+                    "Error: cannot read diff file {}: {}",
+                    redact::for_log(&diff_path.display().to_string(), 1024),
                     e
                 );
-                None
+                return 3;
             }
         }
     } else {
         None
     };
 
-    let diff_text = std::sync::Arc::new(diff_text);
+    let parsed_diff = std::sync::Arc::new(parsed_diff);
 
     // Create semaphore for parallel LLM concurrency control
     let semaphore = if opts.parallel > 1 {
@@ -3659,7 +3727,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &source,
                             lang,
                             &parse_cache,
-                            diff_text.as_deref(),
+                            parsed_diff.as_ref().as_ref(),
                             pipeline_cfg.diff_ranges.as_ref(),
                             axes_context,
                         )];
@@ -3840,7 +3908,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let file_path = file_path.clone();
             let pipeline_cfg = pipeline_cfg.clone();
             let suppress_rules = suppress_rules.clone();
-            let diff_text = diff_text.clone();
+            let parsed_diff = parsed_diff.clone();
             let deep = opts.deep;
             let llm_client = llm_client.clone();
             let resolved_axes = resolved_axes_arc.clone();
@@ -4031,7 +4099,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     &parse_cache,
 
-    diff_text.as_deref(),
+    parsed_diff.as_ref().as_ref(),
                                     pipeline_cfg.diff_ranges.as_ref(),
                                     axes_context,
                                 )];
@@ -4730,33 +4798,52 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             bot_login: ctx.bot_login,
         };
 
-        eprint!(
-            "Posting {} findings to PR #{}...",
-            req.findings.len(),
-            pr_number
-        );
-        match github_report::post_review(&client, &req).await {
-            Ok(result) => {
-                if let Some(dismissed) = result.dismissed_previous {
-                    eprint!(" dismissed review {}...", dismissed);
-                }
-                eprintln!(
-                    " done ({} inline, {} in summary, {} already posted)",
-                    result.inline_count, result.body_count, result.carried_count
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "\nError: GitHub post failed: {} (review exit code preserved: {})",
-                    e, review_exit
-                );
-            }
-        }
-
-        return review_exit;
+        return post_to_pr(&client, &req, review_exit).await;
     }
 
     floor_incomplete(output::compute_exit_code(&all_findings))
+}
+
+/// Post the review to the PR and return the run's exit code. A PR diff that
+/// does not parse (#769) posts nothing and is exit 3, floored like a failed
+/// file (#753/#761): no comment position read from it could be trusted.
+/// Any other post failure keeps `review_exit`.
+async fn post_to_pr(
+    client: &reqwest::Client,
+    req: &github_report::PostReviewRequest,
+    review_exit: i32,
+) -> i32 {
+    eprint!(
+        "Posting {} findings to PR #{}...",
+        req.findings.len(),
+        req.pr_number
+    );
+    match github_report::post_review(client, req).await {
+        Ok(result) => {
+            if let Some(dismissed) = result.dismissed_previous {
+                eprint!(" dismissed review {}...", dismissed);
+            }
+            eprintln!(
+                " done ({} inline, {} in summary, {} already posted)",
+                result.inline_count, result.body_count, result.carried_count
+            );
+            review_exit
+        }
+        Err(github_report::GitHubReportError::MalformedDiff(e)) => {
+            eprintln!(
+                "\nError: GitHub post failed, nothing posted: the PR diff is unusable: {}",
+                redact::for_log(&e.to_string(), 2048)
+            );
+            3
+        }
+        Err(e) => {
+            eprintln!(
+                "\nError: GitHub post failed: {} (review exit code preserved: {})",
+                e, review_exit
+            );
+            review_exit
+        }
+    }
 }
 
 /// Relevance gate: a detected linter is only worth surfacing in this review's
