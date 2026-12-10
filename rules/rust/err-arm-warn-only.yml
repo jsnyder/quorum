@@ -1,0 +1,94 @@
+id: err-arm-warn-only
+language: Rust
+severity: hint
+message: "This error path only logs with `tracing::warn!` and then carries on (or returns an empty default). A `warn!` is hidden at the default log level, so to the user the error is discarded. Check whether a caller needs to know: if something the user configured failed, say so on stderr and exit non-zero, or propagate the error. Noise is expected here; the judge decides."
+note: "#760 (umbrella #759); CLAUDE.md fail-fast constraint: a `tracing::warn!` alone is not \"announced\". `log::warn!` and a bare `warn!` count too. Matches an `Err(..)` match arm, or an `if let Err(..)` with no else, whose body is only `warn!` calls plus at most `continue` / an empty default / `return <empty default>`. Any other statement (eprintln!, return Err, bail!, pushing a failure record) means the error is handled and the arm does not match. An arm is exempt only when its whole guard is exactly one positive NotFound test (`e.kind() == ErrorKind::NotFound`, reversed, or `matches!(e.kind(), ErrorKind::NotFound)`); any other guard (negated, compound, parenthesised) still matches. Code under #[cfg(test)] / #[test] is skipped. Withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  skip_test_files: true
+utils:
+  in-test-code:
+    inside:
+      stopBy: end
+      any:
+        - kind: mod_item
+        - kind: function_item
+        - kind: impl_item
+      follows:
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment
+              - kind: block_comment
+        kind: attribute_item
+        regex: '^#\[(cfg\(test\)|(tokio::)?test)'
+  warn-macro:
+    kind: macro_invocation
+    has:
+      field: macro
+      regex: '^((tracing|log)::)?warn$'
+  warn-stmt:
+    any:
+      - matches: warn-macro
+      - kind: expression_statement
+        has:
+          matches: warn-macro
+  empty-tail:
+    any:
+      - kind: expression_statement
+        regex: '^(return\s*)?(continue|break|None|Vec::new\(\)|String::new\(\)|vec!\[\s*\]|Default::default\(\)|false|\(\)|Ok\(\(\)\))?\s*;$'
+      - regex: '^(return\s*)?(continue|break|None|Vec::new\(\)|String::new\(\)|vec!\[\s*\]|Default::default\(\)|false|\(\)|Ok\(\(\)\))$'
+  warn-only-body:
+    any:
+      - matches: warn-macro
+      - kind: block
+        all:
+          - has:
+              matches: warn-stmt
+          - not:
+              has:
+                not:
+                  any:
+                    - matches: warn-stmt
+                    - matches: empty-tail
+                    - kind: line_comment
+                    - kind: block_comment
+                    # `has` also visits the block's own brace tokens.
+                    - regex: '^[{}]$'
+rule:
+  not:
+    matches: in-test-code
+  any:
+    - kind: match_arm
+      all:
+        - has:
+            field: pattern
+            regex: '^Err\b'
+        # Exempt only when the whole guard is exactly one positive NotFound
+        # test (same whitelist as err-arm-swallowed); anything else matches.
+        - not:
+            has:
+              field: pattern
+              has:
+                field: condition
+                regex: '^\s*\w+\.kind\(\)\s*==\s*((std::)?io::)?(ErrorKind::)?NotFound\s*$|^\s*((std::)?io::)?(ErrorKind::)?NotFound\s*==\s*\w+\.kind\(\)\s*$|^\s*matches!\(\s*\w+\.kind\(\)\s*,\s*((std::)?io::)?(ErrorKind::)?NotFound\s*\)\s*$'
+        - has:
+            field: value
+            matches: warn-only-body
+    - kind: if_expression
+      all:
+        - has:
+            field: condition
+            kind: let_condition
+            has:
+              field: pattern
+              regex: '^Err\s*\('
+        - not:
+            has:
+              field: alternative
+              kind: else_clause
+        - has:
+            field: consequence
+            matches: warn-only-body

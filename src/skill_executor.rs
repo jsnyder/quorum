@@ -61,11 +61,33 @@ pub trait LlmReviewer: Send + Sync {
 // Constants
 // ---------------------------------------------------------------------------
 
+/// The one statement of a finding's fields (#766), and every bundled skill's
+/// own field list names exactly its required fields. Against the parser
+/// (`LlmFinding`): the six scalar fields are required in both; `confidence`
+/// is optional in both; `evidence` is required here but `#[serde(default)]`
+/// in the parser, so it is requested though a response without it still
+/// parses.
 const OUTPUT_SCHEMA: &str = "Respond with a JSON array of findings. Each finding \
-    must have: title (string), description (string), severity \
+    has these required fields: title (string), description (string), severity \
     (critical/high/medium/low/info), category (string), line_start (u32), \
-    line_end (u32), evidence (string[]), confidence (number 0.0-1.0: how \
-    sure you are that the defect is real and reachable; omit if unsure).";
+    line_end (u32), evidence (string[]). Each finding may also have one \
+    optional field: confidence (number 0.0-1.0, how sure you are that the \
+    defect is real and reachable). Leave confidence out rather than guess.";
+
+/// How the ceiling line starts. The base prompt points at the line by this
+/// label (`"Severity ceiling" line`); a test pins the two together.
+const SEVERITY_CEILING_LABEL: &str = "Severity ceiling";
+
+/// The severity ceiling the base prompt refers to, stated in the
+/// executor-written part of the user message rather than the skill's own
+/// (advisory) instructions. `clamp_findings` still enforces it afterwards.
+fn severity_ceiling_line(max_severity: &Severity) -> String {
+    let name = max_severity.as_str();
+    format!(
+        "{SEVERITY_CEILING_LABEL} for this skill: {name}. Rate no finding above {name}; \
+         a higher severity is lowered to {name}."
+    )
+}
 
 // ---------------------------------------------------------------------------
 // BudgetExhausted
@@ -144,15 +166,16 @@ pub struct SkillExecutorConfig {
 // CellSpec
 // ---------------------------------------------------------------------------
 
-/// One file as presented to the skill matrix: either the whole source
-/// (`line_range: None`) or a diff-first focused view whose numbered lines
-/// span `line_range` (see `focus::focus_source`).
+/// One file as presented to the skill matrix: either the raw source
+/// (`focus: None`, numbered at wrap time) or a diff-first view, already
+/// numbered, whose lines span `line_range` (see `focus::diff_view`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReviewFile {
     pub path: String,
     pub sha256: String,
     pub code: String,
-    /// Present when `code` is a focused view rather than the whole file.
+    /// Present when `code` is a diff-first view (focused, or whole with the
+    /// change after it) rather than the raw source.
     pub focus: Option<FocusMeta>,
     /// Rendered context sections for the file (see
     /// `pipeline::render_context_for_axes`), shown to every axis before the
@@ -163,13 +186,13 @@ pub struct ReviewFile {
     pub is_test: bool,
 }
 
-/// What the scaffold needs to say about a focused view.
+/// What the scaffold needs to say about a diff-first view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FocusMeta {
     /// First and last absolute line present in the view.
     pub line_range: (u32, u32),
-    pub regions: usize,
-    pub diff_follows: bool,
+    /// What the `<code_to_review>` metadata states about the view.
+    pub view: crate::skill_prompt_defense::ViewMeta,
 }
 
 impl ReviewFile {
@@ -185,7 +208,7 @@ impl ReviewFile {
         }
     }
 
-    /// A focused view of `source` (see `focus::focus_source`). `is_test` is
+    /// A diff-first view of `source` (see `focus::diff_view`). `is_test` is
     /// decided from the whole source, not the view: the `#[cfg(test)]` line
     /// may sit outside the kept regions.
     pub fn focused(
@@ -251,7 +274,7 @@ pub struct CellSpec {
     pub file_path: String,
     pub file_sha256: String,
     pub code: String,
-    /// Present when `code` is a focused view rather than the whole file.
+    /// Present when `code` is a diff-first view rather than the raw source.
     pub focus: Option<FocusMeta>,
     /// Rendered context sections shared by every axis for this file.
     pub context: Option<String>,
@@ -392,10 +415,7 @@ pub(crate) fn execute_cell(
         .focus
         .map(|f| f.line_range)
         .unwrap_or((1, cell.code.lines().count().max(1) as u32));
-    let view = cell.focus.map(|f| crate::skill_prompt_defense::ViewMeta {
-        regions: f.regions,
-        diff_follows: f.diff_follows,
-    });
+    let view = cell.focus.map(|f| f.view);
     let wrapped_code = wrap_code_to_review(
         &cell.code,
         &cell.file_path,
@@ -414,11 +434,15 @@ pub(crate) fn execute_cell(
         ),
         None => wrapped_code,
     };
+    let output_schema = format!(
+        "{OUTPUT_SCHEMA}\n{}",
+        severity_ceiling_line(&cell.skill.manifest.max_severity)
+    );
     let assembled = model_family::assemble_prompt(
         BASE_SYSTEM_PROMPT,
         &wrapped_skill,
         &code_section,
-        OUTPUT_SCHEMA,
+        &output_schema,
         family,
     );
 
@@ -1980,5 +2004,218 @@ mod tests {
         assert_eq!(findings[0].canonical_pattern.as_deref(), Some("Pat"));
         assert_eq!(findings[0].based_on_excerpt.as_deref(), Some("Exc"));
         assert_eq!(findings[0].evidence[0], "Ev");
+    }
+
+    // =======================================================================
+    // #766: what the assembled prompt says about finding fields and severity
+    // =======================================================================
+
+    use std::collections::BTreeSet;
+
+    /// Records the (system, user) message pair of every call.
+    struct PairCapturingReviewer {
+        calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl LlmReviewer for PairCapturingReviewer {
+        fn review(
+            &self,
+            prompt: &str,
+            _model: &str,
+            system_prompt: &str,
+        ) -> anyhow::Result<LlmResponse> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((system_prompt.to_owned(), prompt.to_owned()));
+            Ok(LlmResponse {
+                content: "[]".to_owned(),
+                usage: Some(TokenUsage::default()),
+            })
+        }
+    }
+
+    /// One model per prompt family, so every variant of every manifest
+    /// (primary, anthropic, openai, google) is assembled.
+    const ONE_MODEL_PER_FAMILY: [&str; 4] = [
+        "some-unknown-model",
+        "claude-opus-4-7",
+        "gpt-5.4",
+        "gemini-2.5-pro",
+    ];
+
+    /// Assemble the real prompt, through `execute_cell`, for every bundled
+    /// skill under every prompt family: (skill, model, system, user).
+    fn bundled_prompts() -> Vec<(LoadedSkill, &'static str, String, String)> {
+        let empty = tempfile::tempdir().unwrap();
+        let skills = crate::skill_manifest::load_skills(empty.path(), empty.path()).unwrap();
+        assert_eq!(
+            skills.len(),
+            crate::skill_manifest::embedded_skill_names().len(),
+            "every bundled skill must be assembled"
+        );
+        let mut out = Vec::new();
+        for skill in skills {
+            for model in ONE_MODEL_PER_FAMILY {
+                let cell = CellSpec {
+                    skill: skill.clone(),
+                    model: model.to_owned(),
+                    file_path: "a.rs".to_owned(),
+                    file_sha256: "sha".to_owned(),
+                    code: "fn a() {}".to_owned(),
+                    focus: None,
+                    context: None,
+                };
+                let reviewer = PairCapturingReviewer {
+                    calls: Mutex::new(Vec::new()),
+                };
+                execute_cell(&cell, &reviewer, &BudgetTracker::new(0, 0));
+                let (system, user) = reviewer.calls.lock().unwrap().pop().expect("one call");
+                out.push((skill.clone(), model, system, user));
+            }
+        }
+        out
+    }
+
+    /// The leading identifier of a field-list item: `"title": string`,
+    /// `category "security"` and `evidence array` all name one field.
+    fn leading_field(item: &str) -> Option<String> {
+        let ident: String = item
+            .trim()
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+            .collect();
+        (!ident.is_empty()).then_some(ident)
+    }
+
+    /// Fields of an inline list (`title (..), description, ... evidence.`):
+    /// parenthesised glosses dropped, the list ends at the first full stop.
+    fn inline_fields(list: &str) -> BTreeSet<String> {
+        let unglossed = regex::Regex::new(r"\([^)]*\)")
+            .unwrap()
+            .replace_all(list, "");
+        let list = unglossed.split('.').next().unwrap_or("");
+        list.split(',').filter_map(leading_field).collect()
+    }
+
+    /// The fields a skill's own text names. Every bundled variant ends with a
+    /// field list introduced by `For each ...:` or `JSON (object) per
+    /// finding:`, written either as `- field: gloss` bullets or inline.
+    fn skill_named_fields(skill_text: &str) -> BTreeSet<String> {
+        let intro =
+            regex::Regex::new(r"(?m)^(For each [^:\n]*|JSON (?:object )?per finding):").unwrap();
+        let m = intro
+            .find_iter(skill_text)
+            .last()
+            .unwrap_or_else(|| panic!("no field list in skill text:\n{skill_text}"));
+        let rest = &skill_text[m.end()..];
+        let (same_line, following) = rest.split_once('\n').unwrap_or((rest, ""));
+        if !same_line.trim().is_empty() {
+            return inline_fields(same_line);
+        }
+        let mut fields = BTreeSet::new();
+        for line in following.lines().take_while(|l| l.starts_with("- ")) {
+            let item = &line[2..];
+            let head = item.split_once(':').map_or(item, |(h, _)| h);
+            fields.extend(head.split([',', '/']).filter_map(leading_field));
+        }
+        fields
+    }
+
+    /// The common output schema's (required, optional) fields.
+    fn schema_fields() -> (BTreeSet<String>, BTreeSet<String>) {
+        let after = |marker: &str| {
+            let (_, rest) = OUTPUT_SCHEMA
+                .split_once(marker)
+                .unwrap_or_else(|| panic!("schema lost {marker:?}: {OUTPUT_SCHEMA}"));
+            inline_fields(rest)
+        };
+        (after("required fields:"), after("optional field:"))
+    }
+
+    /// #766: the correctness openai variant said findings have "exactly these
+    /// fields" (no confidence) while the schema said each finding "must have
+    /// ... confidence" and then "omit if unsure". The parser (`LlmFinding`)
+    /// requires the six scalar fields, defaults `evidence`, and treats
+    /// `confidence` as optional. One statement now: the schema lists the
+    /// required fields and the one optional field, and every skill variant
+    /// names exactly the required ones, without claiming the list is closed.
+    #[test]
+    fn every_bundled_skill_names_the_schemas_required_fields() {
+        let (required, optional) = schema_fields();
+        assert_eq!(
+            optional,
+            ["confidence".to_owned()].into(),
+            "confidence is the schema's one optional field: {OUTPUT_SCHEMA}"
+        );
+        assert!(
+            required.is_disjoint(&optional),
+            "a field is required or optional, not both: {OUTPUT_SCHEMA}"
+        );
+        for (skill, model, _system, user) in bundled_prompts() {
+            let start = user.find("<skill_instructions>").unwrap();
+            let end = user.find("</skill_instructions>").unwrap();
+            let skill_text = &user[start..end];
+            let named = skill_named_fields(skill_text);
+            assert_eq!(
+                named, required,
+                "{} ({model}): skill fields differ from the schema's required fields",
+                skill.manifest.name
+            );
+            assert!(
+                !skill_text.contains("exactly these fields"),
+                "{} ({model}): a closed field list contradicts the optional confidence",
+                skill.manifest.name
+            );
+            assert!(
+                user[end..].contains(OUTPUT_SCHEMA),
+                "{} ({model}): the schema follows the skill text",
+                skill.manifest.name
+            );
+        }
+    }
+
+    /// #766: the base prompt cites "the declared ceiling for this skill", so
+    /// the ceiling must actually be declared: in the executor-written part of
+    /// the user message (after `</skill_instructions>`, never inside the
+    /// skill's own text), on the line the base prompt points at by its label,
+    /// naming the manifest's `max_severity` and no severity above it.
+    #[test]
+    fn assembled_prompt_states_the_skill_severity_ceiling() {
+        let pointer = format!("\"{SEVERITY_CEILING_LABEL}\" line after the output schema");
+        assert!(
+            BASE_SYSTEM_PROMPT.contains(&pointer),
+            "the base prompt must point at the sent ceiling line ({pointer:?})"
+        );
+        let all = [
+            Severity::Info,
+            Severity::Low,
+            Severity::Medium,
+            Severity::High,
+            Severity::Critical,
+        ];
+        for (skill, model, system, user) in bundled_prompts() {
+            let max = &skill.manifest.max_severity;
+            let name = &skill.manifest.name;
+            assert!(system.starts_with(BASE_SYSTEM_PROMPT));
+            let executor_part = &user[user.find("</skill_instructions>").unwrap()..];
+            let line = executor_part
+                .lines()
+                .find(|l| l.starts_with(SEVERITY_CEILING_LABEL))
+                .unwrap_or_else(|| panic!("{name} ({model}): no ceiling sent:\n{executor_part}"));
+            // Whole words, so "higher" does not read as "high".
+            let words: BTreeSet<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).collect();
+            assert!(
+                words.contains(max.as_str()),
+                "{name} ({model}): ceiling line lacks {max:?}: {line}"
+            );
+            for above in all.iter().filter(|s| *s > max) {
+                assert!(
+                    !words.contains(above.as_str()),
+                    "{name} ({model}): ceiling line names {above:?} above {max:?}: {line}"
+                );
+            }
+        }
     }
 }

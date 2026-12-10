@@ -439,8 +439,9 @@ fn sanitize_json_escapes(json: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Contract lock: every bundled skill prompt asks for exactly these fields.
-    /// If the parser stops accepting this shape, the axis reviewer silently
+    /// Contract lock: every bundled skill prompt names these seven required
+    /// fields (the common output schema adds one optional field, `confidence`;
+    /// #766). If the parser stops accepting this shape, the axis reviewer silently
     /// emits zero findings -- which is precisely what happened for 440
     /// invocations. `evidence` is included because all six bundled prompts
     /// request it.
@@ -494,8 +495,8 @@ mod tests {
         }
     }
 
-    /// Regression: the skill prompts ask for exactly these fields, and NOTHING
-    /// else. Parsing must target `LlmFinding`, not `Finding` -- `Finding`
+    /// Regression: the skill prompts ask for these required fields, plus an
+    /// optional `confidence` (#766), and nothing internal. Parsing must target `LlmFinding`, not `Finding` -- `Finding`
     /// additionally requires `source`, `evidence`, `calibrator_action` and
     /// `similar_precedent`, none of which are defaulted and none of which an
     /// LLM emits. Targeting `Finding` made every non-empty skill response fail

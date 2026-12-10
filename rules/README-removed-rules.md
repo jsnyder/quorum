@@ -109,6 +109,14 @@ Revisit only with a concrete pattern observed in real code, not from intuition.
 | `bash/unquoted-variable` | 0 tp / 3 fp | shellcheck SC2086 does this with data-flow knowledge (numeric vars, `$#`, intentional splitting) the pattern lacks |
 | `rust/discarded-fallible-result` | 0 tp / 9 fp (1/49 before) | `let _ = tx.send(..)` on a channel whose receiver may legitimately be gone is the common case; already speculative, so it only generated judge work |
 
+**Successor to `discarded-fallible-result`:** `rust/let-underscore-result`
+(#760, `precision: speculative`). It matches any `let _ = <call>;`, awaited
+calls included, and excludes the shape that sank its predecessor (channel
+`send`/`try_send`) along with stdio flush, `remove_*` cleanup, `unlock`,
+`std::mem` helpers and `Option`-returning collection methods. On quorum's
+`src/` that is 1 production hit, down from 23 for the bare `let _ =` pattern.
+If its verdicts run the same way, delete it here with the evidence.
+
 Same audit moved `string-byte-slice` (0 tp / 14 fp since September), `ha-template-none-fallback` (1 tp / 8 fp) and `non-null-assertion` (720 findings in eval/real, style rather than defect) to `precision: speculative, judge: required`.
 
 Revisit only with a concrete pattern observed in real code that the narrower discriminator above would have caught.

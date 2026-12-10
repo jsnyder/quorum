@@ -176,7 +176,7 @@ For test files, check each test function against these anti-patterns:
 
 Do NOT report style, missing coverage, test performance, or security.
 
-For each anti-pattern, produce a JSON object with exactly these fields:
+For each anti-pattern, produce a JSON object with these fields:
 - "title": string — short, specific summary
 - "description": string — why unreliable, failure mode, fix
 - "severity": "high" | "medium" | "low" | "info" (never "critical")
