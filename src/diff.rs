@@ -128,6 +128,11 @@ pub enum MalformedKind {
     BadHunkHeader,
     /// A `--- `/`+++ ` path in git's C quoting that does not unquote.
     BadQuotedPath,
+    /// A `+++ ` path that is neither `/dev/null` nor `b/`-prefixed
+    /// (`git diff --no-prefix`, `--dst-prefix`, `diff.mnemonicPrefix`). Its
+    /// section would be dropped, and the file would look absent from the
+    /// diff (CodeRabbit on #794).
+    UnprefixedNewPath,
 }
 
 impl fmt::Display for MalformedKind {
@@ -151,6 +156,10 @@ impl fmt::Display for MalformedKind {
                 write!(f, "a hunk header that does not parse (`@@ -a,b +c,d @@`)")
             }
             Self::BadQuotedPath => write!(f, "a quoted path that does not unquote"),
+            Self::UnprefixedNewPath => write!(
+                f,
+                "a `+++` path without git's `b/` prefix (made with --no-prefix, --dst-prefix or diff.mnemonicPrefix); regenerate it with `git diff --src-prefix=a/ --dst-prefix=b/`"
+            ),
         }
     }
 }
@@ -348,6 +357,9 @@ impl ParsedDiff {
                 } else {
                     strip_side(&path, "b/").to_string()
                 };
+                if path != "/dev/null" && !path.starts_with("b/") {
+                    return Err(fail(MalformedKind::UnprefixedNewPath, state, &name));
+                }
                 if let Some(path) = path.strip_prefix("b/") {
                     sections.push(DiffSection {
                         path: path.to_string(),
@@ -496,6 +508,24 @@ mod tests {
         assert_eq!(HunkHeader::parse("@@ -10 +12 @@ fn x()"), h(1, 12, 1));
         assert_eq!(HunkHeader::parse("@@ -1,3 +5 @@"), h(3, 5, 1));
         assert_eq!(HunkHeader::parse("--- a/x"), None);
+    }
+
+    /// CodeRabbit on #794: a `git diff --no-prefix` patch (`+++ a.rs`), or
+    /// one with another destination prefix, kept no section, so every file
+    /// looked absent from the diff and the review ran unscoped. It is an
+    /// error naming the way out. `+++ /dev/null` (a deletion) is not.
+    #[test]
+    fn a_new_side_path_without_the_b_prefix_is_an_error() {
+        let err = ParsedDiff::parse("--- a.rs\n+++ a.rs\n@@ -1 +1 @@\n-a\n+b\n")
+            .expect_err("an unprefixed new-side path is refused");
+        assert_eq!(
+            (err.line, err.file.as_str(), err.kind),
+            (2, "a.rs", MalformedKind::UnprefixedNewPath),
+            "{err}"
+        );
+        assert!(err.to_string().contains("--dst-prefix=b/"), "{err}");
+        let deletion = parse("--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n");
+        assert!(deletion.ranges().is_empty());
     }
 
     /// A header with no closing `@@` is not a header; inside a file's

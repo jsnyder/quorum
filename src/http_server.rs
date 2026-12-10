@@ -624,6 +624,24 @@ mod tests {
         assert!(body.contains("malformed diff"), "{body}");
     }
 
+    /// A `git diff --no-prefix` patch names no file the parser keeps; the
+    /// daemon refuses it rather than review the file unscoped.
+    #[tokio::test]
+    async fn review_endpoint_rejects_an_unprefixed_diff() {
+        let (_dir, path) = repo_with(DIFF_SRC);
+        let unprefixed = DIFF_A
+            .replace(" a/a.rs", " a.rs")
+            .replace(" b/a.rs", " a.rs");
+        let (status, body) = post_review(
+            &test_state(),
+            serde_json::json!({ "file_path": path, "code": DIFF_SRC, "diff": unprefixed }),
+        )
+        .await;
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("--dst-prefix=b/"), "{body}");
+    }
+
     /// A diff that does not match the file (stale) cannot be redacted
     /// against it, so nothing is reviewed (#787): 422 with the reason.
     #[tokio::test]

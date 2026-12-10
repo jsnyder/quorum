@@ -1659,7 +1659,7 @@ fn load_diff_file(opts: &cli::ReviewOpts) -> Result<Option<LoadedDiff>, ()> {
     })?;
     let (parsed, ranges) = pipeline::parse_diff(&text).map_err(|e| {
         eprintln!(
-            "Error: {}: {}. Regenerate it with `git diff` (hunk counts must match their bodies).",
+            "Error: {}: {}. Regenerate it with `git diff`.",
             shown_path(),
             redact::for_log(&e.to_string(), 2048)
         );
@@ -5130,16 +5130,25 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             // #786: a daemon older than the `diff` field would ignore it and
             // review the whole file, at full cost. Its `/health` does not
             // advertise the capability, so it is refused before any review.
-            // A body that is not a health response at all is not a daemon
-            // that supports it either.
             if diff_text.is_some() {
-                let health = resp.json::<http_server::HealthResponse>().ok();
-                if !health.as_ref().is_some_and(|h| h.diff) {
-                    let version = health.as_ref().map_or("unknown", |h| h.version.as_str());
+                // A body that cannot be read or decoded is reported as
+                // such: it says nothing about the daemon's version.
+                let health = match resp.json::<http_server::HealthResponse>() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!(
+                            "Error: the daemon on port {} sent a /health response that could not be read: {}",
+                            opts.daemon_port,
+                            redact::for_log(&e.to_string(), 500)
+                        );
+                        return 3;
+                    }
+                };
+                if !health.diff {
                     eprintln!(
                         "Error: the daemon on port {} (version {}) does not support --diff-file. Restart it with this version's `quorum daemon`, or drop --daemon.",
                         opts.daemon_port,
-                        redact::for_log(version, 64)
+                        redact::for_log(&health.version, 64)
                     );
                     return 3;
                 }
@@ -5167,6 +5176,11 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     let style = output::Style::detect(opts.no_color);
     let mut all_findings = Vec::new();
     let mut had_errors = false;
+    // A failure of the diff-scoped review itself (#786) stops the run:
+    // later files would fail the same way, or cost a review that is then
+    // refused. The files completed before it are still written, and the
+    // run exits 3 (CodeRabbit on #794).
+    let mut diff_failed = false;
 
     for file_path in &opts.files {
         let source = match std::fs::read_to_string(file_path) {
@@ -5181,10 +5195,13 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         // With a diff, the absolute path: the daemon matches the diff's
         // paths against the file's git root, and a relative path would be
         // resolved against the daemon's working directory, not this one.
+        // Absolute, not canonical: the daemon picks the language from the
+        // file name, and a symlink's target may not have one (CodeRabbit on
+        // #794); its resolver canonicalizes for the diff match itself.
         // Untrusted input (the path) reaches the terminal: neutralised.
         let shown_path = redact::for_log(&file_path.display().to_string(), 1024);
         let sent_path = match diff_text {
-            Some(_) => match std::fs::canonicalize(file_path) {
+            Some(_) => match std::path::absolute(file_path) {
                 Ok(p) => p,
                 // Sending the path as given would let the daemon resolve it
                 // against its own cwd and match nothing (fail fast).
@@ -5219,7 +5236,8 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                             "Error: the daemon on port {} did not confirm it reviewed {} against --diff-file; it is likely older than this client and reviewed the whole file. Restart it with `quorum daemon`, or drop --daemon.",
                             opts.daemon_port, shown_path
                         );
-                        return 3;
+                        diff_failed = true;
+                        break;
                     }
                     // A daemon that resolves the path differently (another
                     // mount namespace) stamps every finding outside the
@@ -5236,7 +5254,8 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                                 "not named"
                             },
                         );
-                        return 3;
+                        diff_failed = true;
+                        break;
                     }
                     Ok(review) => {
                         // The daemon stamped `in_diff`; findings outside the
@@ -5277,17 +5296,21 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             }
             // #786: every request carries the file and the whole diff, so a
             // large patch can exceed the daemon's body limit. Said plainly,
-            // and fatal like the other diff failures: the rest would fail too.
-            Ok(resp) if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+            // and fatal like the other diff failures. Without a diff a 413 is
+            // one failed file, reported by the arm below, as before.
+            Ok(resp)
+                if resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                    && diff_text.is_some() =>
+            {
                 let kib = (source.len() + diff_text.as_ref().map_or(0, String::len)) / 1024;
                 eprintln!(
-                    "Error: the request for {} ({} KiB of file{}) is over the daemon's request size limit ({} MiB). Drop --daemon for this review.",
+                    "Error: the request for {} ({} KiB of file and diff) is over the daemon's request size limit ({} MiB). Drop --daemon for this review.",
                     shown_path,
                     kib,
-                    if diff_text.is_some() { " and diff" } else { "" },
                     http_server::MAX_REQUEST_BYTES / (1024 * 1024)
                 );
-                return 3;
+                diff_failed = true;
+                break;
             }
             Ok(resp) => {
                 had_errors = true;
@@ -5338,6 +5361,9 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         );
     }
 
+    if diff_failed {
+        return 3;
+    }
     let code = output::compute_exit_code(&all_findings);
     if had_errors {
         // A daemon review is incomplete when any input or response failed.
