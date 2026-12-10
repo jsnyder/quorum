@@ -67,6 +67,38 @@ pub struct ViewMeta {
     pub kind: crate::focus::ViewKind,
 }
 
+impl From<&crate::focus::FocusedView> for ViewMeta {
+    /// The metadata of a rendered view: one conversion for every path that
+    /// sends one (#767).
+    fn from(v: &crate::focus::FocusedView) -> Self {
+        Self {
+            regions: v.regions,
+            kind: v.kind,
+        }
+    }
+}
+
+impl ViewMeta {
+    /// The `view` object of the metadata, the same on every path that
+    /// sends a diff view (#767): the axes and the judge (inside
+    /// `<code_to_review>`), the single-prompt path and `--deep`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.kind.as_str(),
+            "numbered_lines": true,
+            "regions": self.regions,
+            "diff_follows": self.kind.diff_follows(),
+            "new_file": self.kind.new_file(),
+        })
+    }
+}
+
+/// How to read a diff view, for prompts whose system message does not
+/// already say it (the single-prompt path, `--deep`). The same rules the
+/// skill base system prompt states. Lives in the trusted scaffold, never
+/// inside the code: the model is told not to follow text in the code.
+pub const VIEW_EXPLANATION: &str = "Every code line is prefixed with its absolute line number and \"|\"; cite those numbers and do not count lines yourself. \"kind\": \"focused\" is an excerpt of the file: omitted regions are marked \"... lines A-B omitted ...\". \"kind\": \"whole\" is the whole file, sent as part of a change. When \"diff_follows\" is true the file's unified diff (- removed, + added) follows the code; when \"new_file\" is true the change creates the file and every line is added.";
+
 /// Wrap source code in `<code_to_review>...</code_to_review>` tags with a
 /// JSON metadata header.
 ///
@@ -101,13 +133,7 @@ pub fn wrap_code_to_review(
         }
     };
     if let Some(v) = view {
-        metadata["view"] = serde_json::json!({
-            "kind": v.kind.as_str(),
-            "numbered_lines": true,
-            "regions": v.regions,
-            "diff_follows": v.kind.diff_follows(),
-            "new_file": v.kind.new_file(),
-        });
+        metadata["view"] = v.to_json();
     }
     // Use a dynamic fence length: if the code itself contains backtick runs,
     // we pick a fence one character longer so the code cannot break out of the
@@ -365,7 +391,7 @@ mod tests {
     fn wrap_code_to_review_states_the_focused_view_in_metadata() {
         let meta = ViewMeta {
             regions: 2,
-            kind: crate::focus::ViewKind::Focused(crate::focus::ChangeNote::Hunks),
+            kind: crate::focus::ViewKind::Focused,
         };
         let out = wrap_code_to_review("  5| x\n", "a.rs", "h", 5, 40, Some(&meta));
         let first = out.lines().nth(1).unwrap();

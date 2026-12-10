@@ -231,6 +231,10 @@ pub struct PipelineConfig {
     pub feedback_store: Option<std::path::PathBuf>,
     /// Per-file changed line ranges from a unified diff (overrides full-file hydration)
     pub diff_ranges: Option<hydration::DiffRanges>,
+    /// The parsed `--diff-file` that `diff_ranges` was read off (#769), kept
+    /// for the hunk text every prompt shows through [`change_view`] (#767).
+    /// `None` with `diff_ranges` set (tests) still names the changed lines.
+    pub parsed_diff: Option<std::sync::Arc<crate::diff::ParsedDiff>>,
     /// Maximum number of lines to send to the LLM for review
     pub max_review_lines: usize,
     /// Framework overrides from CLI --framework flags
@@ -312,6 +316,7 @@ impl Default for PipelineConfig {
             calibrate: true,
             feedback_store: None,
             diff_ranges: None,
+            parsed_diff: None,
             max_review_lines: 500,
             framework_overrides: Vec::new(),
             semaphore: None,
@@ -884,11 +889,20 @@ pub async fn review_file(
                 )
             });
 
+            // #767: the judge is told what changed, on the whole file.
+            let view = change_view(
+                file_path,
+                source,
+                ast.as_ref(),
+                pipeline_config,
+                ViewScope::WholeFile,
+            )?;
             for source_findings in all_sources.iter_mut().skip(1) {
                 let result = crate::judge::judge_findings(
                     source_findings,
                     source,
                     &file_str,
+                    view.as_ref(),
                     &rule_metadata,
                     &cache,
                     cache_path,
@@ -940,17 +954,73 @@ pub async fn review_file(
                 .map(render_hydration_for_grounding)
                 .unwrap_or_default();
 
+            // #767: under --diff-file this prompt (--ensemble, --mode
+            // plan|docs, a run without axes) gets the axes' diff view, so
+            // the model is told what changed. A view is never truncated,
+            // as on the axes path: a focused view is already cut to the
+            // change, and a whole view's hunks sit after the code, where
+            // truncation would drop them.
+            // Plan or docs mode on a non-code file (no AST) sends no diff by
+            // design and says so; decided before any view is built.
+            let withheld = pipeline_config.mode.is_prose() && ast.is_none();
+            let view = if withheld {
+                None
+            } else {
+                change_view(
+                    file_path,
+                    source,
+                    ast.as_ref(),
+                    pipeline_config,
+                    ViewScope::Change {
+                        whole_cap: Some(pipeline_config.max_review_lines),
+                    },
+                )?
+            };
+            let (code, change, truncation_notice) = match view {
+                None if withheld && diff_names_file(file_path, pipeline_config) => (
+                    file_ctx.redacted_code.clone(),
+                    review::ChangeShown::Withheld(PROSE_DIFF_WITHHELD),
+                    file_ctx.truncation_notice.clone(),
+                ),
+                None => (
+                    file_ctx.redacted_code.clone(),
+                    review::ChangeShown::NoDiff,
+                    file_ctx.truncation_notice.clone(),
+                ),
+                Some(view) => {
+                    // A whole view over the cap shows its first lines and
+                    // the whole change; the model and the user are told.
+                    // Only a capped whole view: a focused view is an
+                    // excerpt by design, stated in its metadata, and
+                    // "lines 1-N" would misplace it (#787).
+                    let notice = view.is_capped().then(|| {
+                        eprintln!(
+                            "Note: {}: the diff view is capped at {} of {} lines (the review line cap); the change after it is sent in full",
+                            redact::for_log(&file_str, 1024),
+                            view.kept_lines,
+                            view.total_lines
+                        );
+                        format!("lines 1-{} of {}", view.kept_lines, view.total_lines)
+                    });
+                    (
+                        redact::redact_secrets(&view.text),
+                        review::ChangeShown::View((&view).into()),
+                        notice,
+                    )
+                }
+            };
             let req = ReviewRequest {
                 file_path: file_str.clone(),
                 language: lang_str.clone(),
-                code: file_ctx.redacted_code.clone(),
+                code,
                 hydration_context: file_ctx.hydration_context.clone(),
                 framework_docs: file_ctx.framework_docs.clone(),
                 feedback_precedents: file_ctx.feedback_precedents.clone(),
                 context_block: file_ctx.context_block.clone(),
-                truncation_notice: file_ctx.truncation_notice.clone(),
+                truncation_notice: truncation_notice.clone(),
                 focus: pipeline_config.focus.clone(),
                 mode: pipeline_config.mode,
+                change,
             };
 
             let prompt = review::build_review_prompt(&req);
@@ -983,7 +1053,7 @@ pub async fn review_file(
                                     f.normalize_line_range();
                                 }
                                 let n_findings = findings.len();
-                                if let Some(notice) = &file_ctx.truncation_notice {
+                                if let Some(notice) = &truncation_notice {
                                     for f in &mut findings {
                                         if matches!(f.source, crate::finding::Source::Llm(_)) {
                                             f.based_on_excerpt = Some(notice.clone());
@@ -1740,6 +1810,7 @@ pub fn render_context_for_axes(file_ctx: &FileContext) -> Option<String> {
         truncation_notice: None,
         focus: None,
         mode: crate::review_mode::ReviewMode::Code,
+        change: review::ChangeShown::NoDiff,
     };
     let rendered = review::render_context_sections(&req);
     if rendered.trim().is_empty() {
@@ -1811,6 +1882,90 @@ pub fn classify_findings_for_file(
     };
 
     classify_in_diff(findings, &diff_lines, deletion_only);
+}
+
+/// Why a plan or docs review of a non-code file (no AST) sends no diff
+/// (#767): it reviews the document as it stands. A code file under
+/// `--mode plan|docs` gets the diff view like every other path. Stated in the request metadata so the model does not take
+/// the document for unchanged.
+pub const PROSE_DIFF_WITHHELD: &str = "plan and docs reviews read the whole document as it stands";
+
+/// Which view of a file a prompt gets under `--diff-file` (#767).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewScope {
+    /// The axes' view (#762): the changed functions when a focused view is
+    /// worth it, else the whole file, then what changed. For prompts that
+    /// review the change. `whole_cap` bounds the code lines of a whole view
+    /// (the single-prompt path's `max_review_lines`); `None` sends it all.
+    Change { whole_cap: Option<usize> },
+    /// Every line, then what changed. For the judge, which rules on
+    /// findings anywhere in the file, so an omitted region would hide the
+    /// code it is asked about.
+    WholeFile,
+}
+
+/// The one place a prompt's view of a file under `--diff-file` is built
+/// (#767): the axes (`build_review_file`), the single-prompt path
+/// (`--ensemble`, `--mode plan|docs`, no axes), `--deep` and the judge all
+/// come through here, so no path can show the model the file without the
+/// change. `tests/diff_view_chokepoint_guard.rs` fails if another site
+/// calls the `focus` renderers.
+///
+/// `None` without a diff; the caller then sends the plain file, as before.
+/// A file the diff never mentions still gets a view (the whole file, no
+/// changed lines), so the model is told it is not part of the change.
+///
+/// `Err` when the diff does not match the file (a stale `--diff-file`):
+/// its hunks cannot be redacted against the file, so nothing is sent
+/// (#787). `run_review` checks every file this way before any model call.
+pub fn change_view(
+    file_path: &Path,
+    source: &str,
+    ast: Option<&AstContext<'_>>,
+    cfg: &PipelineConfig,
+    scope: ViewScope,
+) -> anyhow::Result<Option<quorum::focus::FocusedView>> {
+    let Some(diff_ranges) = cfg.diff_ranges.as_ref() else {
+        return Ok(None);
+    };
+    let file_str = file_path.to_string_lossy();
+    let changed = diff_lines_for_file(file_path, diff_ranges).unwrap_or_default();
+    // One resolver for every section of the diff, not one project-root walk
+    // per section. The hunks are taken from the whole file and the old file
+    // rebuilt from it, each redacted before anything is cut (#787).
+    let resolver = ReviewPathResolver::for_diff(&file_str);
+    let hunks = match cfg.parsed_diff.as_deref() {
+        Some(d) => quorum::focus::hunks_for_file(d, &|p| resolver.matches(p), source)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", redact::for_log(&file_str, 1024)))?,
+        None => None,
+    };
+    // #787: redact the whole file before any view crops it. A crop (the
+    // review cap, a focused region) can split a key, and a half-key matches
+    // no pattern, so redacting the view afterwards (or at `post_json`) is
+    // too late. Every line is kept, so the view's numbers stay right.
+    let redacted = redact::redact_keeping_lines(source);
+    let source = redacted.as_str();
+    Ok(match scope {
+        ViewScope::WholeFile => hunks
+            .as_ref()
+            .map(|h| quorum::focus::whole_view(source, h, None)),
+        ViewScope::Change { whole_cap } => {
+            // No changed line, no span to find.
+            let spans = ast
+                .filter(|_| !changed.is_empty())
+                .map(|a| hydration::function_spans(a.tree, a.language))
+                .unwrap_or_default();
+            quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref(), whole_cap)
+        }
+    })
+}
+
+/// Whether the run's diff names this file at all (changed lines, or only
+/// deletions): what a path that withholds the diff states it left out.
+fn diff_names_file(file_path: &Path, cfg: &PipelineConfig) -> bool {
+    cfg.diff_ranges
+        .as_ref()
+        .is_some_and(|r| diff_lines_for_file(file_path, r).is_some())
 }
 
 /// The new-side changed ranges of `diff_ranges` that belong to `file_path`,

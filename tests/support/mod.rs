@@ -431,3 +431,25 @@ pub fn quorum_live(home: &Path) -> Command {
     }
     cmd
 }
+
+/// Whether `ast-grep` is in PATH, for a test whose subject is an ast-grep
+/// rule hit (the judge judges nothing else). Without it such a test has
+/// nothing to observe: on a developer machine it says so and the caller
+/// returns; under CI (`CI` set, as on GitHub Actions) it panics, because CI
+/// installs a pinned ast-grep (`.github/workflows/ci.yml`) and a skip there
+/// would pass while testing nothing (#767).
+#[must_use]
+pub fn require_ast_grep(reason: &str) -> bool {
+    let present = std::process::Command::new("ast-grep")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !present {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "ast-grep is not in PATH under CI, so {reason}; install it in the workflow"
+        );
+        eprintln!("skipping: ast-grep is not in PATH, so {reason}");
+    }
+    present
+}

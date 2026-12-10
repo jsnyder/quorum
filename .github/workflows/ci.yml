@@ -38,6 +38,12 @@ jobs:
         with:
           path: ~/.quorum/models
           key: fastembed-bge-small-en-v1.5-${{ matrix.os }}
+      # The judge only judges ast-grep rule hits, so its tests need the CLI.
+      # Without it they used to skip and pass while testing nothing;
+      # `support::require_ast_grep` now fails them when CI is set (#767).
+      # Pinned so a new release cannot change which rules fire.
+      - name: install ast-grep
+        run: npm install --global @ast-grep/cli@0.51.3
       - name: cargo test --workspace
         run: cargo test --workspace --locked
 

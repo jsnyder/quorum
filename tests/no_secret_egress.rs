@@ -154,3 +154,248 @@ fn redaction_does_not_touch_the_authorization_header() {
         "review process did not exit cleanly"
     );
 }
+
+/// PEM body lines, each distinctive and shaped like base64.
+fn key_line(i: usize) -> String {
+    format!("KEYBODY{i:03}{}", "Ab9+/".repeat(11))
+}
+
+/// Run a `--diff-file` review in a git repository and return every body.
+fn diff_review_bodies(
+    files: &[(&str, String)],
+    diff: &str,
+    subject: &str,
+    args: &[&str],
+) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    for (name, text) in files {
+        std::fs::write(tmp.path().join(name), text).unwrap();
+    }
+    let diff_path = tmp.path().join("change.patch");
+    std::fs::write(&diff_path, diff).unwrap();
+    let (_out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .args(args)
+            .arg(tmp.path().join(subject));
+        cmd.output().unwrap()
+    });
+    sent.iter().map(|b| b.to_string()).collect()
+}
+
+fn assert_no_key_body(label: &str, bodies: &[String]) {
+    assert!(
+        !bodies.is_empty(),
+        "{label}: no request reached the endpoint"
+    );
+    for b in bodies {
+        assert!(
+            !b.contains("KEYBODY"),
+            "{label}: private-key material reached the endpoint (body not printed: it holds the fixture key)"
+        );
+    }
+}
+
+/// #787: under `--diff-file` a view crops the file (here the 500-line
+/// review cap of the single-prompt path, on a new file). Cropping through a
+/// key left the BEGIN half with no END, which the block pattern never
+/// matched, so the half-key reached the model. The source is now redacted
+/// whole before any view is cut.
+#[test]
+fn a_key_straddling_the_review_cap_does_not_leave_the_process() {
+    let mut src = String::new();
+    for i in 1..490 {
+        src.push_str(&format!("// line {i}\n"));
+    }
+    src.push_str("const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\n");
+    for i in 0..30 {
+        src.push_str(&key_line(i));
+        src.push('\n');
+    }
+    src.push_str("-----END RSA PRIVATE KEY-----\";\n");
+    for i in 0..80 {
+        src.push_str(&format!("// tail {i}\n"));
+    }
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    let n = src.lines().count();
+    let diff = format!(
+        "diff --git a/big.rs b/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/big.rs\n@@ -0,0 +1,{n} @@\n{added}"
+    );
+    let bodies = diff_review_bodies(
+        &[("big.rs", src)],
+        &diff,
+        "big.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert_no_key_body("--ensemble capped view", &bodies);
+    assert!(
+        bodies.iter().any(|b| b.contains("lines 1-500 of")),
+        "the view must be the capped one, or this proves nothing"
+    );
+}
+
+/// #787: a focused view whose region starts and ends inside a key carries
+/// no marker at all, so no pattern can recognise what it shows; nor can the
+/// hunk, whose `-` line is the old key. Only redacting the whole file
+/// before the crop, and masking the hunk lines that fall on redacted lines,
+/// keeps it in. The axes path (the default).
+#[test]
+fn a_focused_view_inside_a_key_does_not_leave_the_process() {
+    let mut src = String::from("const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\n");
+    for i in 0..100 {
+        src.push_str(&key_line(i));
+        src.push('\n');
+    }
+    src.push_str("-----END RSA PRIVATE KEY-----\";\n");
+    for i in 0..400 {
+        src.push_str(&format!("// filler {i}\n"));
+    }
+    // Line 52 is key_line(50); the diff changes it.
+    let changed = 52;
+    let old = format!("OLD{}", key_line(50));
+    let diff = format!(
+        "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -{s},3 +{s},3 @@\n {a}\n-{old}\n+{new}\n {b}\n",
+        s = changed - 1,
+        a = key_line(49),
+        new = key_line(50),
+        b = key_line(51),
+    );
+    let bodies = diff_review_bodies(&[("k.rs", src)], &diff, "k.rs", &[]);
+    assert_no_key_body("axes focused view", &bodies);
+    assert!(
+        bodies.iter().all(|b| b.contains("focused")),
+        "every request must carry the focused view, or this proves nothing"
+    );
+}
+
+/// Codex round 5 on #787: with `-U0`, `let password =` becoming
+/// `let message =` and its quoted value replaced, with an unchanged blank
+/// line between, are two hunks. No hunk holds keyword and value together,
+/// and the new file's assignment is harmless, so the old value went out.
+#[test]
+fn a_credential_split_across_two_hunks_does_not_leave_the_process() {
+    let src = "fn a() {}\nlet message =\n\n    \"hello world\";\nfn b() {}\n".to_string();
+    let diff = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -2 +2 @@\n-let password =\n+let message =\n@@ -4 +4 @@\n-    \"OLDSECRETVALUE-xyz\";\n+    \"hello world\";\n";
+    let bodies = diff_review_bodies(
+        &[("c.rs", src)],
+        diff,
+        "c.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert!(!bodies.is_empty(), "no request reached the endpoint");
+    for b in &bodies {
+        assert!(
+            !b.contains("OLDSECRETVALUE"),
+            "the old credential reached the endpoint"
+        );
+    }
+    assert!(
+        bodies.iter().all(|b| b.contains("+let message =")),
+        "the hunks must be sent, or this proves nothing"
+    );
+}
+
+/// A diff that does not match the file under review (a stale
+/// `--diff-file`) cannot be mapped onto it, so its hunks cannot be
+/// redacted against the whole file. The run stops before any model call
+/// and names the file, rather than send the hunks as they are.
+#[test]
+fn a_diff_that_does_not_match_the_file_is_exit_3_naming_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    std::fs::write(tmp.path().join("c.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    let diff_path = tmp.path().join("change.patch");
+    std::fs::write(
+        &diff_path,
+        "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -1,2 +1,2 @@\n fn a() {}\n-fn old() {}\n+fn not_in_the_file() {}\n",
+    )
+    .unwrap();
+    let (out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(tmp.path().join("c.rs"))
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("c.rs") && stderr.contains("does not match"),
+        "the error must name the file:\n{stderr}"
+    );
+    assert!(
+        sent.is_empty(),
+        "no model call on a diff that does not match"
+    );
+}
+
+/// Codex on #787: a diff that removes a multiline `password =` assignment
+/// and inserts a line before the new one. The old credential is in no file
+/// on disk, and the hunk's `-` prefixes broke the pattern; it reached the
+/// model under `--ensemble`.
+#[test]
+fn a_replaced_multiline_credential_does_not_leave_the_process() {
+    let src = "fn a() {}\nlet note = 1;\nlet password =\n    \"NEWSECRETVALUE-xyz\";\nfn b() {}\n"
+        .to_string();
+    let diff = "diff --git a/c.rs b/c.rs\n--- a/c.rs\n+++ b/c.rs\n@@ -2,2 +2,3 @@\n-let password =\n-    \"OLDSECRETVALUE-xyz\";\n+let note = 1;\n+let password =\n+    \"NEWSECRETVALUE-xyz\";\n";
+    let bodies = diff_review_bodies(
+        &[("c.rs", src)],
+        diff,
+        "c.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert!(!bodies.is_empty(), "no request reached the endpoint");
+    for b in &bodies {
+        assert!(
+            !b.contains("OLDSECRETVALUE") && !b.contains("NEWSECRETVALUE"),
+            "a credential reached the endpoint"
+        );
+    }
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("unified diff for this file")),
+        "the hunk must be sent, or this proves nothing"
+    );
+}
+
+/// Codex on #787: a zero-context (`-U0`) diff that deletes one line inside
+/// a key is a hunk of one `-` line with no neighbour to take a mask from.
+/// The old key line went to the model under `--ensemble`.
+#[test]
+fn a_zero_context_deletion_inside_a_key_does_not_leave_the_process() {
+    let mut src = String::from("const KEY: &str = \"-----BEGIN RSA PRIVATE KEY-----\n");
+    for i in 0..100 {
+        src.push_str(&key_line(i));
+        src.push('\n');
+    }
+    src.push_str("-----END RSA PRIVATE KEY-----\";\n");
+    for i in 0..100 {
+        src.push_str(&format!("// filler {i}\n"));
+    }
+    // The old file had one more key line after new line 51.
+    let diff = format!(
+        "diff --git a/k.rs b/k.rs\n--- a/k.rs\n+++ b/k.rs\n@@ -52,1 +51,0 @@\n-OLD{}\n",
+        key_line(999)
+    );
+    let bodies = diff_review_bodies(
+        &[("k.rs", src)],
+        &diff,
+        "k.rs",
+        &["--ensemble", "--model", "model-a"],
+    );
+    assert_no_key_body("--ensemble -U0 deletion", &bodies);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| b.contains("unified diff for this file")),
+        "the hunk must be sent, or this proves nothing"
+    );
+}
