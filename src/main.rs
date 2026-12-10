@@ -1630,6 +1630,102 @@ async fn axes_context_for_file(
     }
 }
 
+/// A `--diff-file` read and parsed: the text (sent as is to the daemon,
+/// #786), the one strict parse, and the ranges read off it (#769). `ranges`
+/// is `None` for a diff that names no changed file.
+struct LoadedDiff {
+    text: String,
+    parsed: diff::ParsedDiff,
+    ranges: Option<hydration::DiffRanges>,
+}
+
+/// Read and parse `--diff-file`, for the local and the daemon review alike.
+/// The parsed diff is kept for the review input, which shows the model the
+/// hunks themselves; the ranges alone lose every deleted line. One parse
+/// feeds both (#769), so they cannot disagree about a file.
+///
+/// `Ok(None)` without the flag. `Err` after printing the reason: a
+/// diff-scoped review was asked for, so reviewing whole files instead would
+/// answer a different question (fail fast).
+fn load_diff_file(opts: &cli::ReviewOpts) -> Result<Option<LoadedDiff>, ()> {
+    let Some(diff_path) = opts.diff_file.as_deref() else {
+        return Ok(None);
+    };
+    // Untrusted file content (the path) reaches the terminal: neutralised
+    // like every other log sink.
+    let shown_path = || redact::for_log(&diff_path.display().to_string(), 1024);
+    let text = std::fs::read_to_string(diff_path).map_err(|e| {
+        eprintln!("Error: cannot read diff file {}: {}", shown_path(), e);
+    })?;
+    let parsed = diff::ParsedDiff::parse(&text).map_err(|e| {
+        eprintln!(
+            "Error: {}: {}. Regenerate it with `git diff` (hunk counts must match their bodies).",
+            shown_path(),
+            redact::for_log(&e.to_string(), 2048)
+        );
+    })?;
+    let ranges = parsed.ranges();
+    if ranges.is_empty() {
+        return Ok(Some(LoadedDiff {
+            text,
+            parsed,
+            ranges: None,
+        }));
+    }
+    eprintln!(
+        "Diff-aware: scoping hydration to {} changed file(s)",
+        ranges.len()
+    );
+    // Every finding in a file the diff never mentions counts as outside it,
+    // so a path mismatch would hide a whole file.
+    let absent: Vec<String> = opts
+        .files
+        .iter()
+        .filter(|f| pipeline::diff_lines_for_file(f, &ranges).is_none())
+        .map(|f| f.display().to_string())
+        .collect();
+    if !absent.is_empty() {
+        eprintln!(
+            "Note: {} reviewed file(s) not in the diff, every finding in them counts as outside it: {}",
+            absent.len(),
+            absent.join(", ")
+        );
+    }
+    Ok(Some(LoadedDiff {
+        text,
+        parsed,
+        ranges: Some(ranges),
+    }))
+}
+
+/// #787: every hunk shown is taken from the whole file, and the old file
+/// rebuilt from it, both redacted first. A diff that does not match a file
+/// under review (a stale `--diff-file`) cannot be mapped onto it, so its
+/// hunks cannot be redacted: false (after naming the file) before any model
+/// call, rather than send them as they are. An unreadable file is left to
+/// the review loop to report.
+fn diff_matches_every_file(files: &[std::path::PathBuf], cfg: &PipelineConfig) -> bool {
+    if cfg.diff_ranges.is_none() {
+        return true;
+    }
+    for file_path in files {
+        let Ok(source) = std::fs::read_to_string(file_path) else {
+            continue;
+        };
+        if let Err(e) = pipeline::change_view(
+            file_path,
+            &source,
+            None,
+            cfg,
+            pipeline::ViewScope::WholeFile,
+        ) {
+            eprintln!("Error: {e}");
+            return false;
+        }
+    }
+    true
+}
+
 /// What happens to a file's findings once every producer for that file has
 /// run (#639): hide the ones stamped outside the diff (a model finding
 /// inside a changed function is rescued), then apply the project's
@@ -2888,17 +2984,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
-    // The daemon reviews whole files and is never sent the diff, so a
-    // diff-scoped review through it would neither show the model what
-    // changed nor hide findings outside the change (#767). It used to accept
-    // the flag and ignore it.
-    if opts.daemon && opts.diff_file.is_some() {
-        eprintln!(
-            "error: --diff-file is not supported with --daemon: the daemon reviews whole files and is never sent the diff. Drop --daemon for a diff-scoped review."
-        );
-        return 3;
-    }
-
     // If --daemon flag is set, send requests to running daemon
     if opts.daemon {
         // The daemon path uses reqwest::blocking and synchronous file I/O.
@@ -3109,66 +3194,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
 
     // Parse diff file if provided for change-scoped review
-    // The parsed diff is kept for the focused review input, which shows the
-    // model the hunks themselves; the ranges alone lose every deleted line.
-    // One parse feeds both (#769), so they cannot disagree about a file.
-    let mut parsed_diff: Option<diff::ParsedDiff> = None;
-    let diff_ranges = if let Some(ref diff_path) = opts.diff_file {
-        match std::fs::read_to_string(diff_path) {
-            Ok(diff_content) => {
-                let parsed = match diff::ParsedDiff::parse(&diff_content) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // Untrusted file content (the path) reaches the
-                        // terminal: neutralised like every other log sink.
-                        eprintln!(
-                            "Error: {}: {}. Regenerate it with `git diff` (hunk counts must match their bodies).",
-                            redact::for_log(&diff_path.display().to_string(), 1024),
-                            redact::for_log(&e.to_string(), 2048)
-                        );
-                        return 3;
-                    }
-                };
-                let ranges = parsed.ranges();
-                parsed_diff = Some(parsed);
-                if !ranges.is_empty() {
-                    eprintln!(
-                        "Diff-aware: scoping hydration to {} changed file(s)",
-                        ranges.len()
-                    );
-                    // Every finding in a file the diff never mentions counts as
-                    // outside it, so a path mismatch would hide a whole file.
-                    let absent: Vec<String> = opts
-                        .files
-                        .iter()
-                        .filter(|f| pipeline::diff_lines_for_file(f, &ranges).is_none())
-                        .map(|f| f.display().to_string())
-                        .collect();
-                    if !absent.is_empty() {
-                        eprintln!(
-                            "Note: {} reviewed file(s) not in the diff, every finding in them counts as outside it: {}",
-                            absent.len(),
-                            absent.join(", ")
-                        );
-                    }
-                    Some(ranges)
-                } else {
-                    None
-                }
-            }
-            Err(e) => {
-                // A diff-scoped review was asked for: reviewing whole files
-                // instead would answer a different question (fail fast).
-                eprintln!(
-                    "Error: cannot read diff file {}: {}",
-                    redact::for_log(&diff_path.display().to_string(), 1024),
-                    e
-                );
-                return 3;
-            }
-        }
-    } else {
-        None
+    let (parsed_diff, diff_ranges) = match load_diff_file(&opts) {
+        Ok(Some(LoadedDiff {
+            text: _,
+            parsed,
+            ranges,
+        })) => (Some(parsed), ranges),
+        Ok(None) => (None, None),
+        Err(()) => return 3,
     };
 
     let parsed_diff = parsed_diff.map(std::sync::Arc::new);
@@ -3562,28 +3595,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         println!("{}", output::format_legend());
     }
 
-    // #787: every hunk shown is taken from the whole file, and the old file
-    // rebuilt from it, both redacted first. A diff that does not match a
-    // file under review (a stale `--diff-file`) cannot be mapped onto it,
-    // so its hunks cannot be redacted: stop before any model call, naming
-    // the file, rather than send them as they are.
-    if pipeline_cfg.diff_ranges.is_some() {
-        for file_path in &opts.files {
-            // An unreadable file is reported by the review loop below.
-            let Ok(source) = std::fs::read_to_string(file_path) else {
-                continue;
-            };
-            if let Err(e) = pipeline::change_view(
-                file_path,
-                &source,
-                None,
-                &pipeline_cfg,
-                pipeline::ViewScope::WholeFile,
-            ) {
-                eprintln!("Error: {e}");
-                return 3;
-            }
-        }
+    if !diff_matches_every_file(&opts.files, &pipeline_cfg) {
+        return 3;
     }
 
     if opts.parallel == 1 || opts.files.len() <= 1 {
@@ -5054,6 +5067,37 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // #786: `--diff-file` is read, parsed and checked against every file
+    // here, with the local path's messages, before the daemon is asked. The
+    // daemon is sent the text and parses and checks it again: it builds the
+    // view the model sees, through `pipeline::change_view` like every path.
+    let (diff_text, diff_cfg) = match load_diff_file(opts) {
+        Ok(Some(LoadedDiff {
+            text,
+            parsed,
+            ranges,
+        })) => (
+            Some(text),
+            PipelineConfig {
+                diff_ranges: ranges,
+                parsed_diff: Some(std::sync::Arc::new(parsed)),
+                ..Default::default()
+            },
+        ),
+        Ok(None) => (None, PipelineConfig::default()),
+        Err(()) => return 3,
+    };
+    if !diff_matches_every_file(&opts.files, &diff_cfg) {
+        return 3;
+    }
+    // The rescue ranges for hiding out-of-diff findings, as `settle_file_findings`.
+    let hide_outside = diff_cfg
+        .diff_ranges
+        .as_ref()
+        .filter(|_| !opts.show_out_of_diff);
+    let parse_cache = cache::ParseCache::new(16);
+    let mut hidden_out_of_diff = 0usize;
+
     // The daemon is always local. Bypass ambient system proxies so a proxy
     // cannot turn a healthy loopback daemon into a misleading 4xx/5xx result.
     // #570: no redirect policy set, deliberately. This client talks only to
@@ -5125,28 +5169,61 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
             }
         };
 
+        // With a diff, the absolute path: the daemon matches the diff's
+        // paths against the file's git root, and a relative path would be
+        // resolved against the daemon's working directory, not this one.
+        let sent_path = match diff_text {
+            Some(_) => std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.clone()),
+            None => file_path.clone(),
+        };
         let body = serde_json::json!({
-            "file_path": file_path.to_string_lossy(),
+            "file_path": sent_path.to_string_lossy(),
             "code": source,
             "models": daemon_models,
             "complexity_threshold": opts.complexity_threshold,
+            "diff": diff_text,
         });
 
         match client.post(format!("{}/review", base)).json(&body).send() {
             Ok(resp) if resp.status().is_success() => {
                 match resp.json::<http_server::ReviewResponse>() {
+                    // #786: a daemon older than the `diff` field ignores it
+                    // and reviews the whole file. Its answer is not a
+                    // diff-scoped review, so it is not shown as one.
+                    Ok(review) if diff_text.is_some() && !review.diff_applied => {
+                        eprintln!(
+                            "Error: the daemon on port {} did not confirm it reviewed {} against --diff-file; it is likely older than this client and reviewed the whole file. Restart it with `quorum daemon`, or drop --daemon.",
+                            opts.daemon_port,
+                            file_path.display()
+                        );
+                        return 3;
+                    }
                     Ok(review) => {
+                        // The daemon stamped `in_diff`; findings outside the
+                        // change are hidden here, in the one settle step. The
+                        // daemon path has never applied `.quorum/suppress.toml`
+                        // and still does not (no rules passed).
+                        let file_str = file_path.to_string_lossy();
+                        let mut settled =
+                            deep_file_result(review.findings, file_path, &file_str, None);
+                        settle_file_findings(
+                            &mut settled,
+                            file_path,
+                            &source,
+                            parser::Language::from_path(file_path),
+                            &parse_cache,
+                            hide_outside,
+                            &[],
+                        );
+                        hidden_out_of_diff += settled.hidden_out_of_diff.len();
+                        let findings = settled.findings;
                         let cache_note = if review.cache_hit { " (cached)" } else { "" };
                         if !use_json {
-                            let file_str = file_path.to_string_lossy();
                             eprint!("{}{}", file_str, cache_note);
                             eprintln!();
-                            print!(
-                                "{}",
-                                output::format_review(&file_str, &review.findings, &style)
-                            );
+                            print!("{}", output::format_review(&file_str, &findings, &style));
                         }
-                        all_findings.extend(review.findings);
+                        all_findings.extend(findings);
                     }
                     Err(e) => {
                         had_errors = true;
@@ -5200,6 +5277,11 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                 return 3;
             }
         }
+    }
+    if hidden_out_of_diff > 0 {
+        eprintln!(
+            "{hidden_out_of_diff} outside the diff hidden (run with --show-out-of-diff to see them)"
+        );
     }
 
     let code = output::compute_exit_code(&all_findings);

@@ -548,17 +548,216 @@ fn deep_says_so_when_the_diff_itself_is_cut() {
     );
 }
 
-/// The daemon has no diff path: it reviews whole files and never sees the
-/// patch. `--daemon --diff-file` used to accept the flag and ignore it.
+/// #786: the daemon is sent the diff and builds the same view, so its
+/// request to the model carries the hunks. It used to be sent no diff,
+/// then (#767) `--daemon --diff-file` was refused.
 #[test]
-fn daemon_with_a_diff_file_is_exit_3_before_any_request() {
+fn daemon_prompt_carries_the_diff() {
     let (_dir, subject_path, diff_path) = project();
     let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::daemon::review_on_cassette(
+        home.path(),
+        "rust_unwrap_finding",
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "a daemon diff review completes; stderr:\n{stderr}"
+    );
+    assert_eq!(sent.len(), 1, "one model call; stderr:\n{stderr}");
+    let prompt = prompt_of(&sent[0]);
+    assert_diff_shown("--daemon", &prompt);
+    assert!(
+        !prompt.contains("SENTINEL_FAR_AWAY_BODY"),
+        "the view is the focused one, not the whole file:\n{prompt}"
+    );
+}
+
+/// `review --daemon` with the given args against a fresh AST-only daemon.
+fn review_on_ast_daemon(home: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let daemon_home = tempfile::tempdir().unwrap();
+    let daemon = support::daemon::start(
+        || support::quorum_std_with_quorum_home(daemon_home.path()),
+        daemon_home.path(),
+    );
+    support::quorum(home)
+        .arg("review")
+        .arg("--daemon")
+        .arg("--json")
+        .arg("--daemon-port")
+        .arg(daemon.port.to_string())
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// A daemon diff review hides findings outside the change, as the CLI
+/// does, and `--show-out-of-diff` shows them. The subject's only `unwrap`
+/// is in `far_away_untouched`, which the diff does not touch.
+#[test]
+fn daemon_diff_review_hides_findings_outside_the_diff() {
+    let (dir, subject_path, diff_path) = project();
+    let src = subject().replace(
+        "\"SENTINEL_FAR_AWAY_BODY\"",
+        "Some(\"SENTINEL_FAR_AWAY_BODY\").unwrap()",
+    );
+    let src = src.replace(
+        "    let n: i32 = text.parse().unwrap();\n",
+        "    let n: i32 = text.parse().unwrap_or(1);\n",
+    );
+    std::fs::write(&subject_path, &src).unwrap();
+    std::fs::write(
+        &diff_path,
+        SUBJECT_DIFF.replace(
+            "+    let n: i32 = text.parse().unwrap();",
+            "+    let n: i32 = text.parse().unwrap_or(1);",
+        ),
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let args = [
+        "--diff-file".as_ref(),
+        diff_path.as_os_str(),
+        subject_path.as_os_str(),
+    ];
+
+    let hidden = review_on_ast_daemon(home.path(), &args);
+    let stderr = String::from_utf8_lossy(&hidden.stderr);
+    let stdout = String::from_utf8_lossy(&hidden.stdout);
+    assert_eq!(
+        hidden.status.code(),
+        Some(0),
+        "stderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    assert!(!stdout.contains("unwrap"), "{stdout}");
+    assert!(
+        stderr.contains("outside the diff hidden"),
+        "the hiding is announced; stderr:\n{stderr}"
+    );
+
+    let mut shown_args = args.to_vec();
+    shown_args.push("--show-out-of-diff".as_ref());
+    let shown = review_on_ast_daemon(home.path(), &shown_args);
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        stdout.contains("unwrap") && stdout.contains("\"in_diff\": false"),
+        "{stdout}"
+    );
+    drop(dir);
+}
+
+/// A malformed diff fails before the daemon is asked, with the parser's
+/// reason: never a plain-file review.
+#[test]
+fn daemon_with_a_malformed_diff_is_exit_3() {
+    let (_dir, subject_path, diff_path) = project();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/subject.rs b/src/subject.rs\n--- a/src/subject.rs\n+++ b/src/subject.rs\n@@ -1,9 +1,9 @@\n fn changed(text: &str) -> i32 {\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("Regenerate it with `git diff`"), "{stderr}");
+}
+
+/// A diff that does not match the file (stale) fails before the daemon is
+/// asked, naming the file, as on the local paths (#787).
+#[test]
+fn daemon_with_a_diff_that_does_not_match_is_exit_3() {
+    let (_dir, subject_path, diff_path) = project();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/subject.rs b/src/subject.rs\n--- a/src/subject.rs\n+++ b/src/subject.rs\n@@ -1,2 +1,2 @@\n fn changed(text: &str) -> i32 {\n-    old();\n+    not_in_the_file();\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let out = review_on_ast_daemon(
+        home.path(),
+        &[
+            "--diff-file".as_ref(),
+            diff_path.as_os_str(),
+            subject_path.as_os_str(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("subject.rs"), "{stderr}");
+}
+
+/// A daemon older than #786 that answers `/health` and `/review` but never
+/// confirms the diff: it ignored the unknown `diff` field. Serves two
+/// requests and returns them.
+fn old_daemon() -> (u16, std::thread::JoinHandle<Vec<String>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut head = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&line);
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let reply = if head.starts_with("GET /health") {
+                r#"{"status":"ok","version":"0.0.0","cache_size":0,"cache_hits":0,"cache_misses":0}"#
+            } else {
+                r#"{"findings":[],"cache_hit":false}"#
+            };
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            seen.push(head + &String::from_utf8_lossy(&body));
+        }
+        seen
+    });
+    (port, handle)
+}
+
+/// Version skew: a daemon that does not confirm it used the diff reviewed
+/// the whole file. That answer is refused (exit 3), not shown as a
+/// diff-scoped review.
+#[test]
+fn a_daemon_that_does_not_confirm_the_diff_is_exit_3() {
+    let (_dir, subject_path, diff_path) = project();
+    let home = tempfile::tempdir().unwrap();
+    let (port, server) = old_daemon();
     let out = support::quorum(home.path())
         .arg("review")
         .arg("--daemon")
+        .arg("--json")
         .arg("--daemon-port")
-        .arg("9")
+        .arg(port.to_string())
         .arg("--diff-file")
         .arg(&diff_path)
         .arg(&subject_path)
@@ -566,8 +765,11 @@ fn daemon_with_a_diff_file_is_exit_3_before_any_request() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("did not confirm"), "{stderr}");
+    let seen = server.join().unwrap();
     assert!(
-        stderr.contains("--diff-file is not supported with --daemon"),
-        "{stderr}"
+        seen[1].contains("\"diff\":") && seen[1].contains("unwrap_or(0)"),
+        "the request carries the diff: {}",
+        seen[1]
     );
 }
