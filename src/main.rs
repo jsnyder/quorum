@@ -5422,18 +5422,13 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     if diff_failed {
         return 3;
     }
-    let code = output::compute_exit_code(&all_findings);
+    // #795: a file that failed to review makes the run exit 3 even when
+    // other files have findings, as on the CLI path (#753). Completed files'
+    // findings are still written above.
     if had_errors {
-        // A daemon review is incomplete when any input or response failed.
-        // Preserve finding severity for completed files, but never report a
-        // clean review after a partial failure.
-        if all_findings.is_empty() {
-            3
-        } else {
-            code.max(1)
-        }
+        3
     } else {
-        code
+        output::compute_exit_code(&all_findings)
     }
 }
 
@@ -5750,7 +5745,7 @@ mod daemon_review_tests {
     }
 
     #[test]
-    fn partial_daemon_failure_is_never_reported_clean() {
+    fn a_failed_daemon_file_is_exit_3_even_with_findings() {
         let finding = quorum::finding::FindingBuilder::new()
             .severity(quorum::finding::Severity::Info)
             .build();
@@ -5766,7 +5761,9 @@ mod daemon_review_tests {
             &[first.path().to_owned(), second.path().to_owned()],
         ));
         let _log = join_server(server);
-        assert_eq!(result, 1);
+        // #795: a file that failed to review is exit 3, as on the CLI path
+        // (#753), even when another file has findings.
+        assert_eq!(result, 3);
     }
 }
 
