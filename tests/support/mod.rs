@@ -296,6 +296,38 @@ pub fn with_cassette_status<T>(
     cassette: &str,
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
+    with_cassette_on(quorum(home), status, cassette, f)
+}
+
+/// [`quorum`] run from a copy of the binary placed in `dir`, so a test can
+/// put files next to the executable. The binary reads `<exe dir>/skills/`
+/// (`main.rs`, `bundled_skills_dir`); in `target/debug` nothing is there, so
+/// without this no test can see what a stale directory beside an installed
+/// or `target/release` binary does to a review.
+///
+/// A hard link when `dir` is on the same filesystem as the build (cheap: the
+/// debug binary is over 100 MB), else a copy.
+pub fn quorum_relocated(home: &Path, dir: &Path) -> Command {
+    let built = assert_cmd::cargo::cargo_bin("quorum");
+    let placed = dir.join(built.file_name().expect("binary has a file name"));
+    if std::fs::hard_link(&built, &placed).is_err() {
+        std::fs::copy(&built, &placed).expect("copy the quorum binary");
+    }
+    let mut cmd = Command::new(placed);
+    cmd.env("HOME", home).env("USERPROFILE", home);
+    sanitize(&mut cmd);
+    cmd
+}
+
+/// [`with_cassette_status`] for a command built by another helper here, such
+/// as [`quorum_relocated`]. Takes the `Command` rather than a binary path so
+/// the env stripping cannot be skipped.
+pub fn with_cassette_on<T>(
+    base: Command,
+    status: u16,
+    cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -328,7 +360,7 @@ pub fn with_cassette_status<T>(
         server
     });
 
-    let mut cmd = quorum(home);
+    let mut cmd = base;
     cmd.env("QUORUM_BASE_URL", server.uri())
         .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
         .env("QUORUM_API_KEY", "sk-cassette-not-a-real-key");

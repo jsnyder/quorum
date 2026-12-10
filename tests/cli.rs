@@ -756,6 +756,111 @@ fn named_axis_selections_expand_at_the_wire() {
     }
 }
 
+/// The binary also loads `skills/*.toml` from its own directory, and a file
+/// there used to replace the built-in axis of the same name without a word.
+/// `target/release/skills/` still held the June 10 manifests, from before
+/// #631 added `test_files_only`, so an eval/real run of main 8129322 sent
+/// `testing-antipatterns` to all 222 files where v0.36.0 sent it to 63
+/// (correctness and security ran their June prompts too). A copy that differs
+/// from the built-in manifest must stop the run, naming the file, before any
+/// call is made.
+#[test]
+fn a_stale_manifest_next_to_the_binary_cannot_replace_a_built_in_axis() {
+    let shipped = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/testing-antipatterns.toml"),
+    )
+    .unwrap();
+    assert!(
+        shipped.contains("\ntest_files_only = true\n"),
+        "the fixture models a copy from before the gate; the shipped manifest must have it"
+    );
+    let stale = shipped.replace("\ntest_files_only = true\n", "\n");
+
+    let bin_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bin_dir.path().join("skills")).unwrap();
+    let stale_path = bin_dir.path().join("skills/testing-antipatterns.toml");
+    std::fs::write(&stale_path, stale).unwrap();
+
+    let proj = tempfile::tempdir().unwrap();
+    let plain = proj.path().join("lib.rs");
+    std::fs::write(
+        &plain,
+        "pub fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_on(
+        support::quorum_relocated(home.path(), bin_dir.path()),
+        200,
+        "rust_unwrap_finding",
+        |mut cmd| {
+            cmd.arg("review")
+                .arg("--json")
+                .arg("--skip-context7")
+                .arg(&plain)
+                .output()
+                .unwrap()
+        },
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        sent.len(),
+        0,
+        "a stale manifest beside the binary must not reach the model ({} calls); stderr: {stderr}",
+        sent.len()
+    );
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(
+        stderr.contains(&stale_path.display().to_string()) && stderr.contains("built-in"),
+        "the error must name the file and what it would replace: {stderr}"
+    );
+}
+
+/// The other half: a copy identical to the built-in manifest changes
+/// nothing, so a directory beside an installed binary that matches the
+/// build still reviews, and the gate still holds (two calls, not three).
+#[test]
+fn an_identical_manifest_next_to_the_binary_is_accepted() {
+    let shipped = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("skills/testing-antipatterns.toml"),
+    )
+    .unwrap();
+    let bin_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(bin_dir.path().join("skills")).unwrap();
+    std::fs::write(
+        bin_dir.path().join("skills/testing-antipatterns.toml"),
+        shipped,
+    )
+    .unwrap();
+    let proj = tempfile::tempdir().unwrap();
+    let plain = proj.path().join("lib.rs");
+    std::fs::write(
+        &plain,
+        "pub fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_on(
+        support::quorum_relocated(home.path(), bin_dir.path()),
+        200,
+        "rust_unwrap_finding",
+        |mut cmd| {
+            cmd.arg("review")
+                .arg("--json")
+                .arg("--skip-context7")
+                .arg(&plain)
+                .output()
+                .unwrap()
+        },
+    );
+    assert!(
+        out.status.code().is_some_and(|c| c < 3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(sent.len(), 2, "correctness and security only");
+}
+
 /// #639: `--deep --diff-file` went straight from the agent loop to output,
 /// never stamping `in_diff` or hiding what fell outside the diff. The
 /// cassette's finding is on line 2, inside `untouched`; the diff changes

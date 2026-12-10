@@ -326,6 +326,9 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The `source_path` directory of a manifest compiled into the binary.
+const EMBEDDED_SOURCE_DIR: &str = "<embedded>";
+
 fn load_embedded_skills(
     skills_by_name: &mut HashMap<String, LoadedSkill>,
     bundled_namespaces: &mut HashMap<String, String>,
@@ -342,7 +345,7 @@ fn load_embedded_skills(
             LoadedSkill {
                 manifest,
                 trust_tier: TrustTier::Bundled,
-                source_path: PathBuf::from(format!("<embedded>/{filename}")),
+                source_path: Path::new(EMBEDDED_SOURCE_DIR).join(filename),
                 manifest_sha256: sha,
             },
         );
@@ -352,7 +355,11 @@ fn load_embedded_skills(
 /// Load skill manifests from embedded defaults, bundled directory, and user directory.
 ///
 /// Phase 0: embedded skills compiled into the binary (always available).
-/// Phase 1: filesystem `bundled_dir/skills/*.toml` (overrides embedded on name collision).
+/// Phase 1: filesystem `bundled_dir/skills/*.toml`. May add skills; a file
+///          that differs from the embedded manifest of the same name is an
+///          error, not an override (a stale copy beside the binary silently
+///          replaced three axes with their June prompts and dropped #631's
+///          `test_files_only` gate). Deliberate overrides go in Phase 2.
 /// Phase 2: `user_dir/skills/*.toml` (overrides bundled on name collision).
 ///
 /// Calibration namespace collisions across tiers are a hard error: if a user
@@ -626,6 +633,30 @@ fn load_from_dir(
         }
 
         let sha = canonical_sha256(&manifest)?;
+
+        // The bundled directory is the one beside the binary. Nothing ships
+        // manifests there since they were compiled in (June 2026), so a file
+        // that differs from the compiled-in skill of the same name is a stale
+        // copy, and replacing the built-in quietly is what let `target/release`
+        // run June's prompts without `test_files_only`. Identical copies are
+        // harmless; the user directory is the documented override.
+        if tier == TrustTier::Bundled
+            && let Some(built_in) = skills.get(&manifest.name)
+            && built_in.source_path.starts_with(EMBEDDED_SOURCE_DIR)
+            && built_in.manifest_sha256 != sha
+        {
+            bail!(
+                "skill manifest {} would replace the built-in {:?} skill \
+                 (version {} there, {} built in); manifests are compiled into \
+                 the binary, so a different copy next to it is stale. Delete \
+                 it, or put a deliberate override in the user skills directory \
+                 (<QUORUM_HOME>/skills, default ~/.quorum/skills)",
+                path.display(),
+                manifest.name,
+                manifest.version,
+                built_in.manifest.version,
+            );
+        }
 
         own_namespaces.insert(ns, manifest.name.clone());
 
@@ -1100,7 +1131,9 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(user.path(), "my-security.toml", user_toml);
-        let result = load_skills(bundled.path(), user.path());
+        // Dirs only: with the embedded set loaded, a `security` in the
+        // bundled dir that differs from the built-in is its own error.
+        let result = load_skills_dirs_only(bundled.path(), user.path());
         assert!(result.is_err(), "namespace collision must be a hard error");
         let err_msg = result.unwrap_err().to_string();
         assert!(
@@ -1661,6 +1694,40 @@ primary = "prompt"
                 "embedded skill {name:?} missing from load_skills output: {loaded_names:?}"
             );
         }
+    }
+
+    /// A copy of a built-in manifest beside the binary that differs from it
+    /// (here: `testing-antipatterns` from before #631, with no
+    /// `test_files_only`) is an error naming the file, not a silent
+    /// replacement. An identical copy loads, and the built-in keeps its gate.
+    #[test]
+    fn a_differing_bundled_copy_of_a_built_in_skill_is_an_error() {
+        let shipped = include_str!("../skills/testing-antipatterns.toml");
+        assert!(shipped.contains("\ntest_files_only = true\n"));
+        let user = tempdir().unwrap();
+
+        let stale = tempdir().unwrap();
+        write_skill(
+            stale.path(),
+            "testing-antipatterns.toml",
+            &shipped.replace("\ntest_files_only = true\n", "\n"),
+        );
+        let err = load_skills(stale.path(), user.path())
+            .expect_err("a differing copy must not replace the built-in")
+            .to_string();
+        assert!(
+            err.contains("testing-antipatterns.toml") && err.contains("built-in"),
+            "{err}"
+        );
+
+        let same = tempdir().unwrap();
+        write_skill(same.path(), "testing-antipatterns.toml", shipped);
+        let skills = load_skills(same.path(), user.path()).unwrap();
+        let ta = skills
+            .iter()
+            .find(|s| s.manifest.name == "testing-antipatterns")
+            .unwrap();
+        assert!(ta.manifest.test_files_only);
     }
 
     /// #758: an embedded manifest that does not parse is a build defect. It

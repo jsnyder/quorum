@@ -254,6 +254,38 @@ fn review_with_diff(file: &Path, diff: &Path) -> Vec<String> {
     user_message_per_request(&sent)
 }
 
+/// #631's `test_files_only` gate on the diff path. `--diff-file` builds the
+/// file with `ReviewFile::focused`, which the wire test in `tests/cli.rs`
+/// (whole files only) never reached: a plain file gets the two default axes,
+/// and the same file with a test module outside the focused view gets
+/// `testing-antipatterns` as well, since `is_test` is decided from the whole
+/// source, not the view.
+#[test]
+fn diff_review_gates_the_test_only_axis_on_the_whole_source() {
+    for (tests_module, calls) in [(false, 2), (true, 3)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (subject_path, diff_path) = write_fixture(tmp.path());
+        if tests_module {
+            let mut src = subject();
+            src.push_str("\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n");
+            std::fs::write(&subject_path, src).unwrap();
+        }
+        let bodies = review_with_diff(&subject_path, &diff_path);
+        assert_eq!(
+            bodies.len(),
+            calls,
+            "test module present: {tests_module}; one call per applicable axis"
+        );
+        for body in &bodies {
+            assert_eq!(view_of(body), view("focused", true, false), "{body}");
+            assert!(
+                !body.contains("mod tests"),
+                "the test module is outside the view"
+            );
+        }
+    }
+}
+
 /// #762: a small file whose change keeps most of it takes the whole-file
 /// fallback. The model must still be told what changed: the whole file,
 /// numbered, then the same diff section the focused view carries.

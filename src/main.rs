@@ -2913,9 +2913,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let available_skills = match skill_manifest::load_skills(&bundled_skills_dir, &user_skills_dir)
     {
         Ok(s) => s,
+        // A manifest that cannot be loaded is configuration that failed, so
+        // the run stops (CLAUDE.md, "Fail fast"). It used to log a warning,
+        // hidden at the default level, and review with no axes at all.
         Err(e) => {
-            tracing::warn!(error = %e, "failed to load skill manifests; skills disabled");
-            vec![]
+            eprintln!("error: cannot load skill manifests: {e:#}");
+            return 3;
         }
     };
 
