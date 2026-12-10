@@ -4494,16 +4494,18 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     // A review whose skill axes failed is not clean, even with no findings:
     // that combination is exactly what hid the parser regression for two
-    // months. Floor the status at 1 (warnings) without escalating transient
-    // LLM failures to a tool error. Applied before the GitHub branch too,
-    // which used to return the unfloored code.
+    // months. Applied before the GitHub branch too, which used to return the
+    // unfloored code.
+    //
+    // #753 / #761, fail fast: a file that failed to review, or any axis cell
+    // that failed, is a tool error whatever the other files found. A failed
+    // axis used to floor at 1, the same code as "warnings found", so a run
+    // whose model calls mostly failed (a spent budget) read as a normal
+    // review. Tolerance for transient failures belongs in an explicit retry,
+    // not a softer exit code.
     let floor_incomplete = |code: i32| {
-        // #753, fail fast: a file that failed to review is a tool error,
-        // whatever the other files found.
-        if had_errors {
+        if had_errors || review_incomplete.axes_failed > 0 {
             3
-        } else if review_incomplete.axes_failed > 0 {
-            code.max(1)
         } else {
             code
         }

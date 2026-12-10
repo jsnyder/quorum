@@ -52,10 +52,12 @@ fn failed_axes_are_visible_in_summary_json_and_exit_code() {
         "each cell names its failure class: {cells:?}"
     );
 
+    // #761: exit 1 also means "warnings found", so a script could not tell a
+    // review whose model calls failed from a successful one with findings.
     assert_eq!(
         out.status.code(),
-        Some(1),
-        "an incomplete review with no findings is not exit 0"
+        Some(3),
+        "a failed axis is a tool error (fail fast), not warnings:\n{stderr}"
     );
 }
 
@@ -82,8 +84,16 @@ fn complete_review_carries_no_incomplete_entry() {
             .unwrap()
     });
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("\"incomplete\""), "{stdout}");
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("review incomplete"));
+    assert!(!stderr.contains("review incomplete"));
+    // An all-axes-ok run still exits by its findings: the unwrap finding is
+    // a warning or worse, never a tool error.
+    assert!(
+        matches!(out.status.code(), Some(1 | 2)),
+        "exit {:?}\n{stderr}",
+        out.status.code()
+    );
 }
 
 /// A response cut off by the output-token limit is logged and labelled as

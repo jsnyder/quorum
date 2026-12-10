@@ -366,7 +366,7 @@ The base_url validator requires HTTPS by default, rejects credentials embedded i
 | 0 | Clean (no findings or info-only) |
 | 1 | Warnings (medium severity) |
 | 2 | Critical (high/critical severity) |
-| 3 | Tool error |
+| 3 | Tool error, including any file that failed to review and any skill axis whose model call failed (budget cap, auth, timeout, unparseable answer) |
 
 ## Architecture
 
