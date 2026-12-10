@@ -471,6 +471,34 @@ fn a_malformed_diff_file_is_exit_3_naming_the_line_and_file() {
     assert!(sent.is_empty(), "no model call on a malformed diff");
 }
 
+/// The user asked for a diff-scoped review; a diff file that cannot be read
+/// used to print a warning and review every file whole, as if no diff had
+/// been given. It is exit 3 naming the file, before any model call.
+#[test]
+fn an_unreadable_diff_file_is_exit_3_naming_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (subject_path, _diff_path) = write_fixture(tmp.path());
+    let missing = tmp.path().join("no-such.patch");
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&missing)
+            .arg(&subject_path)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(
+        stderr.contains("Error: cannot read diff file") && stderr.contains("no-such.patch"),
+        "the error must name the file:\n{stderr}"
+    );
+    assert!(sent.is_empty(), "no model call without the diff");
+}
+
 /// The diff names a changed line in small.rs, but no hunk text can be cut
 /// out for it: its only hunk header is longer than the hunk byte cap, so
 /// nothing of it fits. The run must say so on stderr, and the model must

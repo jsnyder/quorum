@@ -2046,6 +2046,53 @@ fn resolve_axes(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod post_to_pr_tests {
+    use super::*;
+
+    fn req(base: &str, diff: &str) -> github_report::PostReviewRequest {
+        github_report::PostReviewRequest {
+            owner: "acme".into(),
+            repo: "widget".into(),
+            pr_number: 7,
+            token: "ghp_testtoken".into(),
+            findings: vec![],
+            diff_text: diff.into(),
+            version: "0.0.0".into(),
+            incomplete: None,
+            run_id: "01RUN".into(),
+            commit_sha: "deadbeef".into(),
+            api_base_url: Some(base.to_string()),
+            bot_login: None,
+        }
+    }
+
+    /// #769: a PR diff that does not parse posts nothing, and the run is
+    /// exit 3 whatever the review found (as a failed file is, #753). Any
+    /// other post failure keeps the review's code, as before.
+    #[tokio::test]
+    async fn a_malformed_pr_diff_is_exit_3_and_posts_nothing() {
+        let server = wiremock::MockServer::start().await;
+        let client = reqwest::Client::new();
+        let malformed = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n";
+        assert_eq!(
+            post_to_pr(&client, &req(&server.uri(), malformed), 1).await,
+            3
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+        // The server has no routes, so this post fails with a 404: the
+        // review's code stands.
+        let fine = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
+        assert_eq!(post_to_pr(&client, &req(&server.uri(), fine), 1).await, 1);
+    }
+}
+
+#[cfg(test)]
 mod axes_tests {
     use super::*;
 
@@ -3063,12 +3110,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 }
             }
             Err(e) => {
+                // A diff-scoped review was asked for: reviewing whole files
+                // instead would answer a different question (fail fast).
                 eprintln!(
-                    "Warning: Could not read diff file {}: {}",
-                    diff_path.display(),
+                    "Error: cannot read diff file {}: {}",
+                    redact::for_log(&diff_path.display().to_string(), 1024),
                     e
                 );
-                None
+                return 3;
             }
         }
     } else {
@@ -4749,33 +4798,52 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             bot_login: ctx.bot_login,
         };
 
-        eprint!(
-            "Posting {} findings to PR #{}...",
-            req.findings.len(),
-            pr_number
-        );
-        match github_report::post_review(&client, &req).await {
-            Ok(result) => {
-                if let Some(dismissed) = result.dismissed_previous {
-                    eprint!(" dismissed review {}...", dismissed);
-                }
-                eprintln!(
-                    " done ({} inline, {} in summary, {} already posted)",
-                    result.inline_count, result.body_count, result.carried_count
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "\nError: GitHub post failed: {} (review exit code preserved: {})",
-                    e, review_exit
-                );
-            }
-        }
-
-        return review_exit;
+        return post_to_pr(&client, &req, review_exit).await;
     }
 
     floor_incomplete(output::compute_exit_code(&all_findings))
+}
+
+/// Post the review to the PR and return the run's exit code. A PR diff that
+/// does not parse (#769) posts nothing and is exit 3, floored like a failed
+/// file (#753/#761): no comment position read from it could be trusted.
+/// Any other post failure keeps `review_exit`.
+async fn post_to_pr(
+    client: &reqwest::Client,
+    req: &github_report::PostReviewRequest,
+    review_exit: i32,
+) -> i32 {
+    eprint!(
+        "Posting {} findings to PR #{}...",
+        req.findings.len(),
+        req.pr_number
+    );
+    match github_report::post_review(client, req).await {
+        Ok(result) => {
+            if let Some(dismissed) = result.dismissed_previous {
+                eprint!(" dismissed review {}...", dismissed);
+            }
+            eprintln!(
+                " done ({} inline, {} in summary, {} already posted)",
+                result.inline_count, result.body_count, result.carried_count
+            );
+            review_exit
+        }
+        Err(github_report::GitHubReportError::MalformedDiff(e)) => {
+            eprintln!(
+                "\nError: GitHub post failed, nothing posted: the PR diff is unusable: {}",
+                redact::for_log(&e.to_string(), 2048)
+            );
+            3
+        }
+        Err(e) => {
+            eprintln!(
+                "\nError: GitHub post failed: {} (review exit code preserved: {})",
+                e, review_exit
+            );
+            review_exit
+        }
+    }
 }
 
 /// Relevance gate: a detected linter is only worth surfacing in this review's
