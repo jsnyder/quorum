@@ -1,0 +1,1883 @@
+{
+ "model": "gpt-6.1-terra",
+ "started": "2026-12-10T19:55:54.727126+00:00",
+ "quorum": "main 0c58af6 (release build)",
+ "runs": [
+  {
+   "axis": "correctness",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [
+    {
+     "title": "Even split discards the remainder",
+     "line_start": 24,
+     "line_end": 25,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Discount truncates instead of rounding",
+     "line_start": 30,
+     "line_end": 30,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Month index 12 passes the bounds check",
+     "line_start": 45,
+     "line_end": 46,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 29.4,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 29.1s using gpt-6.1-terra: 3 finding(s), 2140 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [
+    {
+     "title": "Zero-capacity window panics on push",
+     "line_start": 15,
+     "line_end": 16,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Mean of an empty window returns NaN instead of None",
+     "line_start": 23,
+     "line_end": 24,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Requesting more samples than available panics",
+     "line_start": 29,
+     "line_end": 30,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Above includes samples equal to the threshold",
+     "line_start": 33,
+     "line_end": 35,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "NaN samples invalidate percentile ordering",
+     "line_start": 43,
+     "line_end": 44,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 22.0,
+    "retried": false,
+    "stderr_tail": "RUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 21.9s using gpt-6.1-terra: 5 finding(s), 1 speculative withheld (run with --judge to evaluate them)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [
+    {
+     "title": "Return an error for unsuccessful whoami responses",
+     "line_start": 22,
+     "line_end": 28,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 3.7,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.6s using gpt-6.1-terra: 1 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [
+    {
+     "title": "Login reads a body that Express never parses",
+     "line_start": 38,
+     "line_end": 39,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Proxy corrupts binary upstream responses",
+     "line_start": 11,
+     "line_end": 12,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 8.4,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 8.4s using gpt-6.1-terra: 2 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [
+    {
+     "title": "Settings import fails with current PyYAML",
+     "line_start": 41,
+     "line_end": 41,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 5.5,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 5.5s using gpt-6.1-terra: 4 finding(s)",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 1.3,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.3s using gpt-6.1-terra: 1 finding(s)",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [],
+   "meta": {
+    "exit": 1,
+    "secs": 1.9,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.9s using gpt-6.1-terra: 4 finding(s)",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [
+    {
+     "title": "Return the inserted invoice ID, not the affected-row count",
+     "line_start": 44,
+     "line_end": 54,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Do not classify every customer lookup failure as not found",
+     "line_start": 35,
+     "line_end": 35,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Do not silently substitute a VAT rate for an unconfigured country",
+     "line_start": 38,
+     "line_end": 39,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Avoid precision loss when calculating invoice totals",
+     "line_start": 43,
+     "line_end": 43,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 20.2,
+    "retried": false,
+    "stderr_tail": "ex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 20.2s using gpt-6.1-terra: 4 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [
+    {
+     "title": "Invoice is committed before email failure is reported",
+     "line_start": 74,
+     "line_end": 77,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Invoice email lacks an HTML content type",
+     "line_start": 81,
+     "line_end": 83,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Long invoices lose items below the PDF page",
+     "line_start": 92,
+     "line_end": 96,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 10.0,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 9.9s using gpt-6.1-terra: 3 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [
+    {
+     "title": "Nested lists remain shared in cloned records",
+     "line_start": 26,
+     "line_end": 27,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 10.3,
+    "retried": false,
+    "stderr_tail": "ex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 10.2s using gpt-6.1-terra: 1 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [
+    {
+     "title": "Whitespace trimming leaves carriage returns and Unicode whitespace",
+     "line_start": 10,
+     "line_end": 14,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Cache writes silently discard filesystem errors",
+     "line_start": 49,
+     "line_end": 50,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 14.2,
+    "retried": false,
+    "stderr_tail": "RUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 14.1s using gpt-6.1-terra: 2 finding(s), 2 speculative withheld (run with --judge to evaluate them)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [
+    {
+     "title": "HTTP error responses are treated as manifests",
+     "line_start": 14,
+     "line_end": 14,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Concurrent fetches are not spaced out",
+     "line_start": 14,
+     "line_end": 16,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Missing firmware field silently produces an empty value",
+     "line_start": 17,
+     "line_end": 21,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 8.4,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 8.3s using gpt-6.1-terra: 3 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [
+    {
+     "title": "Orders reuse the same stock without decrementing it",
+     "line_start": 50,
+     "line_end": 55,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "CSV fields are not quoted or escaped individually",
+     "line_start": 69,
+     "line_end": 71,
+     "severity": "high",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Quantity totals can overflow",
+     "line_start": 37,
+     "line_end": 37,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Unused grand total can overflow and abort reconciliation",
+     "line_start": 60,
+     "line_end": 60,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    },
+    {
+     "title": "Unchanged stock at multiple locations is reported as moved",
+     "line_start": 80,
+     "line_end": 84,
+     "severity": "medium",
+     "category": "correctness",
+     "originating_skill": "correctness"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 9.6,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 9.5s using gpt-6.1-terra: 5 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "correctness",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.5,
+    "retried": false,
+    "stderr_tail": "dex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.5s using gpt-6.1-terra: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.7,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.7s using gpt-6.1-terra: 0 finding(s), 1393 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 1.7,
+    "retried": false,
+    "stderr_tail": "rd\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.7s using gpt-6.1-terra: 0 finding(s), 1 speculative withheld (run with --judge to evaluate them), 1573 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [
+    {
+     "title": "Client accepts plaintext HTTP endpoints",
+     "line_start": 13,
+     "line_end": 17,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "TLS certificate verification is disabled",
+     "line_start": 14,
+     "line_end": 16,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Bearer tokens are written to logs",
+     "line_start": 20,
+     "line_end": 21,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Passwords are stored as unsalted MD5 hashes",
+     "line_start": 32,
+     "line_end": 35,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 7.4,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.4s using gpt-6.1-terra: 4 finding(s), 1438 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [
+    {
+     "title": "Unrestricted proxy allows server-side request forgery",
+     "line_start": 9,
+     "line_end": 12,
+     "severity": "critical",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Redirects bypass the proxy host allowlist",
+     "line_start": 17,
+     "line_end": 22,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Session tokens use a non-cryptographic random generator",
+     "line_start": 26,
+     "line_end": 31,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Login query interpolates an attacker-controlled email",
+     "line_start": 39,
+     "line_end": 41,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Login redirects to an unvalidated destination",
+     "line_start": 47,
+     "line_end": 48,
+     "severity": "medium",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 35.3,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 35.2s using gpt-6.1-terra: 5 finding(s), 1513 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [
+    {
+     "title": "Shell injection in document conversion",
+     "line_start": 33,
+     "line_end": 35,
+     "severity": "critical",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Uploaded filename permits arbitrary file writes",
+     "line_start": 16,
+     "line_end": 18,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Potential unsafe YAML deserialization",
+     "line_start": 41,
+     "line_end": 41,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 7.3,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.2s using gpt-6.1-terra: 6 finding(s), 1314 prompt tokens reported cached by the provider",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.3,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.2s using gpt-6.1-terra: 1 finding(s), 1729 prompt tokens reported cached by the provider",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [
+    {
+     "title": "Predictable temporary database path permits symlink attacks",
+     "line_start": 51,
+     "line_end": 55,
+     "severity": "low",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 7.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.2s using gpt-6.1-terra: 5 finding(s), 1565 prompt tokens reported cached by the provider",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [
+    {
+     "title": "Invoice operations lack customer ownership checks",
+     "line_start": 29,
+     "line_end": 35,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Invoice amounts are accepted without range validation",
+     "line_start": 31,
+     "line_end": 51,
+     "severity": "medium",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 18.3,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 18.3s using gpt-6.1-terra: 2 finding(s), 1749 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [
+    {
+     "title": "Passwords are stored using unsalted SHA-256",
+     "line_start": 65,
+     "line_end": 67,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Password reset tokens are sent over unencrypted SMTP",
+     "line_start": 85,
+     "line_end": 87,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    },
+    {
+     "title": "Invoice HTML interpolates unescaped customer data",
+     "line_start": 33,
+     "line_end": 40,
+     "severity": "medium",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 9.4,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 9.3s using gpt-6.1-terra: 3 finding(s), 3055 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 8.9,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 8.8s using gpt-6.1-terra: 0 finding(s), 1540 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [
+    {
+     "title": "Cache keys can escape the storage root",
+     "line_start": 46,
+     "line_end": 50,
+     "severity": "high",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 17.0,
+    "retried": false,
+    "stderr_tail": "d\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 16.9s using gpt-6.1-terra: 1 finding(s), 2 speculative withheld (run with --judge to evaluate them), 2105 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 4.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 4.1s using gpt-6.1-terra: 0 finding(s), 1696 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [
+    {
+     "title": "Stock fields can inject records into the finance CSV",
+     "line_start": 69,
+     "line_end": 71,
+     "severity": "medium",
+     "category": "security",
+     "originating_skill": "security"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 7.3,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.2s using gpt-6.1-terra: 1 finding(s), 2006 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "security",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.4,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.3s using gpt-6.1-terra: 0 finding(s), 1582 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.3,
+    "retried": false,
+    "stderr_tail": "bled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s), 1 speculative withheld (run with --judge to evaluate them)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.2,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [],
+   "meta": {
+    "exit": 2,
+    "secs": 0.2,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 3 finding(s)",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [
+    {
+     "title": "Length test depends on another test's insert",
+     "line_start": 26,
+     "line_end": 30,
+     "severity": "high",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Capacity test asserts only a constant",
+     "line_start": 53,
+     "line_end": 55,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Expiry test relies on real time and sleeping",
+     "line_start": 35,
+     "line_end": 38,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Missing-key test discards the result",
+     "line_start": 59,
+     "line_end": 61,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Error test requires exact message wording",
+     "line_start": 69,
+     "line_end": 72,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 15.2,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 15.0s using gpt-6.1-terra: 6 finding(s), 1729 prompt tokens reported cached by the provider",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [
+    {
+     "title": "Rejection test catches its own assertion failure",
+     "line_start": 59,
+     "line_end": 64,
+     "severity": "high",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Fetch test depends on live staging and a configured token",
+     "line_start": 24,
+     "line_end": 27,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Fetch test only exercises a configured mock",
+     "line_start": 37,
+     "line_end": 40,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Persistence test only verifies SQLite operations",
+     "line_start": 43,
+     "line_end": 48,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Shared database file persists across test runs",
+     "line_start": 51,
+     "line_end": 56,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    },
+    {
+     "title": "Age test depends on elapsed wall-clock time",
+     "line_start": 19,
+     "line_end": 21,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "testing-antipatterns"
+    }
+   ],
+   "meta": {
+    "exit": 2,
+    "secs": 10.9,
+    "retried": false,
+    "stderr_tail": "via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 10.7s using gpt-6.1-terra: 10 finding(s), 1565 prompt tokens reported cached by the provider",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.3,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.2s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.0s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "bled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s), 2 speculative withheld (run with --judge to evaluate them)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "testing-antipatterns",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 0.1,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 0.1s AST-only: 0 finding(s)",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.1,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.0s using gpt-6.1-terra: 0 finding(s), 1393 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 5.1,
+    "retried": false,
+    "stderr_tail": "rd\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 5.0s using gpt-6.1-terra: 0 finding(s), 1 speculative withheld (run with --judge to evaluate them), 1573 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [
+    {
+     "title": "layering: File deduplication utility lives in the auth module",
+     "line_start": 37,
+     "line_end": 41,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 5.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 5.1s using gpt-6.1-terra: 1 finding(s), 1438 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.6,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.5s using gpt-6.1-terra: 0 finding(s), 1513 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [],
+   "meta": {
+    "exit": 2,
+    "secs": 2.7,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.5s using gpt-6.1-terra: 3 finding(s), 1314 prompt tokens reported cached by the provider",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.8,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.7s using gpt-6.1-terra: 1 finding(s), 1729 prompt tokens reported cached by the provider",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [],
+   "meta": {
+    "exit": 1,
+    "secs": 2.0,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.9s using gpt-6.1-terra: 4 finding(s), 1565 prompt tokens reported cached by the provider",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [
+    {
+     "title": "layering: Invoice tax policy lives in the HTTP handler",
+     "line_start": 33,
+     "line_end": 43,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    },
+    {
+     "title": "coupling: Handler bypasses the database abstraction",
+     "line_start": 44,
+     "line_end": 53,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    },
+    {
+     "title": "boundary: Database error type exposed by HTTP handler",
+     "line_start": 58,
+     "line_end": 62,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 20.7,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 20.6s using gpt-6.1-terra: 3 finding(s), 1749 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [
+    {
+     "title": "god-object: PortalService owns unrelated portal capabilities",
+     "line_start": 44,
+     "line_end": 50,
+     "severity": "medium",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    },
+    {
+     "title": "layering: Invoice domain object owns HTML rendering",
+     "line_start": 33,
+     "line_end": 40,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    },
+    {
+     "title": "boundary: Payment service exposes Stripe's Charge type",
+     "line_start": 70,
+     "line_end": 71,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 6.7,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 6.5s using gpt-6.1-terra: 3 finding(s), 3055 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 7.9,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.7s using gpt-6.1-terra: 0 finding(s), 1540 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [
+    {
+     "title": "layering: Cache storage is implemented in the string and path helpers module",
+     "line_start": 34,
+     "line_end": 61,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 14.8,
+    "retried": false,
+    "stderr_tail": "d\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 14.1s using gpt-6.1-terra: 1 finding(s), 2 speculative withheld (run with --judge to evaluate them), 2105 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 5.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.4s using gpt-6.1-terra: 0 finding(s), 1696 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.8s using gpt-6.1-terra: 0 finding(s), 2006 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "architecture",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [
+    {
+     "title": "coupling: Report rendering reads configuration directly",
+     "line_start": 63,
+     "line_end": 66,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "architecture"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 8.0,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.6s using gpt-6.1-terra: 1 finding(s), 1582 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [
+    {
+     "title": "stdlib: Replace the balance loop with sum",
+     "line_start": 15,
+     "line_end": 19,
+     "severity": "info",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 9.7,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 9.4s using gpt-6.1-terra: 1 finding(s), 1393 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 4.5,
+    "retried": false,
+    "stderr_tail": "rd\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 4.0s using gpt-6.1-terra: 0 finding(s), 1 speculative withheld (run with --judge to evaluate them), 1573 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 2.8,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.4s using gpt-6.1-terra: 0 finding(s), 1438 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.9s using gpt-6.1-terra: 0 finding(s), 1513 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [],
+   "meta": {
+    "exit": 2,
+    "secs": 7.5,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 4.0s using gpt-6.1-terra: 3 finding(s), 1314 prompt tokens reported cached by the provider",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 5.6,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 4.6s using gpt-6.1-terra: 1 finding(s), 1729 prompt tokens reported cached by the provider",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [],
+   "meta": {
+    "exit": 1,
+    "secs": 2.9,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.4s using gpt-6.1-terra: 4 finding(s), 1565 prompt tokens reported cached by the provider",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 6.9,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 6.4s using gpt-6.1-terra: 0 finding(s), 1749 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.4,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.8s using gpt-6.1-terra: 0 finding(s), 3055 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [
+    {
+     "title": "stdlib: Replace the largest-value loop with max",
+     "line_start": 13,
+     "line_end": 17,
+     "severity": "info",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 15.0,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 11.2s using gpt-6.1-terra: 1 finding(s), 1540 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [
+    {
+     "title": "stdlib: Replace manual whitespace trimming with trim_matches",
+     "line_start": 7,
+     "line_end": 16,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    },
+    {
+     "title": "stdlib: Replace prefix loop with starts_with",
+     "line_start": 21,
+     "line_end": 31,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    },
+    {
+     "title": "delete: Remove unused legacy byte formatter",
+     "line_start": 91,
+     "line_end": 101,
+     "severity": "low",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    },
+    {
+     "title": "shrink: Return the extension check directly",
+     "line_start": 66,
+     "line_end": 70,
+     "severity": "info",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 36.9,
+    "retried": false,
+    "stderr_tail": "d\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 36.6s using gpt-6.1-terra: 4 finding(s), 2 speculative withheld (run with --judge to evaluate them), 2105 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.0,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.3s using gpt-6.1-terra: 0 finding(s), 1696 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [
+    {
+     "title": "delete: Remove redundant string conversion",
+     "line_start": 70,
+     "line_end": 70,
+     "severity": "info",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 3.3,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.2s using gpt-6.1-terra: 1 finding(s), 2006 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "simplicity",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [
+    {
+     "title": "shrink: Replace the active-tenant loop with a list comprehension",
+     "line_start": 51,
+     "line_end": 55,
+     "severity": "info",
+     "category": "maintainability",
+     "originating_skill": "simplicity"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 5.9,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 5.7s using gpt-6.1-terra: 1 finding(s), 1582 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "correctness",
+   "file": "correctness/ledger.py",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 1.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.1s using gpt-6.1-terra: 0 finding(s), 1393 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "correctness",
+   "file": "correctness/window.rs",
+   "findings": [
+    {
+     "title": "complexity: Avoid shifting the window on every push",
+     "line_start": 15,
+     "line_end": 18,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "complexity: Select the percentile without sorting the whole window",
+     "line_start": 43,
+     "line_end": 46,
+     "severity": "low",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 18.0,
+    "retried": false,
+    "stderr_tail": "d\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 17.9s using gpt-6.1-terra: 2 finding(s), 1 speculative withheld (run with --judge to evaluate them), 1573 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "security",
+   "file": "security/auth.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 1.7,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.6s using gpt-6.1-terra: 0 finding(s), 1438 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "security",
+   "file": "security/proxy.ts",
+   "findings": [
+    {
+     "title": "io: Move password derivation off the event loop",
+     "line_start": 53,
+     "line_end": 53,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 7.8,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.6s using gpt-6.1-terra: 1 finding(s), 1513 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "security",
+   "file": "security/upload.py",
+   "findings": [],
+   "meta": {
+    "exit": 2,
+    "secs": 2.3,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 2.3s using gpt-6.1-terra: 3 finding(s), 1314 prompt tokens reported cached by the provider",
+    "rule_findings": 3
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/cache_tests.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.8,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.7s using gpt-6.1-terra: 1 finding(s), 1729 prompt tokens reported cached by the provider",
+    "rule_findings": 1
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "testing-antipatterns",
+   "file": "testing-antipatterns/test_api.py",
+   "findings": [],
+   "meta": {
+    "exit": 1,
+    "secs": 3.1,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 1.8s using gpt-6.1-terra: 4 finding(s), 1565 prompt tokens reported cached by the provider",
+    "rule_findings": 4
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "architecture",
+   "file": "architecture/handlers.rs",
+   "findings": [
+    {
+     "title": "io: Move synchronous SQLite execution off the async executor",
+     "line_start": 44,
+     "line_end": 53,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 21.0,
+    "retried": false,
+    "stderr_tail": " via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 20.8s using gpt-6.1-terra: 1 finding(s), 2139 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "architecture",
+   "file": "architecture/service.py",
+   "findings": [
+    {
+     "title": "io: Aggregate revenue in the database",
+     "line_start": 99,
+     "line_end": 101,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 3.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.1s using gpt-6.1-terra: 1 finding(s), 3055 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/helpers.py",
+   "findings": [
+    {
+     "title": "allocation: Avoid copying the list when finding its largest value",
+     "line_start": 14,
+     "line_end": 14,
+     "severity": "low",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 0,
+    "secs": 9.2,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 9.1s using gpt-6.1-terra: 1 finding(s), 1540 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "simplicity",
+   "file": "simplicity/util.rs",
+   "findings": [],
+   "meta": {
+    "exit": 0,
+    "secs": 3.3,
+    "retried": false,
+    "stderr_tail": "rd\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 3.2s using gpt-6.1-terra: 0 finding(s), 2 speculative withheld (run with --judge to evaluate them), 2105 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "performance",
+   "file": "performance/fetcher.rs",
+   "findings": [
+    {
+     "title": "io: Avoid sleeping on a Tokio worker thread",
+     "line_start": 15,
+     "line_end": 16,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "io: Read only the cache schema line",
+     "line_start": 30,
+     "line_end": 32,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "complexity: Avoid repeated synchronous checksum work",
+     "line_start": 53,
+     "line_end": 63,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 9.0,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 8.8s using gpt-6.1-terra: 3 finding(s), 1696 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "performance",
+   "file": "performance/inventory.rs",
+   "findings": [
+    {
+     "title": "complexity: Detect duplicate SKUs in one pass",
+     "line_start": 23,
+     "line_end": 28,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "clone: Avoid copying the stock feed to sum quantities",
+     "line_start": 58,
+     "line_end": 60,
+     "severity": "low",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "allocation: Avoid temporary strings for every CSV row",
+     "line_start": 68,
+     "line_end": 71,
+     "severity": "low",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 7.5,
+    "retried": false,
+    "stderr_tail": "\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 7.4s using gpt-6.1-terra: 3 finding(s), 2006 prompt tokens reported cached by the provider\nWarning: failed to write review log: database or disk is full",
+    "rule_findings": 0
+   }
+  },
+  {
+   "axis": "performance",
+   "corpus_axis": "performance",
+   "file": "performance/reports.py",
+   "findings": [
+    {
+     "title": "io: Issue a database query per tenant",
+     "line_start": 29,
+     "line_end": 33,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "io: Reloading configuration for every usage row",
+     "line_start": 42,
+     "line_end": 44,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    },
+    {
+     "title": "complexity: List membership makes churn filtering quadratic",
+     "line_start": 51,
+     "line_end": 54,
+     "severity": "medium",
+     "category": "performance",
+     "originating_skill": "performance"
+    }
+   ],
+   "meta": {
+    "exit": 1,
+    "secs": 6.4,
+    "retried": false,
+    "stderr_tail": "d via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nFeedbackIndex: embedding model unavailable (embeddings disabled via QUORUM_DISABLE_EMBEDDINGS), falling back to BM25+Jaccard\nReviewed 1 file(s) in 6.3s using gpt-6.1-terra: 3 finding(s), 1582 prompt tokens reported cached by the provider",
+    "rule_findings": 0
+   }
+  }
+ ],
+ "finished": "2026-12-10T20:06:01.376511+00:00"
+}

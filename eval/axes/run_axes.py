@@ -257,6 +257,30 @@ def aggregate(raw: dict) -> dict:
     return table
 
 
+def parse_axes(spec: str) -> list[str]:
+    """Comma-separated axes, each once: a repeat would double its cells and its hits."""
+    return list(dict.fromkeys(a.strip() for a in spec.split(",") if a.strip()))
+
+
+def gate(table: dict, min_hits: int, max_decoys: int, max_noise: int) -> list[str]:
+    """Breaches of the monthly gate, summed over every axis in the table.
+
+    Recall alone let precision drift through (#814): a run that doubles its
+    noise, falls for decoys or loses cells to errors must fail too.
+    """
+    total = {k: sum(t[k] for t in table.values()) for k in ("hits", "decoy_hits", "noise", "errors")}
+    out = []
+    if total["hits"] < min_hits:
+        out.append(f"hits {total['hits']} < floor {min_hits}")
+    if total["decoy_hits"] > max_decoys:
+        out.append(f"decoy hits {total['decoy_hits']} > ceiling {max_decoys}")
+    if total["noise"] > max_noise:
+        out.append(f"noise {total['noise']} > ceiling {max_noise}")
+    if total["errors"]:
+        out.append(f"{total['errors']} cell(s) errored")
+    return out
+
+
 def render(table: dict, model: str) -> str:
     lines = [f"axes eval -- model {model}", ""]
     lines.append(f"{'axis':22s} files planted hits recall  emitted precision decoys noise dups  out-of-lane(violations)  errors  secs")
@@ -284,7 +308,20 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=RESULTS)
     ap.add_argument("--in-lane-only", action="store_true", help="skip the cross-corpus runs")
     ap.add_argument("--score", type=Path, help="re-score a saved results file instead of running")
+    ap.add_argument("--min-hits", type=int, help="gate: exit 1 below this many planted-defect hits (all axes)")
+    ap.add_argument("--max-decoys", type=int, help="gate: exit 1 above this many decoy hits (default 0)")
+    ap.add_argument("--max-noise", type=int, help="gate: exit 1 above this much in-lane noise (default 0)")
     args = ap.parse_args()
+    if args.min_hits is None and (args.max_decoys is not None or args.max_noise is not None):
+        ap.error("--max-decoys/--max-noise need --min-hits, which turns the gate on")
+
+    def finish(table: dict) -> int:
+        """Exit 1 on any gate breach, once --min-hits turns the gate on."""
+        if args.min_hits is None:
+            return 0
+        breaches = gate(table, args.min_hits, args.max_decoys or 0, args.max_noise or 0)
+        print("\ngate: " + ("; ".join(breaches) if breaches else "pass"))
+        return 1 if breaches else 0
 
     if args.score:
         raw = json.loads(args.score.read_text())
@@ -293,9 +330,9 @@ def main() -> int:
             r["score"] = score_file(r["findings"], gt_by_file[corpus_key(r["file"])])
         table = aggregate(raw)
         print(render(table, raw["model"]))
-        return 0
+        return finish(table)
 
-    axes = [a.strip() for a in args.axes.split(",") if a.strip()]
+    axes = parse_axes(args.axes)
     files = corpus_files()
     model_label = args.model or "default"
     raw = {"model": model_label, "started": datetime.now(timezone.utc).isoformat(), "quorum": args.quorum, "runs": []}
@@ -328,7 +365,7 @@ def main() -> int:
     table = aggregate(raw)
     print(render(table, model_label))
     print(f"\nraw results: {out}")
-    return 0
+    return finish(table)
 
 
 if __name__ == "__main__":

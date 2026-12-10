@@ -9,6 +9,7 @@ eval/axes/run_axes.py                      # every axis on every file, quorum's 
 eval/axes/run_axes.py --model claude-opus-5
 eval/axes/run_axes.py --quorum target/debug/quorum --in-lane-only   # a branch build, own corpora only
 eval/axes/run_axes.py --score results/<raw>.json                     # re-score saved output after a ground-truth edit
+eval/axes/run_axes.py --min-hits 44 --max-decoys N --max-noise N      # gate (exit 1 on a breach or any errored cell); what the monthly workflow runs (#814)
 ```
 
 Each cell is `quorum review <file> --json --no-cache --skip-context7 --axes <axis>` under an isolated `HOME`, so verdicts recorded on real code cannot suppress planted ones. Only findings the axis itself produced count; AST and ast-grep rule hits are tallied separately.
