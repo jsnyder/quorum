@@ -4846,7 +4846,17 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     // the local daemon on 127.0.0.1, which never redirects, and it carries no
     // credential. Reviewed with the other four clients; left on the default
     // rather than overlooked.
-    let client = match reqwest::blocking::Client::builder().no_proxy().build() {
+    //
+    // Timeout: QUORUM_HTTP_TIMEOUT when set, else reqwest's blocking default
+    // (30 s). The blocking client has one timeout, which bounds the request
+    // and every body read, so a daemon that stalls mid-body cannot hang the
+    // client (#779). There is no separate per-read setting to map
+    // QUORUM_HTTP_READ_TIMEOUT to.
+    let mut builder = reqwest::blocking::Client::builder().no_proxy();
+    if let Some(timeout) = llm_client::HttpTimeouts::total_override_from_env() {
+        builder = builder.timeout(timeout);
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(e) => {
             eprintln!("Error: Could not create daemon HTTP client: {}", e);

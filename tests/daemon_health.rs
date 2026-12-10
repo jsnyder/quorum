@@ -61,9 +61,11 @@ fn unhealthy_daemon_is_reported_without_false_fallback_message() {
 }
 
 /// Quorum CI on #779: a daemon that sends an error status and then stalls
-/// on the body must not hang the client. The blocking client applies its
-/// timeout to every body read (30 s default), so the read fails and the
-/// status is still reported.
+/// on the body must not hang the client. The daemon client's timeout
+/// (QUORUM_HTTP_TIMEOUT, else reqwest's 30 s) bounds every body read, so the
+/// read fails and the status is still reported. Set to 1 s here so the test
+/// takes about a second; this is also the test that proves the env var
+/// reaches the daemon client.
 #[test]
 fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -103,6 +105,7 @@ fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
     std::fs::write(&file, "fn main() {}\n").unwrap();
     let started = Instant::now();
     let output = support::quorum_with_quorum_home(home.path())
+        .env("QUORUM_HTTP_TIMEOUT", "1")
         .args([
             "review",
             "--daemon",
@@ -111,7 +114,7 @@ fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
             &port.to_string(),
             file.to_str().unwrap(),
         ])
-        .timeout(Duration::from_secs(90))
+        .timeout(Duration::from_secs(20))
         .output()
         .unwrap();
     let elapsed = started.elapsed();
@@ -125,7 +128,7 @@ fn a_daemon_error_body_that_stalls_does_not_hang_the_client() {
         "the status is reported even when the body cannot be read; got:\n{stderr}"
     );
     assert!(
-        elapsed < Duration::from_secs(60),
-        "the client must give up on a stalled body; took {elapsed:?}"
+        elapsed < Duration::from_secs(10),
+        "QUORUM_HTTP_TIMEOUT=1 must bound the stalled body read; took {elapsed:?}"
     );
 }
