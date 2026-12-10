@@ -1757,6 +1757,16 @@ fn build_review_file(
     // told what changed on every path (#762).
     match quorum::focus::diff_view(source, &changed, &spans, hunks.as_deref()) {
         Some(view) => {
+            // The range parser and the hunk reader disagree about this file
+            // (e.g. an added `++ b/x` line, which renders as a `+++ b/x`
+            // header to the former only). Said, not hidden: the model gets
+            // the line numbers but not the edit.
+            if view.kind.hunks_missing() {
+                eprintln!(
+                    "warning: {file_str}: the diff marks changed lines in this file but no hunk text \
+                     could be read for it; the model gets the changed line numbers, not the diff"
+                );
+            }
             tracing::info!(
                 file = %file_str,
                 kind = view.kind.as_str(),
@@ -1770,10 +1780,10 @@ fn build_review_file(
                 view.text,
                 FocusMeta {
                     line_range: (view.first_line, view.last_line),
-                    regions: view.regions,
-                    diff_follows: view.diff_follows,
-                    kind: view.kind,
-                    new_file: view.new_file,
+                    view: quorum::skill_prompt_defense::ViewMeta {
+                        regions: view.regions,
+                        kind: view.kind,
+                    },
                 },
                 context,
                 source,

@@ -169,11 +169,8 @@ pub struct ReviewFile {
 pub struct FocusMeta {
     /// First and last absolute line present in the view.
     pub line_range: (u32, u32),
-    pub regions: usize,
-    pub diff_follows: bool,
-    /// Focused excerpt, or the whole file with its change after it (#762).
-    pub kind: crate::focus::ViewKind,
-    pub new_file: bool,
+    /// What the `<code_to_review>` metadata states about the view.
+    pub view: crate::skill_prompt_defense::ViewMeta,
 }
 
 impl ReviewFile {
@@ -396,12 +393,7 @@ pub(crate) fn execute_cell(
         .focus
         .map(|f| f.line_range)
         .unwrap_or((1, cell.code.lines().count().max(1) as u32));
-    let view = cell.focus.map(|f| crate::skill_prompt_defense::ViewMeta {
-        regions: f.regions,
-        diff_follows: f.diff_follows,
-        kind: f.kind,
-        new_file: f.new_file,
-    });
+    let view = cell.focus.map(|f| f.view);
     let wrapped_code = wrap_code_to_review(
         &cell.code,
         &cell.file_path,

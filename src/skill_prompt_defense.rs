@@ -61,10 +61,10 @@ pub fn wrap_review_context(context: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewMeta {
     pub regions: usize,
-    pub diff_follows: bool,
-    /// An excerpt, or the whole file with its change after it (#762).
+    /// An excerpt or the whole file, and what follows it to say what
+    /// changed (#762). `diff_follows` and `new_file` in the metadata are
+    /// read off this, so they cannot contradict each other.
     pub kind: crate::focus::ViewKind,
-    pub new_file: bool,
 }
 
 /// Wrap source code in `<code_to_review>...</code_to_review>` tags with a
@@ -105,8 +105,8 @@ pub fn wrap_code_to_review(
             "kind": v.kind.as_str(),
             "numbered_lines": true,
             "regions": v.regions,
-            "diff_follows": v.diff_follows,
-            "new_file": v.new_file,
+            "diff_follows": v.kind.diff_follows(),
+            "new_file": v.kind.new_file(),
         });
     }
     // Use a dynamic fence length: if the code itself contains backtick runs,
@@ -365,9 +365,7 @@ mod tests {
     fn wrap_code_to_review_states_the_focused_view_in_metadata() {
         let meta = ViewMeta {
             regions: 2,
-            diff_follows: true,
-            kind: crate::focus::ViewKind::Focused,
-            new_file: false,
+            kind: crate::focus::ViewKind::Focused(crate::focus::ChangeNote::Hunks),
         };
         let out = wrap_code_to_review("  5| x\n", "a.rs", "h", 5, 40, Some(&meta));
         let first = out.lines().nth(1).unwrap();
@@ -391,9 +389,7 @@ mod tests {
     fn wrap_code_to_review_states_a_whole_view_and_a_new_file() {
         let meta = ViewMeta {
             regions: 1,
-            diff_follows: false,
-            kind: crate::focus::ViewKind::Whole,
-            new_file: true,
+            kind: crate::focus::ViewKind::NewFile,
         };
         let out = wrap_code_to_review("1| x\n", "a.rs", "h", 1, 1, Some(&meta));
         let first = out.lines().nth(1).unwrap();

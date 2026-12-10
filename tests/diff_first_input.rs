@@ -190,6 +190,11 @@ fn deletion_only_and_unmentioned_files_fall_back_to_the_whole_file() {
             name == "deletion-only",
             "{name}: diff section presence:\n{body}"
         );
+        assert_eq!(
+            body.contains("\"kind\":\"whole\""),
+            name == "deletion-only",
+            "{name}: a deletion-only change is a whole view under the diff; an unmentioned file is plain:\n{body}"
+        );
     }
 }
 
@@ -280,6 +285,57 @@ fn new_file_is_announced_not_repeated_as_a_diff() {
         assert!(
             !body.contains("+    text.parse::<i32>().unwrap()"),
             "the file must not be repeated as a diff:\n{body}"
+        );
+    }
+}
+
+/// The two diff readers disagree: an added line `++ b/src/small.rs` renders
+/// as `+++ b/src/small.rs`, which the range parser takes for a file header
+/// and the hunk reader (which counts hunk lengths) does not. The ranges
+/// then name a changed line in small.rs that has no hunk text. The run must
+/// say so on stderr, and the model must still get the changed line numbers
+/// rather than a view that passes for one without a change.
+#[test]
+fn changed_lines_without_hunk_text_are_announced_and_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_subject, diff_path) = write_fixture(tmp.path());
+    let small = tmp.path().join("src").join("small.rs");
+    std::fs::write(
+        &small,
+        "fn small(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &diff_path,
+        "diff --git a/src/other.rs b/src/other.rs\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,1 +1,2 @@\n fn x() {}\n+++ b/src/small.rs\n@@ -2,1 +2,1 @@\n-a\n+b\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--diff-file")
+            .arg(&diff_path)
+            .arg(&small)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("small.rs: the diff marks changed lines in this file but no hunk text"),
+        "the inconsistency must be announced:\n{stderr}"
+    );
+    let bodies = user_message_per_request(&sent);
+    assert!(!bodies.is_empty(), "the binary must have called the LLM");
+    for body in bodies {
+        assert!(
+            body.contains("===== changed lines (no diff text found for this file): 2 ====="),
+            "the changed lines must reach the model:\n{body}"
+        );
+        assert!(
+            body.contains("\"diff_follows\":false,\"kind\":\"whole\""),
+            "{body}"
         );
     }
 }
