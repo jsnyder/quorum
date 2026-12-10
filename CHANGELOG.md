@@ -10,12 +10,12 @@ Measured before tagging on main against v0.36.0, with gpt-6.1-terra and no proxy
 
 ### Behaviour changes
 
-- **A `--diff-file` that does not match the files under review exits 3** before any model call, naming the file and line (#767). Before, a diff taken before further edits reviewed against the wrong lines.
+- **A `--diff-file` whose hunks do not match a reviewed file's content exits 3** before any model call, naming the file and line (#767). Before, a diff taken before further edits reviewed against the wrong lines. A reviewed file the diff never names is not an error: it is reviewed, a note says so, and every finding in it counts as outside the diff.
 - **A patch whose `+++` paths have no `b/` prefix is refused** (exit 3). This includes `git diff --no-prefix` and `diff.mnemonicPrefix` styles such as `w/`. Before, it parsed as naming no files and the review ran unscoped with no error (#786). A malformed diff or an unreadable `--diff-file` also exits 3 (#769).
 - **`review --daemon` refuses review flags it does not honour**, naming them all in one message (#792). This covers `--judge`, `--deep`, `--ensemble`, `--axes`, `--parallel` other than 4, `--compact`, `--trace`, `--github-pr` and the rest; before, they were silently dropped. A new review flag cannot compile until it is classified.
 - **`--daemon`: a file that fails to review exits 3** even when other files have findings, as the CLI path already did (#795).
 - **`--deep` with a Responses-only model (the codex models) exits 3 up front**; every call used to go to the wrong endpoint (#776).
-- **A failed model call exits 3 and says why**, with typed provider errors (budget, auth, model access, rate limit, timeout); it no longer passes for a review that found little (#761).
+- **A failed review model call exits 3 and says why**, with typed provider errors (budget, auth, model access, rate limit, timeout); it no longer passes for a review that found little (#761). Not yet for the judge: a failed `--judge` call is still dropped (#801).
 - **The `/stats` daemon endpoint returns 500 with the reason** when the feedback store cannot be read; it used to report 0 (#774).
 
 ### Added
@@ -27,12 +27,12 @@ Measured before tagging on main against v0.36.0, with gpt-6.1-terra and no proxy
 
 - **Every review path under `--diff-file` shows the model what changed:** `--deep`, `--ensemble`, runs with no axes, and the judge, not only the axes (#767). The axes' whole-file fallback also carries the change now (#762).
 - **Diff redaction rebuilt** (#767): every line of the diff the model sees comes from a whole file redacted before anything is cut, and the old version of the file is rebuilt by reversing the diff. Git's `@@` heading is no longer sent. Earlier per-hunk redaction could pass half a private key, a deleted credential, or a key line git truncated into a heading.
-- **CI review no longer re-posts a finding already on the PR**, outdated or not (#775). The GitHub API base (`QUORUM_GITHUB_API_BASE`) now goes through the same validation as `QUORUM_BASE_URL`: https only, no private addresses, and an allowlist of api.github.com plus `QUORUM_GITHUB_API_HOSTS`. Redirects are checked too.
+- **CI review no longer re-posts a finding already on the PR**, outdated or not (#775). The GitHub API base (`QUORUM_GITHUB_API_BASE`) now goes through the same validation as `QUORUM_BASE_URL`: https only, no private addresses, and an allowlist of api.github.com plus `QUORUM_GITHUB_API_HOSTS`. Redirects are checked too. If listing the PR's earlier comments fails, the run says so on stderr and posts every finding, so a repeat is still possible then.
 - **One unified-diff parser** with a strict hunk state machine (#769).
 - **Silent degradations that now fail loudly:**
   - a damaged calibrator state file (#757);
   - the HTTP feedback path, finding-id resolution, the user rules directory and embedded skill names (#758);
-  - a failed `current_exe()`, which used to read `./skills/` from the working directory (#781).
+  - a failed `current_exe()` no longer reads `./skills/` from the working directory: the run notes it on stderr and continues with the built-in and user skills (#781).
 - **A stale skill manifest beside the binary can no longer replace a built-in axis.** The binary also reads `skills/*.toml` from its own directory, and a file there silently replaced the compiled-in skill of the same name. `target/release/skills/` still held copies from June 10, before #631's `test_files_only`, so an eval/real run of `target/release/quorum` sent `testing-antipatterns` to all 222 files instead of 63, and ran June's correctness and security prompts. A copy that differs from the built-in manifest is now an error naming the file (exit 3); an identical copy is accepted, and `$QUORUM_HOME/skills` stays the place for deliberate overrides. A skill directory that fails to load now exits 3 instead of logging a warning hidden at the default level and reviewing with no axes. A manifest that cannot be read, does not parse or fails validation, or a `skills` path that is a file or a symlink, is now such a failure, with the path, in either directory; each was skipped with a hidden warning, so a broken override silently fell back to the built-in (#780). A user override of a built-in must now set its own `calibration_namespace`: built-ins claimed only explicit namespaces, so an override under the default one calibrated against the built-in's verdicts. **If you run quorum from `target/release`, delete `target/release/skills/`.**
 - Prompts state the finding fields once and send the severity ceiling (#766). The unreachable truncation retry is deleted (#772).
 
@@ -40,6 +40,7 @@ Measured before tagging on main against v0.36.0, with gpt-6.1-terra and no proxy
 
 - #793: project suppressions are not applied on `--daemon`.
 - #797: `review --provenance` does nothing.
+- #801: a failed judge call is dropped rather than failing the run.
 - CI review re-posts a finding whose title the model reworded (noted on #775).
 
 ## [0.36.0] - 2026-12-09
