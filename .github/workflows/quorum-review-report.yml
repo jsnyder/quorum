@@ -46,6 +46,10 @@ jobs:
             echo "::error::Invalid PR number: '$PR_NUMBER'"
             exit 1
           fi
+          # #775: `report` does not re-post findings already commented on
+          # this PR; it reads the PR's own comments. `feedback --pull` (#734)
+          # is not run here: its rows would land in this runner's throwaway
+          # home and serve nothing. Maintainers run it locally.
           quorum report findings.json --pr "$PR_NUMBER"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

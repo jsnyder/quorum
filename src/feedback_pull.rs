@@ -142,41 +142,24 @@ pub fn parse_reply(body: &str) -> Option<ReplyVerdict> {
     })
 }
 
+/// The comment ids the pull ledger (`feedback_pulled.jsonl`) records for
+/// `repo_key` (lowercase `owner/repo`): comments a verdict was pulled from.
+/// `feedback --pull` skips them.
+pub fn pulled_comment_ids(ledger_text: &str, repo_key: &str) -> HashSet<u64> {
+    ledger_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["repo"] == repo_key)
+        .filter_map(|v| v["comment_id"].as_u64())
+        .collect()
+}
+
 /// A first filter on who may decide verdicts: on a public repository anyone
 /// can reply to a review comment. The association alone does not prove push
 /// access (a MEMBER can be read-only), so `plan` also requires the login to
 /// be in the caller's set of confirmed writers.
 fn trusted(association: &str) -> bool {
     matches!(association, "OWNER" | "MEMBER" | "COLLABORATOR")
-}
-
-/// Whether `QUORUM_GITHUB_API_BASE` may receive the GitHub token: https to
-/// any host, or plain http only to a loopback host, and never with
-/// credentials in the URL. Parsed, not prefix-matched:
-/// `http://localhost:80@evil.example` has host `evil.example`.
-pub fn api_base_allowed(base: &str) -> bool {
-    let Ok(u) = url::Url::parse(base) else {
-        return false;
-    };
-    if !u.username().is_empty() || u.password().is_some() {
-        return false;
-    }
-    match u.scheme() {
-        "https" => u.host().is_some(),
-        "http" => {
-            matches!(
-                u.host(),
-                Some(url::Host::Domain("localhost"))
-                    | Some(url::Host::Ipv4(_))
-                    | Some(url::Host::Ipv6(_))
-            ) && match u.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => true,
-            }
-        }
-        _ => false,
-    }
 }
 
 /// The inline marker is public, so a lookalike comment proves nothing. A
@@ -286,31 +269,6 @@ mod tests {
         assert_eq!(parse_inline(RULE_INLINE).unwrap().model, None);
         assert_eq!(parse_inline("**Major** CodeRabbit says hi"), None);
     }
-
-    #[test]
-    fn api_base_must_be_https_or_loopback_http() {
-        for ok in [
-            "https://api.github.com",
-            "https://ghe.example/api/v3",
-            "http://127.0.0.1:8080",
-            "http://localhost:9000",
-            "http://[::1]:80",
-        ] {
-            assert!(api_base_allowed(ok), "{ok}");
-        }
-        for no in [
-            "http://localhost:80@evil.example",
-            "http://127.0.0.1:1@evil.example/",
-            "http://evil.example",
-            "http://10.0.0.5:80",
-            "https://user:pw@api.github.com",
-            "ftp://127.0.0.1",
-            "not a url",
-        ] {
-            assert!(!api_base_allowed(no), "{no}");
-        }
-    }
-
     #[test]
     fn reply_grammar() {
         let v = parse_reply("tp").unwrap();
