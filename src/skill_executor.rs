@@ -2201,11 +2201,11 @@ mod tests {
             let max = &skill.manifest.max_severity;
             let name = &skill.manifest.name;
             assert!(system.starts_with(BASE_SYSTEM_PROMPT));
-            let trusted = &user[user.find("</skill_instructions>").unwrap()..];
-            let line = trusted
+            let executor_part = &user[user.find("</skill_instructions>").unwrap()..];
+            let line = executor_part
                 .lines()
                 .find(|l| l.starts_with(SEVERITY_CEILING_LABEL))
-                .unwrap_or_else(|| panic!("{name} ({model}): no ceiling sent:\n{trusted}"));
+                .unwrap_or_else(|| panic!("{name} ({model}): no ceiling sent:\n{executor_part}"));
             // Whole words, so "higher" does not read as "high".
             let words: BTreeSet<&str> = line.split(|c: char| !c.is_ascii_alphabetic()).collect();
             assert!(
