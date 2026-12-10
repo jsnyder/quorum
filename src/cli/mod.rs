@@ -670,6 +670,13 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub show_out_of_diff: bool,
 
+    /// With --diff-file, do not send every model call the whole diff (the
+    /// hunks of every changed file, a reference section of up to 40,000
+    /// characters, #800); each file's review then sees only its own hunks.
+    /// For measuring the section's effect
+    #[arg(long, requires = "diff_file")]
+    pub no_whole_diff: bool,
+
     /// Report functions whose cyclomatic complexity is at or above N
     /// (0, the default, reports none: complexity is a number, not a defect,
     /// and its corpus precision is flat and low; values below 3 flag nearly

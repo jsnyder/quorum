@@ -160,6 +160,9 @@ pub struct SkillExecutorConfig {
     pub max_tokens_per_review: u64,
     pub max_calls_per_review: u64,
     pub audit_writer: Option<Arc<AuditWriter<SkillInvocationRecord>>>,
+    /// The run's whole-diff section (#800), the same for every cell of the
+    /// run; `None` without one.
+    pub whole_diff: Option<Arc<str>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +281,9 @@ pub struct CellSpec {
     pub focus: Option<FocusMeta>,
     /// Rendered context sections shared by every axis for this file.
     pub context: Option<String>,
+    /// The run's whole-diff section (#800), shown before the context and
+    /// the code: the same bytes in every cell of the run.
+    pub whole_diff: Option<Arc<str>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +352,7 @@ pub fn expand_matrix(
                     code: f.code.clone(),
                     focus: f.focus,
                     context: f.context.clone(),
+                    whole_diff: config.whole_diff.clone(),
                 });
             }
         }
@@ -483,6 +490,13 @@ pub(crate) fn execute_cell(
             wrapped_code
         ),
         None => wrapped_code,
+    };
+    // #800: the whole diff comes first, right after the base prompt, so the
+    // base prompt and this section are one prefix every cell of the run
+    // shares, which the provider caches.
+    let code_section = match cell.whole_diff.as_deref() {
+        Some(whole) => format!("{whole}\n{code_section}"),
+        None => code_section,
     };
     let output_schema = format!(
         "{OUTPUT_SCHEMA}\n{}",
@@ -875,6 +889,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let r = execute_cell(&cell, &Failing, &BudgetTracker::new(1_000_000, 100));
         let detail = r
@@ -924,6 +939,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let reviewer = Truncating(AtomicU64::new(0));
         let budget = BudgetTracker::new(10, 0);
@@ -983,6 +999,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let run = |f: fn() -> anyhow::Error| {
             execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
@@ -1355,6 +1372,7 @@ mod tests {
             max_tokens_per_review: 0,
             max_calls_per_review: 0,
             audit_writer: None,
+            whole_diff: None,
         }
     }
 
@@ -1396,6 +1414,7 @@ mod tests {
             code: "fn a() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let reviewer = CapturingReviewer {
             prompts: Mutex::new(Vec::new()),
@@ -1550,6 +1569,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1570,6 +1590,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1589,6 +1610,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1609,6 +1631,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1635,6 +1658,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1676,6 +1700,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1714,6 +1739,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(1, 0);
         // Use the one allowed call
@@ -1747,6 +1773,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1775,6 +1802,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1805,6 +1833,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
         assert_eq!(r.actual_model, "gemini-2.5-pro");
@@ -1836,6 +1865,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1891,6 +1921,7 @@ mod tests {
                 code: "fn main() {}".to_owned(),
                 focus: None,
                 context: None,
+                whole_diff: None,
             };
             let r = execute_cell_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
             assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
@@ -1934,6 +1965,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
         assert_eq!(r.exit_status, ExitStatus::Ok);
@@ -1957,6 +1989,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2009,6 +2042,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let budget = BudgetTracker::new(1, 0);
         let _ = execute_cell(&cell, &reviewer, &budget);
@@ -2032,6 +2066,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2080,6 +2115,7 @@ mod tests {
             code: "fn main() {}".to_owned(),
             focus: None,
             context: None,
+            whole_diff: None,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2335,6 +2371,7 @@ mod tests {
                     code: "fn a() {}".to_owned(),
                     focus: None,
                     context: None,
+                    whole_diff: None,
                 };
                 let reviewer = PairCapturingReviewer {
                     calls: Mutex::new(Vec::new()),

@@ -611,6 +611,14 @@ fn parallel_path_sends_a_focused_view_per_file() {
     let mut seen_subject = 0;
     let mut seen_second = 0;
     for body in &bodies {
+        // #800: every request also carries the whole diff, both files'
+        // hunks; the view asked about here is the per-file part.
+        let (start, end) = (
+            body.find("<whole_diff>")
+                .expect("a two-file diff is sent whole"),
+            body.find("</whole_diff>").unwrap() + "</whole_diff>".len(),
+        );
+        let body = &format!("{}{}", &body[..start], &body[end..]);
         let name = filename_of(body);
         assert!(
             body.contains("\"kind\":\"focused\""),

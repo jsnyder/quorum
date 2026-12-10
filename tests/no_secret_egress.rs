@@ -454,3 +454,46 @@ fn daemon_diff_review_sends_no_secret() {
         "the hunk's removed lines must be sent, or the old key's redaction is not exercised"
     );
 }
+
+/// #800: every review call also gets the whole diff, so another changed
+/// file's hunks reach the model in a.rs's request. They are taken from
+/// that file redacted whole, like a reviewed file's (#787): here b.rs's
+/// `-U0` diff splits a credential across two hunks (the keyword in one,
+/// the old value in the next), which no pattern matches in hunk text
+/// alone, so only redacting b.rs's rebuilt old file keeps it in. b.rs is
+/// not under review.
+#[test]
+fn a_credential_in_another_changed_files_hunk_does_not_leave_the_process() {
+    let a_src = "fn a() {\n    1\n}\n".to_string();
+    let b_src = "fn b() {}\nlet message =\n\n    \"hello world\";\nfn c() {}\n".to_string();
+    let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2 +2 @@\n-    0\n+    1\n\
+                diff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -2 +2 @@\n-let password =\n+let message =\n@@ -4 +4 @@\n-    \"OLDSECRETVALUE-xyz\";\n+    \"hello world\";\n";
+    for args in [
+        &[][..],
+        &["--ensemble", "--model", "model-a"][..],
+        &["--deep"][..],
+    ] {
+        let bodies = diff_review_bodies(
+            &[("a.rs", a_src.clone()), ("b.rs", b_src.clone())],
+            diff,
+            "a.rs",
+            args,
+        );
+        assert!(
+            !bodies.is_empty(),
+            "{args:?}: no request reached the endpoint"
+        );
+        for b in &bodies {
+            assert!(
+                !b.contains("OLDSECRETVALUE"),
+                "{args:?}: b.rs's old credential reached the endpoint in a.rs's request"
+            );
+        }
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b.contains("<whole_diff>") && b.contains("+let message =")),
+            "{args:?}: b.rs's hunks must be sent in the whole diff, or this proves nothing"
+        );
+    }
+}

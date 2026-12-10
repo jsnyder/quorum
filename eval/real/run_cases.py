@@ -12,7 +12,10 @@ Clones and worktrees live under $QUORUM_EVAL_REAL_CACHE (default
 
 This spends money: every case is a live review with --no-cache.
 
-usage: run_cases.py cases.json --model M [--quorum BIN] [--jobs N] > results.json
+usage: run_cases.py cases.json --model M [--quorum BIN] [--jobs N] [--quorum-arg ARG ...] > results.json
+
+--quorum-arg passes one more argument to every `quorum review` (repeatable),
+e.g. `--quorum-arg --no-whole-diff` for the before/after of #800.
 """
 import json, os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -54,13 +57,13 @@ def prepare(case):
     return wt, patch, [f for f in files if (wt / f).exists()]
 
 
-def review(case, model, quorum):
+def review(case, model, quorum, extra=()):
     wt, patch, files = prepare(case)
     home = Path(tempfile.mkdtemp(prefix="qcase-"))
     env = dict(os.environ, HOME=str(home), QUORUM_HOME=str(home / ".quorum"),
                QUORUM_DISABLE_EMBEDDINGS="1")
     cmd = [quorum, "review", *files, "--diff-file", str(patch), "--json", "--no-cache",
-           "--skip-context7", "--show-out-of-diff", "--model", model]
+           "--skip-context7", "--show-out-of-diff", "--model", model, *extra]
     audit = str(home / ".quorum")
     try:
         p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=TIMEOUT)
@@ -139,13 +142,14 @@ def main():
     model = sys.argv[sys.argv.index("--model") + 1]
     quorum = sys.argv[sys.argv.index("--quorum") + 1] if "--quorum" in sys.argv else "quorum"
     jobs = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 4
+    extra = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--quorum-arg"]
     WORK.mkdir(parents=True, exist_ok=True)
     for c in cases:  # worktrees serially: git locks the repo
         prepare(c)
     with ThreadPoolExecutor(jobs) as ex:
-        results = list(ex.map(lambda c: review(c, model, quorum), cases))
+        results = list(ex.map(lambda c: review(c, model, quorum, extra), cases))
     print(summary(model, results), file=sys.stderr)
-    json.dump({"model": model, "results": results}, sys.stdout, indent=1)
+    json.dump({"model": model, "quorum_args": extra, "results": results}, sys.stdout, indent=1)
     # A run with errored cases is not a result to compare; say so in the
     # exit status too, for run_models.sh and anything else that scripts it.
     if any("error" in r for r in results):

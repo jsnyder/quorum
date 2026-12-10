@@ -8,6 +8,11 @@
 //!
 //! It cannot see a path that sends no view at all: that omission is
 //! covered at the wire, per path, by `tests/diff_on_every_path.rs`.
+//!
+//! #800 adds one more reader of hunks: `pipeline::whole_diff_hunks`, which
+//! takes every changed file's hunks for the whole-diff section through
+//! `hunks_for_file` (each from its file redacted whole, as `change_view`
+//! does). It is the only other site allowed, for that renderer only.
 
 use std::path::{Path, PathBuf};
 
@@ -48,10 +53,13 @@ fn call_sites(src: &str, name: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The byte span of `fn <name>(` up to the next top-level `fn`.
+/// The byte span of `fn <name>(` (public or not) up to the next top-level
+/// `fn`.
 fn fn_span(src: &str, name: &str) -> (usize, usize) {
     let start = src
-        .find(&format!("pub fn {name}("))
+        .find(&format!("\npub fn {name}("))
+        .or_else(|| src.find(&format!("\nfn {name}(")))
+        .map(|i| i + 1)
         .unwrap_or_else(|| panic!("pipeline::{name} exists"));
     let end = src[start + 1..]
         .find("\npub fn ")
@@ -69,6 +77,8 @@ fn diff_views_are_built_only_in_change_view() {
     rust_files(&root, &mut files);
     let pipeline = std::fs::read_to_string(root.join("pipeline.rs")).unwrap();
     let (start, end) = fn_span(&pipeline, "change_view");
+    let (w_start, w_end) = fn_span(&pipeline, "whole_diff_hunks");
+    let mut whole_diff_calls = 0usize;
     let mut stray = Vec::new();
     let mut inside: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for file in &files {
@@ -100,6 +110,12 @@ fn diff_views_are_built_only_in_change_view() {
             for at in call_sites(src, name) {
                 if file.ends_with("pipeline.rs") && at > start && at < end {
                     *inside.entry(name).or_default() += 1;
+                } else if file.ends_with("pipeline.rs")
+                    && *name == "hunks_for_file("
+                    && at > w_start
+                    && at < w_end
+                {
+                    whole_diff_calls += 1;
                 } else {
                     let line = src[..at].matches('\n').count() + 1;
                     stray.push(format!("{}:{line}: {name}", file.display()));
@@ -117,5 +133,9 @@ fn diff_views_are_built_only_in_change_view() {
     assert_eq!(
         inside, expected,
         "change_view must call each renderer once (diff_view, whole_view, hunks_for_file)"
+    );
+    assert_eq!(
+        whole_diff_calls, 1,
+        "pipeline::whole_diff_hunks must take the whole diff's hunks through hunks_for_file once (#800)"
     );
 }
