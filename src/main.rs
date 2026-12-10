@@ -1229,10 +1229,6 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         }
     };
 
-    // #570: bounded and explicit. api.github.com legitimately redirects
-    // (renamed repos, resource moves), so `none()` would break real usage;
-    // the default's ten hops is more than that needs, and these requests
-    // carry GITHUB_TOKEN.
     let api_base = match github_api_base_from_env() {
         Ok(b) => b,
         Err(e) => {
@@ -1244,15 +1240,6 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error: {e}");
-            return 3;
-        }
-    };
-    // #775: comments a maintainer answered, as `feedback --pull` recorded
-    // them. The CI report job runs the pull just before this.
-    let settled_comment_ids = match settled_comment_ids(&ctx.owner, &ctx.repo) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error: {e}; nothing posted");
             return 3;
         }
     };
@@ -1317,7 +1304,6 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         commit_sha,
         api_base_url: api_base,
         bot_login: ctx.bot_login,
-        settled_comment_ids,
     };
 
     eprint!(
@@ -2085,7 +2071,6 @@ mod post_to_pr_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
-            settled_comment_ids: Default::default(),
         }
     }
 
@@ -4742,18 +4727,26 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             }
         };
 
-        let client = match reqwest::Client::builder()
-            // #570: bounded and explicit, same reasoning as the other GitHub
-            // client above.
-            .redirect(reqwest::redirect::Policy::limited(3))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(60))
-            .build()
-        {
+        // #775: the same base and client as `report`. Like every other
+        // failure before the post in this branch, a rejected
+        // QUORUM_GITHUB_API_BASE posts nothing and keeps the review's own
+        // exit code: the review ran and its result stands, and the error
+        // names the variable on stderr.
+        let api_base = match github_api_base_from_env() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "Error: GitHub post failed: {} (review exit code preserved: {})",
+                    e, review_exit
+                );
+                return review_exit;
+            }
+        };
+        let client = match github_api_client() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(
-                    "Error: GitHub post failed: cannot initialize HTTP client: {} (review exit code preserved: {})",
+                    "Error: GitHub post failed: {} (review exit code preserved: {})",
                     e, review_exit
                 );
                 return review_exit;
@@ -4773,7 +4766,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             }
         } else {
             match github_report::fetch_pr_diff(
-                &client, &ctx.owner, &ctx.repo, pr_number, &ctx.token, None,
+                &client,
+                &ctx.owner,
+                &ctx.repo,
+                pr_number,
+                &ctx.token,
+                api_base.as_deref(),
             )
             .await
             {
@@ -4789,7 +4787,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         };
 
         let commit_sha = match github_report::fetch_pr_head_sha(
-            &client, &ctx.owner, &ctx.repo, pr_number, &ctx.token, None,
+            &client,
+            &ctx.owner,
+            &ctx.repo,
+            pr_number,
+            &ctx.token,
+            api_base.as_deref(),
         )
         .await
         {
@@ -4800,16 +4803,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     e, review_exit
                 );
                 return review_exit;
-            }
-        };
-
-        // #775: same ledger `report` reads, so a local post honours the
-        // verdicts this user has pulled.
-        let settled_comment_ids = match settled_comment_ids(&ctx.owner, &ctx.repo) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Error: GitHub post failed, nothing posted: {e}");
-                return 3;
             }
         };
 
@@ -4827,9 +4820,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             run_id,
             commit_sha,
             incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
-            api_base_url: None,
+            api_base_url: api_base,
             bot_login: ctx.bot_login,
-            settled_comment_ids,
         };
 
         return post_to_pr(&client, &req, review_exit).await;
@@ -5630,30 +5622,33 @@ fn run_feedback_inner(
     (0, output)
 }
 
-/// `QUORUM_GITHUB_API_BASE`, read by `feedback --pull` and `report`. Tests
-/// point it at a local mock. Only https, or plain http to loopback, since
-/// the requests carry the GitHub token.
-/// ponytail: `review --github-pr` still uses the default base.
+/// `QUORUM_GITHUB_API_BASE`, read by `feedback --pull`, `report` and
+/// `review --github-pr`. Every request to it carries the GitHub token (in CI,
+/// one that can write to pull requests), so it passes the same validator as
+/// `QUORUM_BASE_URL` (#775): https, no credentials, no private address
+/// unless `QUORUM_ALLOW_PRIVATE_BASE_URL` is set, and a host on the GitHub
+/// allowlist (api.github.com plus `QUORUM_GITHUB_API_HOSTS`).
 fn github_api_base_from_env() -> Result<Option<String>, String> {
     match std::env::var("QUORUM_GITHUB_API_BASE") {
-        Ok(b) if feedback_pull::api_base_allowed(&b) => Ok(Some(b)),
-        // Not echoed: a rejected URL may carry credentials.
-        Ok(_) => Err(
-            "QUORUM_GITHUB_API_BASE must be https, or http to loopback, with no credentials".into(),
-        ),
+        Ok(b) => {
+            llm_client::validate_base_url(&b, &llm_client::BaseUrlPolicy::github_from_env())
+                .map_err(|e| format!("QUORUM_GITHUB_API_BASE rejected: {e}"))?;
+            Ok(Some(b))
+        }
         Err(_) => Ok(None),
     }
 }
 
-/// The HTTP client for GitHub API calls that may go to
-/// `QUORUM_GITHUB_API_BASE`: every redirect hop must pass the same policy
-/// as the base (CodeRabbit on #744), and at most three are followed (#570).
+/// The HTTP client for GitHub API calls: every redirect hop must pass the
+/// same policy as the base (CodeRabbit on #744, #775), and at most three are
+/// followed (#570; api.github.com legitimately redirects renamed repos).
 fn github_api_client() -> Result<reqwest::Client, String> {
+    let policy = llm_client::BaseUrlPolicy::github_from_env();
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|a| {
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
             if a.previous().len() > 3 {
                 a.error("too many redirects")
-            } else if feedback_pull::api_base_allowed(a.url().as_str()) {
+            } else if llm_client::validate_base_url(a.url().as_str(), &policy).is_ok() {
                 a.follow()
             } else {
                 a.stop()
@@ -5663,20 +5658,6 @@ fn github_api_client() -> Result<reqwest::Client, String> {
         .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("failed to initialize HTTP client: {e}"))
-}
-
-/// Comments on `owner/repo` that a verdict was pulled from (#775), read
-/// from the `feedback --pull` ledger. No ledger means none. An unreadable
-/// one is an error: posting without it would re-post answered findings.
-fn settled_comment_ids(owner: &str, repo: &str) -> Result<std::collections::HashSet<u64>, String> {
-    let path = quorum_dir().join("feedback_pulled.jsonl");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-    };
-    let repo_key = format!("{owner}/{repo}").to_ascii_lowercase();
-    Ok(feedback_pull::pulled_comment_ids(&text, &repo_key))
 }
 
 /// `quorum feedback --pull owner/repo#N` (#734).
@@ -5728,7 +5709,13 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
         }
     };
 
+    // #775: one replier whose access cannot be checked, or one verdict that
+    // does not record, is named and makes the pull exit 3 at the end; it
+    // does not stop the other verdicts. In CI the review is posted after
+    // the pull either way, so a stuck reply must not cost every verdict.
+    let mut failures = 0usize;
     let mut writers = std::collections::HashSet::new();
+    let mut unverified = std::collections::HashSet::new();
     for login in feedback_pull::candidate_repliers(&comments) {
         match github_report::has_push_access(
             &client,
@@ -5745,8 +5732,11 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
             }
             Ok(false) => {}
             Err(e) => {
-                eprintln!("Error: failed to check push access for {login}: {e}");
-                return 3;
+                eprintln!(
+                    "Error: failed to check push access for {login}: {e}; their replies are left for the next pull"
+                );
+                failures += 1;
+                unverified.insert(login);
             }
         }
     }
@@ -5782,7 +5772,14 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
         }
     };
     let ingested = feedback_pull::pulled_comment_ids(&ledger_text, &repo_key);
-    let planned = feedback_pull::plan(&comments, &ingested, &writers);
+    let mut planned = feedback_pull::plan(&comments, &ingested, &writers);
+    // A comment an unverified login replied to waits: their reply may be
+    // the earliest trusted one, and a verdict is recorded once, ever (#514).
+    planned.retain(|p| {
+        !comments.iter().any(|c| {
+            c.in_reply_to_id == Some(p.parent_comment_id) && unverified.contains(&c.author_login)
+        })
+    });
     // Only this PR's comments: the ledger spans every PR in the repository.
     let already = comments.iter().filter(|c| ingested.contains(&c.id)).count();
     let feedback_path = home.join("feedback.jsonl");
@@ -5837,13 +5834,18 @@ async fn run_feedback_pull(opts: cli::FeedbackOpts) -> i32 {
                 "{out}\nError: comment {} is marked pulled but its verdict was not recorded; record it with `quorum feedback --file {} --finding {:?} --verdict {} --reason ...`",
                 p.parent_comment_id, p.file, p.finding.title, p.verdict.verdict
             );
-            return code;
+            failures += 1;
+            continue;
         }
         recorded += 1;
         println!("{out}");
     }
     eprintln!("Pulled {recorded} verdict(s) from {repo_key}#{pr} ({already} already pulled)");
     drop(lock);
+    if failures > 0 {
+        eprintln!("Error: {failures} failure(s) while pulling verdicts; see above");
+        return 3;
+    }
     0
 }
 

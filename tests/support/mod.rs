@@ -69,6 +69,8 @@ const NETWORK_ENV_VARS: &[&str] = &[
     "GITHUB_REPOSITORY",
     // #734: where `feedback --pull` sends the GitHub token.
     "QUORUM_GITHUB_API_BASE",
+    // #775: GitHub Enterprise hosts allowed to receive the GitHub token.
+    "QUORUM_GITHUB_API_HOSTS",
 ];
 
 /// Env vars that change review behaviour without costing money.

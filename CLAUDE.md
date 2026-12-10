@@ -87,6 +87,15 @@ QUORUM_HTTP_READ_TIMEOUT=120   # idle/read timeout, seconds (default 120)
 QUORUM_ALLOWED_BASE_URL_HOSTS=litellm.5745.house  # allowlist of permitted hosts (comma-separated)
 QUORUM_ALLOW_PRIVATE_BASE_URL=1                    # allow private/loopback IPs (LANs, dev)
 QUORUM_UNSAFE_BASE_URL=1                           # disable all SSRF/scheme guards (last resort)
+
+# GitHub API base (#734, #775): feedback --pull, report, review --github-pr
+QUORUM_GITHUB_API_BASE=https://ghe.corp.example/api/v3  # default https://api.github.com; receives GITHUB_TOKEN
+QUORUM_GITHUB_API_HOSTS=ghe.corp.example                 # GitHub Enterprise hosts allowed besides api.github.com
+# Same validator as QUORUM_BASE_URL, with its own allowlist: https, no credentials, no private
+# IPs unless QUORUM_ALLOW_PRIVATE_BASE_URL=1 (tests use it for wiremock on 127.0.0.1);
+# QUORUM_UNSAFE_BASE_URL=1 bypasses it too. Every redirect hop is checked the same way.
+# A rejected base is exit 3 naming the variable (review --github-pr: nothing is posted and the
+# review's exit code is kept, like its other pre-post failures).
 ```
 
 The base_url validator (`src/llm_client.rs::validate_base_url`) requires HTTPS by default, rejects credentials in the URL, blocks private/loopback IPs, and consults `QUORUM_ALLOWED_BASE_URL_HOSTS` if set. v0.18.1 fixed a `QUORUM_ALLOW_PRIVATE_BASE_URL` bypass where the HTTP scheme would be permitted on public IPs (#167) — the scheme check now keys on whether the resolved host is actually private, not on the env var alone.

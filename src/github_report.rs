@@ -170,7 +170,7 @@ const INLINE_MARKER_PREFIX: &str = "quorum-inline:v1 fp=";
 /// The hash in the marker that identifies an inline comment as quorum's
 /// (#640). Matching a finding to an earlier comment no longer compares it
 /// (#775): one changed character of the title changes the hash, so
-/// `carry_decisions` reads the normalised title, category and model back
+/// `partition_carried` reads the normalised title, category and model back
 /// from the comment instead. Existing comments keep parsing, so the format
 /// stays.
 pub fn inline_fingerprint(finding: &Finding) -> String {
@@ -200,11 +200,11 @@ pub fn parse_inline_fingerprint(body: &str) -> Option<&str> {
 /// One of our own inline comments already on the PR, from any earlier head.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PriorComment {
-    pub id: u64,
     pub path: String,
     pub body: String,
     /// GitHub's current line for it; `None` once the code under it changed
-    /// ("outdated").
+    /// ("outdated"). Used only to pair same-identity findings with the
+    /// nearest comment.
     pub line: Option<u64>,
 }
 
@@ -220,12 +220,12 @@ struct FindingIdentity {
     model: Option<String>,
 }
 
-/// Lowercase, with every run of non-alphanumeric characters collapsed to one
-/// space: "Chained `env::var` lookups." and "chained env::var lookups" agree.
+/// Lowercase, with whitespace runs collapsed to one space. Nothing else is
+/// noise: punctuation and operators carry meaning (`!=` is not `==`, `<` is
+/// not `<=`), so two titles differing in one are two findings.
 fn normalize_title(title: &str) -> String {
     title
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+        .split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
@@ -247,29 +247,29 @@ fn finding_identity(finding: &Finding) -> Option<FindingIdentity> {
     comment_identity(&render_inline_comment(finding, ""))
 }
 
-/// For each inline candidate, whether an earlier comment already stands for
-/// it (#775): `true` means carry, `false` means post.
+/// A finding headed for an inline comment, with the file it was found in.
+pub type InlineCandidate<'a> = (&'a str, &'a Finding);
+
+/// Split the inline candidates into `(to_post, carried)` (#775).
 ///
-/// A prior comment stands for a candidate when the path and identity agree
-/// and either the comment is live (GitHub has not marked it outdated, so the
-/// code under it is unchanged since it was posted, whatever head that was)
-/// or a maintainer's verdict on it was pulled (`settled`, from
-/// `feedback --pull`): a finding someone already answered is known even
-/// after its code moves. A live comment's line is not compared: a model
-/// anchoring the same finding a few lines off is not a new finding.
+/// A candidate is carried when one of our comments on any earlier head of
+/// the PR has the same path and identity, live or outdated. On #764 the fix
+/// outdated each comment, the model re-raised the same finding on the fixed
+/// code, and every push posted it again; the earlier thread is still on the
+/// PR to discuss it, so a second copy adds nothing but a triage round. The
+/// line is not compared either: a model anchoring the same finding a few
+/// lines off is not a new finding.
 ///
 /// Each comment stands for one candidate. Pairs are assigned nearest line
 /// first, so when two candidates share an identity the one sitting under
-/// the old comment is carried and the other posts; an outdated settled
-/// comment has no line and is assigned last.
-pub fn carry_decisions(
-    candidates: &[(&str, &Finding)],
+/// the old comment is carried and the other posts; an outdated comment has
+/// no line and is assigned last.
+pub fn partition_carried<'a>(
+    candidates: Vec<InlineCandidate<'a>>,
     prior: &[PriorComment],
-    settled: &std::collections::HashSet<u64>,
-) -> Vec<bool> {
+) -> (Vec<InlineCandidate<'a>>, Vec<InlineCandidate<'a>>) {
     let usable: Vec<(&PriorComment, FindingIdentity)> = prior
         .iter()
-        .filter(|c| c.line.is_some() || settled.contains(&c.id))
         .filter_map(|c| comment_identity(&c.body).map(|id| (c, id)))
         .collect();
     let mut pairs = Vec::new();
@@ -294,7 +294,12 @@ pub fn carry_decisions(
             used[j] = true;
         }
     }
-    carry
+    let (carried, to_post): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .zip(carry)
+        .partition(|(_, carry)| *carry);
+    let strip = |v: Vec<(InlineCandidate<'a>, bool)>| v.into_iter().map(|(c, _)| c).collect();
+    (strip(to_post), strip(carried))
 }
 
 pub fn render_body_finding(finding: &Finding, version: &str) -> String {
@@ -788,10 +793,6 @@ pub struct PostReviewRequest {
     /// The login `token` acts as when `GET /user` cannot say (#640). Inside
     /// GitHub Actions that is `github-actions[bot]`; see `actions_bot_login`.
     pub bot_login: Option<String>,
-    /// Ids of our inline comments a maintainer has answered, as recorded in
-    /// the `feedback --pull` ledger (#775). An answered finding is not
-    /// posted again even after the code under its comment changes.
-    pub settled_comment_ids: std::collections::HashSet<u64>,
 }
 
 pub struct PostReviewResult {
@@ -898,7 +899,6 @@ pub fn actions_bot_login(github_actions: Option<&str>) -> Option<&'static str> {
 
 #[derive(Deserialize)]
 struct ListCommentEntry {
-    id: u64,
     path: String,
     /// Current line on the head commit; `None` once the code under the
     /// comment changed ("outdated" in the UI). GitHub keeps this current as
@@ -914,7 +914,7 @@ struct ListCommentEntry {
 }
 
 /// Every inline comment we posted earlier on this PR, on any head, live or
-/// outdated (#640, #775). `carry_decisions` decides which of them still
+/// outdated (#640, #775). `partition_carried` decides which of them still
 /// stand for a finding; each stands for at most one, so a comment somebody
 /// deleted does not cover a finding it no longer shows.
 ///
@@ -979,7 +979,6 @@ async fn prior_inline_comments(
                 && parse_inline_fingerprint(&body).is_some()
             {
                 out.push(PriorComment {
-                    id: c.id,
                     path: c.path,
                     body,
                     line: c.line,
@@ -1319,45 +1318,28 @@ pub async fn post_review(
         Some(me) => prior_inline_comments(client, req, me).await,
         None => Vec::new(),
     };
-    // #775: carried when an earlier comment stands for the same finding.
-    let carry = carry_decisions(&inline_candidates, &prior, &req.settled_comment_ids);
-    let mut carried = 0usize;
+    // #775: an earlier comment for the same finding stands for it.
+    let (to_post, carried) = partition_carried(inline_candidates, &prior);
+    let carried = carried.len();
 
-    for ((file_path, finding), carry) in inline_candidates.into_iter().zip(carry) {
-        {
-            {
-                if carry {
-                    carried += 1;
-                    continue;
-                }
-                let body = render_inline_comment(finding, &req.version);
-                inline_comments.push(ReviewComment {
-                    path: file_path.to_string(),
-                    body,
-                    line: finding.anchor_line(),
-                    side: "RIGHT".into(),
-                    // #572: keyed on `line_start < anchor`, not on
-                    // `line_start != line_end`. The comment's end is
-                    // `anchor_line()`, which is `cited_lines.start` when set
-                    // and `line_start` otherwise -- so a finding with
-                    // `line_start != line_end` but no cited lines produced
-                    // `start_line == line`, which GitHub rejects. Since the
-                    // comment travels inside the create-review POST, that
-                    // failed the entire review.
-                    start_line: if finding.line_start < finding.anchor_line() {
-                        Some(finding.line_start)
-                    } else {
-                        None
-                    },
-                    start_side: if finding.line_start < finding.anchor_line() {
-                        Some("RIGHT".into())
-                    } else {
-                        None
-                    },
-                });
-                inline_findings.push(finding.clone());
-            }
-        }
+    for (file_path, finding) in to_post {
+        // #572: keyed on `line_start < anchor`, not on `line_start !=
+        // line_end`. The comment's end is `anchor_line()`, which is
+        // `cited_lines.start` when set and `line_start` otherwise -- so a
+        // finding with `line_start != line_end` but no cited lines produced
+        // `start_line == line`, which GitHub rejects. Since the comment
+        // travels inside the create-review POST, that failed the entire
+        // review.
+        let multiline = finding.line_start < finding.anchor_line();
+        inline_comments.push(ReviewComment {
+            path: file_path.to_string(),
+            body: render_inline_comment(finding, &req.version),
+            line: finding.anchor_line(),
+            side: "RIGHT".into(),
+            start_line: multiline.then_some(finding.line_start),
+            start_side: multiline.then(|| "RIGHT".into()),
+        });
+        inline_findings.push(finding.clone());
     }
 
     let review_body = render_review_body(
@@ -2217,7 +2199,6 @@ mod integration_tests {
             commit_sha: "abc123".into(),
             api_base_url: Some(base_url),
             bot_login: None,
-            settled_comment_ids: Default::default(),
         };
 
         let result = post_review(&client, &req).await.unwrap();
@@ -2526,7 +2507,6 @@ mod integration_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
-            settled_comment_ids: Default::default(),
         }
     }
 
@@ -2834,10 +2814,13 @@ mod integration_tests {
         );
     }
 
-    /// GitHub nulls `line` once the code under a comment changes. That is the
-    /// signal the finding may be about different code now, so it posts again.
+    /// GitHub nulls `line` once the code under a comment changes. #640
+    /// re-posted on that signal; on #764 it was the fix itself that outdated
+    /// each comment, and the re-raised finding came back on every push
+    /// (#775). An outdated, unanswered comment still carries the finding:
+    /// its thread is on the PR.
     #[tokio::test]
-    async fn an_outdated_comment_does_not_carry_the_finding() {
+    async fn an_outdated_comment_still_carries_the_finding() {
         let f = finding_spanning(7, 7);
         let previous = render_inline_comment(&f, "0.30.0");
         let server = mock_github(200, "quorum-bot", serde_json::json!([])).await;
@@ -2850,8 +2833,8 @@ mod integration_tests {
             .expect("create succeeds");
         assert_eq!(
             (result.inline_count, result.carried_count),
-            (1, 0),
-            "a finding whose comment went stale was not re-posted"
+            (0, 1),
+            "a finding whose comment went outdated was posted again"
         );
     }
 
@@ -3099,47 +3082,58 @@ mod integration_tests {
         f
     }
 
-    fn prior(id: u64, path: &str, f: &Finding, line: Option<u64>) -> PriorComment {
+    fn prior(path: &str, f: &Finding, line: Option<u64>) -> PriorComment {
         PriorComment {
-            id,
             path: path.into(),
             body: render_inline_comment(f, "0.30.0"),
             line,
         }
     }
 
+    /// `(path, title, anchor line)`.
+    type Shown = Vec<(String, String, u32)>;
+
+    /// `(to_post, carried)`, each as `Shown`.
+    fn split(candidates: &[(&str, &Finding)], priors: &[PriorComment]) -> (Shown, Shown) {
+        let show = |v: Vec<(&str, &Finding)>| {
+            v.into_iter()
+                .map(|(p, f)| (p.to_string(), f.title.clone(), f.anchor_line()))
+                .collect::<Vec<_>>()
+        };
+        let (post, carry) = partition_carried(candidates.to_vec(), priors);
+        (show(post), show(carry))
+    }
+
+    fn titles(v: &[(String, String, u32)]) -> Vec<&str> {
+        v.iter().map(|(_, t, _)| t.as_str()).collect()
+    }
+
     /// The #764 shape: the same findings come back on every push, re-anchored
-    /// to the new head. Prior comments plus a new review in, carry/post out.
+    /// to the new head, after the fix outdated their comments. Prior comments
+    /// plus a new review in, (to post, carried) out.
     #[test]
-    fn dedupe_posts_only_findings_that_are_new_or_whose_code_changed() {
-        let moved = titled("Chained `env::var` lookups", "gpt-6.1-terra", 7);
-        let settled = titled("Socket send ignores short writes", "gpt-6.1-terra", 9);
-        let changed = titled("Compares != NotFound", "gpt-6.1-terra", 11);
+    fn dedupe_never_reposts_an_identity_already_posted_on_the_pr() {
+        let moved = titled("Chained env::var lookups", "gpt-6.1-terra", 7);
+        let fixed = titled("Compares != NotFound", "gpt-6.1-terra", 11);
         let new = titled("Unchecked index into argv", "gpt-6.1-terra", 12);
         let priors = vec![
             // Live at line 4; the model now anchors the same finding at 7.
-            prior(1, "a.rs", &moved, Some(4)),
-            // Outdated, but a maintainer's verdict was pulled for it.
-            prior(2, "a.rs", &settled, None),
-            // Outdated and nobody answered: the code under it changed.
-            prior(3, "a.rs", &changed, None),
+            prior("a.rs", &moved, Some(4)),
+            // Outdated (the code under it changed) and nobody answered it.
+            // The earlier thread is still there to discuss it.
+            prior("a.rs", &fixed, None),
             // Same finding on another file stands for nothing here.
-            prior(4, "b.rs", &new, Some(12)),
+            prior("b.rs", &new, Some(12)),
         ];
-        // Re-worded only in case, punctuation and spacing.
-        let reworded = titled("chained env::var  lookups.", "gpt-6.1-terra", 7);
-        let candidates = [
-            ("a.rs", &reworded),
-            ("a.rs", &settled),
-            ("a.rs", &changed),
-            ("a.rs", &new),
-        ];
-        let pulled: std::collections::HashSet<u64> = [2].into();
+        // Re-worded only in case and spacing.
+        let reworded = titled("chained  ENV::VAR lookups", "gpt-6.1-terra", 7);
+        let candidates = [("a.rs", &reworded), ("a.rs", &fixed), ("a.rs", &new)];
 
+        let (post, carried) = split(&candidates, &priors);
+        assert_eq!(titles(&post), vec!["Unchecked index into argv"]);
         assert_eq!(
-            carry_decisions(&candidates, &priors, &pulled),
-            vec![true, true, false, false],
-            "carry: moved anchor, settled verdict; post: changed code, new finding"
+            titles(&carried),
+            vec!["chained  ENV::VAR lookups", "Compares != NotFound"]
         );
     }
 
@@ -3148,40 +3142,53 @@ mod integration_tests {
     #[test]
     fn dedupe_identity_keeps_category_and_model() {
         let posted = titled("Unchecked index", "gpt-6.1-terra", 7);
-        let priors = vec![prior(1, "a.rs", &posted, Some(7))];
+        let priors = vec![prior("a.rs", &posted, Some(7))];
         let other_model = titled("Unchecked index", "claude-opus-5", 7);
         let mut other_category = titled("Unchecked index", "gpt-6.1-terra", 7);
         other_category.category = Category::Security;
-        let none: std::collections::HashSet<u64> = Default::default();
 
-        assert_eq!(
-            carry_decisions(&[("a.rs", &other_model)], &priors, &none),
-            vec![false]
+        let (post, carried) = split(
+            &[
+                ("a.rs", &other_model),
+                ("a.rs", &other_category),
+                ("a.rs", &posted),
+            ],
+            &priors,
         );
+        assert_eq!(post.len(), 2, "{post:?}");
+        assert_eq!(carried.len(), 1, "{carried:?}");
+    }
+
+    /// Only case and whitespace are noise. An operator is the finding:
+    /// `!=` against `==`, `<` against `<=`.
+    #[test]
+    fn dedupe_identity_keeps_operators_and_symbols() {
+        let ne = titled("Compares != NotFound", "gpt-6.1-terra", 7);
+        let lt = titled("Bound check uses < len", "gpt-6.1-terra", 9);
+        let priors = vec![prior("a.rs", &ne, Some(7)), prior("a.rs", &lt, Some(9))];
+        let eq = titled("Compares == NotFound", "gpt-6.1-terra", 7);
+        let le = titled("Bound check uses <= len", "gpt-6.1-terra", 9);
+
+        let (post, carried) = split(&[("a.rs", &eq), ("a.rs", &le)], &priors);
         assert_eq!(
-            carry_decisions(&[("a.rs", &other_category)], &priors, &none),
-            vec![false]
+            titles(&post),
+            vec!["Compares == NotFound", "Bound check uses <= len"]
         );
-        assert_eq!(
-            carry_decisions(&[("a.rs", &posted)], &priors, &none),
-            vec![true]
-        );
+        assert!(carried.is_empty(), "{carried:?}");
     }
 
     /// Two findings share an identity in one file (rule findings do this).
-    /// The live comment goes to the one at its own line, so the one that
+    /// The earlier comment goes to the one at its own line, so the one that
     /// posts is the new one, whatever order the review lists them in.
     #[test]
     fn dedupe_matches_the_nearest_line_first() {
         let old = titled("unwrap on a fallible call", "gpt-6.1-terra", 30);
         let fresh = titled("unwrap on a fallible call", "gpt-6.1-terra", 3);
-        let priors = vec![prior(1, "a.rs", &old, Some(30))];
-        let none: std::collections::HashSet<u64> = Default::default();
+        let priors = vec![prior("a.rs", &old, Some(30))];
 
-        assert_eq!(
-            carry_decisions(&[("a.rs", &fresh), ("a.rs", &old)], &priors, &none),
-            vec![false, true]
-        );
+        let (post, carried) = split(&[("a.rs", &fresh), ("a.rs", &old)], &priors);
+        assert_eq!(post[0].2, 3, "{post:?}");
+        assert_eq!(carried[0].2, 30, "{carried:?}");
     }
 
     #[test]

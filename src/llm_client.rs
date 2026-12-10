@@ -370,9 +370,57 @@ pub struct BaseUrlPolicy {
     /// If true, skip allowlist + IP checks. Embedded-credential rejection
     /// still applies — that one has no opt-out.
     pub unsafe_bypass: bool,
+    /// Which built-in allowlist applies, and which variable extends it.
+    pub scope: UrlScope,
+}
+
+/// What a validated URL is for (#775): an LLM endpoint receiving
+/// `QUORUM_API_KEY`, or a GitHub API base receiving `GITHUB_TOKEN`. The
+/// checks are the same; the built-in hosts and the variable that adds more
+/// differ, so an LLM host can never receive the GitHub token or vice versa.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum UrlScope {
+    #[default]
+    Llm,
+    GitHubApi,
+}
+
+/// Built-in GitHub API host. GitHub Enterprise Server hosts are added with
+/// `QUORUM_GITHUB_API_HOSTS`.
+pub(crate) const DEFAULT_GITHUB_API_HOSTS: &[&str] = &["api.github.com"];
+
+impl UrlScope {
+    fn default_hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::Llm => DEFAULT_ALLOWED_BASE_URL_HOSTS,
+            Self::GitHubApi => DEFAULT_GITHUB_API_HOSTS,
+        }
+    }
+
+    fn hosts_var(self) -> &'static str {
+        match self {
+            Self::Llm => "QUORUM_ALLOWED_BASE_URL_HOSTS",
+            Self::GitHubApi => "QUORUM_GITHUB_API_HOSTS",
+        }
+    }
 }
 
 impl BaseUrlPolicy {
+    /// The policy for `QUORUM_GITHUB_API_BASE` and every redirect hop of a
+    /// request carrying the GitHub token (#775): api.github.com plus
+    /// `QUORUM_GITHUB_API_HOSTS`, with the same private-address opt-in and
+    /// bypass as the LLM base URL.
+    pub fn github_from_env() -> Self {
+        Self {
+            scope: UrlScope::GitHubApi,
+            ..Self::from_values(
+                &std::env::var("QUORUM_GITHUB_API_HOSTS").unwrap_or_default(),
+                &std::env::var("QUORUM_ALLOW_PRIVATE_BASE_URL").unwrap_or_default(),
+                &std::env::var("QUORUM_UNSAFE_BASE_URL").unwrap_or_default(),
+            )
+        }
+    }
+
     /// Build from env vars. Empty/missing = secure defaults.
     pub fn from_env() -> Self {
         Self::from_values(
@@ -400,6 +448,7 @@ impl BaseUrlPolicy {
                 .collect(),
             allow_private_ips: matches_truthy(allow_private),
             unsafe_bypass: matches_truthy(unsafe_bypass),
+            scope: UrlScope::Llm,
         }
     }
 }
@@ -509,7 +558,7 @@ pub fn validate_base_url(base_url: &str, policy: &BaseUrlPolicy) -> anyhow::Resu
                     anyhow::bail!(actionable_error_for_private_ip(base_url, &ip.to_string()));
                 }
                 // allow_private_ips opted in: skip allowlist for private IPs.
-            } else if !host_in_allowlist(&ip.to_string(), &policy.additional_allowed_hosts) {
+            } else if !host_in_allowlist(&ip.to_string(), policy) {
                 anyhow::bail!(actionable_error_for_unknown_host(
                     base_url,
                     &ip.to_string(),
@@ -530,7 +579,7 @@ pub fn validate_base_url(base_url: &str, policy: &BaseUrlPolicy) -> anyhow::Resu
                 if !policy.allow_private_ips {
                     anyhow::bail!(actionable_error_for_private_ip(base_url, &ip.to_string()));
                 }
-            } else if !host_in_allowlist(&ip.to_string(), &policy.additional_allowed_hosts) {
+            } else if !host_in_allowlist(&ip.to_string(), policy) {
                 anyhow::bail!(actionable_error_for_unknown_host(
                     base_url,
                     &ip.to_string(),
@@ -548,7 +597,7 @@ pub fn validate_base_url(base_url: &str, policy: &BaseUrlPolicy) -> anyhow::Resu
                     anyhow::bail!(actionable_error_for_private_ip(base_url, &dn));
                 }
                 // allow_private_ips opted in: skip allowlist for localhost-family.
-            } else if !host_in_allowlist(&dn, &policy.additional_allowed_hosts) {
+            } else if !host_in_allowlist(&dn, policy) {
                 anyhow::bail!(actionable_error_for_unknown_host(base_url, &dn, policy));
             }
         }
@@ -583,9 +632,10 @@ pub fn validate_base_url(base_url: &str, policy: &BaseUrlPolicy) -> anyhow::Resu
     Ok(())
 }
 
-fn host_in_allowlist(host: &str, additional: &[String]) -> bool {
+fn host_in_allowlist(host: &str, policy: &BaseUrlPolicy) -> bool {
     let h = host.to_ascii_lowercase();
-    DEFAULT_ALLOWED_BASE_URL_HOSTS.iter().any(|a| *a == h) || additional.iter().any(|a| a == &h)
+    policy.scope.default_hosts().iter().any(|a| *a == h)
+        || policy.additional_allowed_hosts.iter().any(|a| a == &h)
 }
 
 fn is_localhost_name(host: &str) -> bool {
@@ -643,7 +693,9 @@ fn actionable_error_for_private_ip(url: &str, ip_or_name: &str) -> String {
 }
 
 fn actionable_error_for_unknown_host(url: &str, host: &str, policy: &BaseUrlPolicy) -> String {
-    let mut all: Vec<String> = DEFAULT_ALLOWED_BASE_URL_HOSTS
+    let mut all: Vec<String> = policy
+        .scope
+        .default_hosts()
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -654,11 +706,12 @@ fn actionable_error_for_unknown_host(url: &str, host: &str, policy: &BaseUrlPoli
         all.join(", ")
     };
     let safe = redact_userinfo_for_error(url);
+    let var = policy.scope.hosts_var();
     format!(
         "base_url {safe:?} host {host:?} is not on the allowlist.\n\n\
          Allowed hosts: {allowed}\n\n\
          To allow this host, set:\n  \
-         export QUORUM_ALLOWED_BASE_URL_HOSTS={host}\n\
+         export {var}={host}\n\
          (Comma-separate multiple hosts; additive to the built-in defaults.)\n\n\
          To bypass validation entirely (development/testing only):\n  \
          export QUORUM_UNSAFE_BASE_URL=1"
@@ -1748,6 +1801,51 @@ mod tests {
         assert!(validate_base_url("https://attacker.example.com/v1", &policy).is_err());
     }
 
+    /// #775: the GitHub token goes to api.github.com and hosts named in
+    /// QUORUM_GITHUB_API_HOSTS only; LLM hosts and private addresses are out.
+    #[test]
+    fn github_scope_has_its_own_allowlist() {
+        let gh = BaseUrlPolicy {
+            scope: UrlScope::GitHubApi,
+            ..Default::default()
+        };
+        assert!(validate_base_url("https://api.github.com", &gh).is_ok());
+        assert!(validate_base_url("https://api.openai.com/v1", &gh).is_err());
+        assert!(validate_base_url("https://169.254.169.254", &gh).is_err());
+        assert!(validate_base_url("http://127.0.0.1:8080", &gh).is_err());
+        let err = validate_base_url("https://ghe.corp.example", &gh)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("QUORUM_GITHUB_API_HOSTS"), "{err}");
+        assert!(
+            validate_base_url("https://api.github.com", &BaseUrlPolicy::default()).is_err(),
+            "the LLM key could be sent to GitHub"
+        );
+        let ghes = BaseUrlPolicy {
+            additional_allowed_hosts: vec!["ghe.corp.example".into()],
+            ..gh
+        };
+        assert!(validate_base_url("https://ghe.corp.example/api/v3", &ghes).is_ok());
+
+        // With the private opt-in (tests, a local mock): loopback http is
+        // fine; lookalikes and credentials are still out.
+        let local = BaseUrlPolicy {
+            allow_private_ips: true,
+            ..gh
+        };
+        assert!(validate_base_url("http://127.0.0.1:8080", &local).is_ok());
+        for no in [
+            "http://localhost:80@evil.example",
+            "http://127.0.0.1:1@evil.example/",
+            "http://evil.example",
+            "https://user:pw@api.github.com",
+            "ftp://127.0.0.1",
+            "not a url",
+        ] {
+            assert!(validate_base_url(no, &local).is_err(), "{no}");
+        }
+    }
+
     #[test]
     fn validate_base_url_unknown_host_error_message_is_actionable() {
         // Operator contract — error must point at the exact env var to set
@@ -2162,6 +2260,7 @@ mod tests {
             additional_allowed_hosts: vec!["127.0.0.1".to_string()],
             allow_private_ips: true,
             unsafe_bypass: false,
+            scope: UrlScope::Llm,
         };
         OpenAiClient::new_with_policy(server_uri, "sk-test", &policy).expect("must construct")
     }

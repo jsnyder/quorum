@@ -1,7 +1,10 @@
 //! #775: the CI review re-posted the same findings on every push of PR #764,
-//! each anchored to the new head. Two consecutive `quorum report` runs on one
-//! PR against a mock GitHub, with the report workflow's `feedback --pull` in
-//! between: the second run posts only the finding that is new.
+//! each anchored to the new head. Consecutive posts to one PR against a mock
+//! GitHub: the second posts only the finding that is new.
+//!
+//! The mock listens on plain http at 127.0.0.1, so every run that talks to
+//! it opts into private addresses (`QUORUM_ALLOW_PRIVATE_BASE_URL`). None of
+//! these runs builds an LLM client, so the tripwire base URL stays unused.
 mod support;
 
 use quorum::category::Category;
@@ -42,8 +45,8 @@ fn diff_file(dir: &std::path::Path) -> std::path::PathBuf {
     p
 }
 
-/// Everything `report` and `feedback --pull` call, with `comments` as the
-/// PR's review-comment listing.
+/// Everything `report`, `review --github-pr` and `feedback --pull` call,
+/// with `comments` as the PR's review-comment listing.
 async fn mount_github(server: &MockServer, comments: serde_json::Value) {
     let ok = |body: serde_json::Value| ResponseTemplate::new(200).set_body_json(body);
     Mock::given(method("GET"))
@@ -71,13 +74,6 @@ async fn mount_github(server: &MockServer, comments: serde_json::Value) {
         .respond_with(ok(serde_json::json!([])))
         .mount(server)
         .await;
-    Mock::given(method("GET"))
-        .and(path(
-            "/repos/acme/widget/collaborators/maintainer/permission",
-        ))
-        .respond_with(ok(serde_json::json!({"permission": "admin"})))
-        .mount(server)
-        .await;
 }
 
 /// The comments of the one create-review POST the server received.
@@ -94,35 +90,68 @@ async fn posted_comments(server: &MockServer) -> Vec<serde_json::Value> {
     body["comments"].as_array().cloned().unwrap_or_default()
 }
 
-fn run(home: &std::path::Path, base: &str, args: &[&str]) -> std::process::Output {
-    let out = support::quorum(home)
-        .env("GITHUB_TOKEN", "ghp-not-a-real-token")
+/// Listing entries for comments the bot posted earlier, from the bodies of
+/// a captured POST. `lines[i]` is what GitHub reports now (`None`: outdated).
+fn as_listing(posted: &[serde_json::Value], lines: &[Option<u64>]) -> serde_json::Value {
+    posted
+        .iter()
+        .zip(lines)
+        .enumerate()
+        .map(|(i, (c, line))| {
+            serde_json::json!({
+                "id": 100 + i, "in_reply_to_id": null, "path": c["path"], "line": line,
+                "side": "RIGHT", "body": c["body"], "user": {"login": BOT},
+                "author_association": "NONE",
+            })
+        })
+        .collect()
+}
+
+fn titles(comments: &[serde_json::Value]) -> Vec<String> {
+    comments
+        .iter()
+        .map(|c| {
+            c["body"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .nth(1)
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect()
+}
+
+fn quorum_at(home: &std::path::Path, base: &str) -> assert_cmd::Command {
+    let mut cmd = support::quorum(home);
+    cmd.env("GITHUB_TOKEN", "ghp-not-a-real-token")
         .env("QUORUM_GITHUB_API_BASE", base)
-        .args(args)
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1");
+    cmd
+}
+
+fn report_args<'a>(findings: &'a std::path::Path, diff: &'a std::path::Path) -> Vec<&'a str> {
+    vec![
+        "report",
+        findings.to_str().unwrap(),
+        "--pr",
+        "7",
+        "--github-repo",
+        "acme/widget",
+        "--diff-file",
+        diff.to_str().unwrap(),
+    ]
+}
+
+fn report(home: &std::path::Path, base: &str, findings: &std::path::Path, diff: &std::path::Path) {
+    let out = quorum_at(home, base)
+        .args(report_args(findings, diff))
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "{args:?}: {}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
-fn report(home: &std::path::Path, base: &str, findings: &std::path::Path, diff: &std::path::Path) {
-    run(
-        home,
-        base,
-        &[
-            "report",
-            findings.to_str().unwrap(),
-            "--pr",
-            "7",
-            "--github-repo",
-            "acme/widget",
-            "--diff-file",
-            diff.to_str().unwrap(),
-        ],
     );
 }
 
@@ -135,138 +164,291 @@ fn a_second_run_on_the_same_pr_posts_only_the_new_finding() {
     let diff = diff_file(work.path());
 
     let moved = finding("Chained env::var lookups", 3);
-    let fixed = finding("Socket send ignores short writes", 5);
+    let fixed = finding("Compares != NotFound", 5);
 
     // Push 1: nothing on the PR yet, both findings post.
     rt.block_on(mount_github(&server, serde_json::json!([])));
     report(
         home.path(),
         &server.uri(),
-        &findings_json(work.path(), "run1.json", &[moved.clone(), fixed.clone()]),
+        &findings_json(work.path(), "run1.json", &[moved, fixed.clone()]),
         &diff,
     );
     let first = rt.block_on(posted_comments(&server));
     assert_eq!(first.len(), 2, "{first:#?}");
-    let body_of = |title: &str| {
-        first
-            .iter()
-            .find(|c| c["body"].as_str().unwrap().contains(title))
-            .unwrap_or_else(|| panic!("no comment for {title}"))["body"]
-            .clone()
-    };
 
     // Between pushes: a line was inserted above the first finding, so GitHub
-    // moved its live comment to line 4. The second finding was fixed, so its
-    // comment is outdated (`line: null`), and the maintainer said so.
-    let comments = serde_json::json!([
-        {"id": 101, "in_reply_to_id": null, "path": "src/lib.rs", "line": 4, "side": "RIGHT",
-         "body": body_of("Chained env::var lookups"), "user": {"login": BOT},
-         "author_association": "NONE"},
-        {"id": 102, "in_reply_to_id": null, "path": "src/lib.rs", "line": null, "side": "RIGHT",
-         "body": body_of("Socket send ignores short writes"), "user": {"login": BOT},
-         "author_association": "NONE"},
-        {"id": 103, "in_reply_to_id": 102, "path": "src/lib.rs", "line": null, "side": "RIGHT",
-         "body": "tp: fixed in 9f8ab66", "user": {"login": "maintainer"},
-         "author_association": "OWNER"},
-    ]);
+    // moved its comment to line 4. The second was fixed, which outdated its
+    // comment (`line: null`); nobody replied to either.
     rt.block_on(async {
         server.reset().await;
-        mount_github(&server, comments).await;
+        mount_github(&server, as_listing(&first, &[Some(4), None])).await;
     });
 
-    // Push 2, as the report workflow runs it: pull verdicts, then report.
-    // The model re-raises both old findings (one re-worded and anchored two
-    // lines off the comment) and finds one new one.
-    run(
-        home.path(),
-        &server.uri(),
-        &["feedback", "--pull", "acme/widget#7"],
-    );
-    let new = finding("Unchecked index into argv", 9);
+    // Push 2: the model re-raises both (one re-cased and anchored two lines
+    // off its comment, the other on the fixed code) and finds one new one.
     report(
         home.path(),
         &server.uri(),
         &findings_json(
             work.path(),
             "run2.json",
-            &[finding("chained `env::var` lookups.", 6), fixed, new],
+            &[
+                finding("chained  ENV::VAR lookups", 6),
+                fixed,
+                finding("Unchecked index into argv", 9),
+            ],
         ),
         &diff,
     );
 
-    let second = rt.block_on(posted_comments(&server));
-    let titles: Vec<&str> = second
-        .iter()
-        .map(|c| c["body"].as_str().unwrap().lines().nth(1).unwrap_or(""))
-        .collect();
-    assert_eq!(second.len(), 1, "re-posted on the second push: {titles:#?}");
+    let second = titles(&rt.block_on(posted_comments(&server)));
+    assert_eq!(second.len(), 1, "re-posted on the second push: {second:#?}");
     assert!(
-        titles[0].contains("Unchecked index into argv"),
-        "{titles:#?}"
+        second[0].contains("Unchecked index into argv"),
+        "{second:#?}"
     );
 }
 
-/// The ledger tells `report` which findings were answered. If it cannot be
-/// read, posting would re-post them; the run says so and posts nothing.
+/// `review --github-pr` posts through the same client, base and dedupe as
+/// `report`: an AST-only review of an unchanged file, posted twice, puts
+/// nothing new on the PR the second time.
 #[test]
-fn an_unreadable_pull_ledger_posts_nothing() {
+fn review_github_pr_does_not_repost_either() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let src = "fn main() {\n    let x: Option<u32> = None;\n    let y = x.unwrap();\n    println!(\"{}\", y);\n}\n";
+    std::fs::write(work.path().join("lib.rs"), src).unwrap();
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        work.path().join("pr.diff"),
+        format!("--- /dev/null\n+++ b/lib.rs\n@@ -0,0 +1,5 @@\n{added}"),
+    )
+    .unwrap();
+    let review = || {
+        let out = quorum_at(home.path(), &server.uri())
+            .current_dir(work.path())
+            .args([
+                "review",
+                "lib.rs",
+                "--diff-file",
+                "pr.diff",
+                "--github-pr",
+                "7",
+                "--github-repo",
+                "acme/widget",
+            ])
+            .output()
+            .unwrap();
+        assert_ne!(
+            out.status.code(),
+            Some(3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    rt.block_on(mount_github(&server, serde_json::json!([])));
+    review();
+    let first = rt.block_on(posted_comments(&server));
+    assert!(!first.is_empty(), "the AST review posted nothing inline");
+
+    rt.block_on(async {
+        server.reset().await;
+        let lines: Vec<Option<u64>> = first.iter().map(|c| c["line"].as_u64()).collect();
+        mount_github(&server, as_listing(&first, &lines)).await;
+    });
+    review();
+    let second = titles(&rt.block_on(posted_comments(&server)));
+    assert!(second.is_empty(), "re-posted: {second:#?}");
+}
+
+/// `QUORUM_GITHUB_API_BASE` receives the GitHub token (in CI, one that can
+/// write to pull requests). An arbitrary host, a private address without
+/// the opt-in, or a mock without it is refused before any request, exit 3,
+/// naming the variable.
+#[test]
+fn a_github_api_base_off_the_allowlist_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let findings = findings_json(work.path(), "f.json", &[finding("x", 3)]);
+    let diff = diff_file(work.path());
+    for base in [
+        "https://evil.example",
+        "https://169.254.169.254",
+        "http://127.0.0.1:9",
+    ] {
+        for args in [
+            report_args(&findings, &diff),
+            vec!["feedback", "--pull", "acme/widget#7"],
+        ] {
+            let out = support::quorum(home.path())
+                .env("GITHUB_TOKEN", "ghp-not-a-real-token")
+                .env("QUORUM_GITHUB_API_BASE", base)
+                .args(&args)
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{base} {args:?}: {err}");
+            assert!(
+                err.contains("QUORUM_GITHUB_API_BASE rejected"),
+                "{base} {args:?}: {err}"
+            );
+        }
+    }
+}
+
+/// A GitHub Enterprise host is admitted by naming it in
+/// `QUORUM_GITHUB_API_HOSTS`. `.invalid` never resolves, so the run gets
+/// past validation and fails on the connection instead.
+#[test]
+fn quorum_github_api_hosts_admits_an_enterprise_host() {
+    let home = tempfile::tempdir().unwrap();
+    let pull = |hosts: Option<&str>| {
+        let mut cmd = support::quorum(home.path());
+        cmd.env("GITHUB_TOKEN", "ghp-not-a-real-token")
+            .env("QUORUM_GITHUB_API_BASE", "https://ghes.invalid/api/v3")
+            .args(["feedback", "--pull", "acme/widget#7"]);
+        if let Some(h) = hosts {
+            cmd.env("QUORUM_GITHUB_API_HOSTS", h);
+        }
+        String::from_utf8_lossy(&cmd.output().unwrap().stderr).into_owned()
+    };
+    let refused = pull(None);
+    assert!(refused.contains("QUORUM_GITHUB_API_HOSTS"), "{refused}");
+    let admitted = pull(Some("ghes.invalid"));
+    assert!(
+        !admitted.contains("QUORUM_GITHUB_API_BASE rejected"),
+        "{admitted}"
+    );
+    assert!(
+        admitted.contains("failed to list review comments"),
+        "{admitted}"
+    );
+}
+
+/// One replier whose push access cannot be checked costs that replier's
+/// verdicts this run, not everyone's: the others are recorded, the failure
+/// is named, and the pull exits 3.
+#[test]
+fn a_failed_access_check_for_one_replier_does_not_block_the_others() {
+    let inline = |title: &str| {
+        format!(
+            "<!-- quorum-inline:v1 fp=0000000000000001 -->\n**~** {title} — `correctness`\n\nd\n\n*quorum 0.34.0 | gpt-6.1-terra*"
+        )
+    };
+    let c = |id: u64, to: Option<u64>, body: String, who: &str, assoc: &str| {
+        serde_json::json!({"id": id, "in_reply_to_id": to, "path": "src/lib.rs",
+            "body": body, "user": {"login": who}, "author_association": assoc})
+    };
+    let comments = serde_json::json!([
+        c(1, None, inline("Off-by-one in window"), BOT, "NONE"),
+        c(2, Some(1), "tp: fixed".into(), "maintainer", "OWNER"),
+        c(3, None, inline("Unchecked index"), BOT, "NONE"),
+        c(4, Some(3), "fp: not reachable".into(), "flaky", "MEMBER"),
+    ]);
     let rt = tokio::runtime::Runtime::new().unwrap();
     let server = rt.block_on(async {
         let s = MockServer::start().await;
-        mount_github(&s, serde_json::json!([])).await;
+        mount_github(&s, comments).await;
+        Mock::given(method("GET"))
+            .and(path(
+                "/repos/acme/widget/collaborators/maintainer/permission",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"permission": "admin"})),
+            )
+            .mount(&s)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widget/collaborators/flaky/permission"))
+            .respond_with(ResponseTemplate::new(502))
+            .mount(&s)
+            .await;
         s
     });
     let home = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".quorum/feedback_pulled.jsonl")).unwrap();
 
-    let out = support::quorum(home.path())
-        .env("GITHUB_TOKEN", "ghp-not-a-real-token")
-        .env("QUORUM_GITHUB_API_BASE", server.uri())
-        .args([
-            "report",
-            findings_json(work.path(), "f.json", &[finding("x", 3)])
-                .to_str()
-                .unwrap(),
-            "--pr",
-            "7",
-            "--github-repo",
-            "acme/widget",
-            "--diff-file",
-            diff_file(work.path()).to_str().unwrap(),
-        ])
+    let out = quorum_at(home.path(), &server.uri())
+        .args(["feedback", "--pull", "acme/widget#7"])
         .output()
         .unwrap();
 
-    assert_eq!(out.status.code(), Some(3));
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("feedback_pulled.jsonl"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let posts = rt
-        .block_on(server.received_requests())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| r.method == wiremock::http::Method::POST)
-        .count();
-    assert_eq!(posts, 0);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{err}");
+    assert!(err.contains("push access for flaky"), "{err}");
+    let rows = std::fs::read_to_string(home.path().join(".quorum/feedback.jsonl")).unwrap();
+    assert_eq!(rows.lines().count(), 1, "{rows}");
+    assert!(rows.contains("Off-by-one in window"), "{rows}");
+    // The deferred comment is not in the ledger, so the next pull retries it.
+    let ledger =
+        std::fs::read_to_string(home.path().join(".quorum/feedback_pulled.jsonl")).unwrap();
+    assert!(!ledger.contains("\"comment_id\":3"), "{ledger}");
 }
 
-/// The CI half of #775: the report workflow pulls verdicts before it posts,
-/// or `report` has no ledger to read and answered findings come back.
+/// The CI half: the report workflow pulls verdicts, then posts even when
+/// the pull failed, then fails the job with the pull's code so the failure
+/// shows. Runs the workflow's own script with `quorum` stubbed out.
 #[test]
-fn the_report_workflow_pulls_verdicts_before_posting() {
-    let wf = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join(".github/workflows/quorum-review-report.yml"),
+fn the_report_workflow_posts_even_when_the_pull_fails() {
+    let wf: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(".github/workflows/quorum-review-report.yml"),
+        )
+        .unwrap(),
     )
     .unwrap();
-    let pull = wf
-        .find("quorum feedback --pull \"${GITHUB_REPOSITORY}#${PR_NUMBER}\"")
-        .expect("the report workflow does not run feedback --pull");
-    let post = wf
-        .find("quorum report findings.json")
-        .expect("the report workflow does not post");
-    assert!(pull < post, "feedback --pull runs after report");
+    let script = wf["jobs"]["report"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Post review"))
+        .and_then(|s| s["run"].as_str())
+        .expect("a Post review step with a run script")
+        .to_string();
+
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let stub = bin.join("quorum");
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\necho \"$*\" >> \"$QUORUM_STUB_LOG\"\n[ \"$1\" = feedback ] && exit 3\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&stub, perms).unwrap();
+    std::fs::write(dir.path().join("pr-number.txt"), "7\n").unwrap();
+    let log = dir.path().join("calls.log");
+
+    // How Actions runs a `run:` step: bash --noprofile --norc -eo pipefail.
+    let out = std::process::Command::new("bash")
+        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+        .current_dir(dir.path())
+        .env(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("GITHUB_REPOSITORY", "acme/widget")
+        .env("QUORUM_STUB_LOG", &log)
+        .output()
+        .unwrap();
+
+    let calls = std::fs::read_to_string(&log).unwrap_or_default();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        vec![
+            "feedback --pull acme/widget#7",
+            "report findings.json --pr 7"
+        ],
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(3), "the pull failure was hidden");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("::error::"));
 }
