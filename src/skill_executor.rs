@@ -299,6 +299,11 @@ pub struct CellResult {
     pub actual_model: String,
     pub exit_status: ExitStatus,
     pub failure_reason: Option<FailureReason>,
+    /// What the failed call said (the provider's message or the transport
+    /// error): redacted, then capped at 200 characters of the provider's
+    /// body. Only set when a reviewer call itself failed (#761): the label
+    /// alone could not tell a spent budget from a dropped connection.
+    pub failure_detail: Option<String>,
     pub parse_error_class: Option<ParseErrorClass>,
     pub findings_clamped: u32,
     pub findings_dropped_invalid_json: u32,
@@ -355,26 +360,72 @@ pub fn expand_matrix(
 // ---------------------------------------------------------------------------
 
 /// One place that decides what a failed reviewer call was. A truncated
-/// answer is a parse-class failure (the model ran out of room), not a
-/// network error; everything else the client could not turn into a
-/// response is.
+/// answer is a parse-class failure (the model ran out of room). A failure
+/// the client typed as an [`LlmCallError`] keeps its kind (#761): a spent
+/// budget is not a network error. Anything else is `Other`.
+///
+/// [`LlmCallError`]: crate::llm_error::LlmCallError
 fn classify_reviewer_error(e: &anyhow::Error) -> (Option<FailureReason>, Option<ParseErrorClass>) {
     if e.downcast_ref::<crate::skill_output::TruncatedResponse>()
         .is_some()
     {
         (None, Some(ParseErrorClass::Truncated))
+    } else if let Some(call) = e
+        .chain()
+        .find_map(|c| c.downcast_ref::<crate::llm_error::LlmCallError>())
+    {
+        (Some(failure_reason_for(call.kind)), None)
     } else {
-        (Some(FailureReason::NetworkError), None)
+        // Not shown to be the network: a malformed answer, an incomplete
+        // response, a decode failure. The detail line says which.
+        (Some(FailureReason::Other), None)
     }
 }
 
-/// One stderr line for a failed reviewer call, with the provider's message
-/// (redacted and capped by `redact::for_log`, since an error body can echo
-/// the request).
-fn reviewer_failure_note(skill: &str, model: &str, e: &anyhow::Error) -> String {
+/// The audit reason a typed call failure is logged as. The kinds carry the
+/// reasons' names, so this is a rename, not a judgement.
+fn failure_reason_for(kind: crate::llm_error::LlmErrorKind) -> FailureReason {
+    use crate::llm_error::LlmErrorKind as K;
+    match kind {
+        K::ProviderBudget => FailureReason::ProviderBudget,
+        K::ProviderAuth => FailureReason::ProviderAuth,
+        K::ProviderModelAccess => FailureReason::ProviderModelAccess,
+        K::ProviderRejected => FailureReason::ProviderRejected,
+        K::ModelRateLimit => FailureReason::ModelRateLimit,
+        K::ModelTimeout => FailureReason::ModelTimeout,
+        K::ProviderServerError => FailureReason::ProviderServerError,
+        K::NetworkError => FailureReason::NetworkError,
+    }
+}
+
+/// What a failed reviewer call said, redacted by `redact::for_log`, since
+/// an error body can echo the request.
+///
+/// The one cap is the client's: an `LlmCallError` message is the provider's
+/// body redacted, then cut to 200 characters. 300 here leaves room for the
+/// `"API Error (400): "` prefix, so it does not cut a second time.
+fn failure_detail(e: &anyhow::Error) -> String {
+    crate::redact::for_log(&format!("{e:#}"), 300)
+}
+
+/// The one stderr line for a cell a fallback model recovered: the review is
+/// complete, but the configured model failed, and that is announced rather
+/// than hidden. A cell that stays failed is reported by the caller instead.
+fn fallback_note(failed: &CellResult, fallback_model: &str) -> String {
+    let what = match (&failed.parse_error_class, &failed.failure_reason) {
+        (Some(class), _) => class.to_string(),
+        (None, Some(reason)) => reason.as_str().to_owned(),
+        (None, None) => "failed".to_owned(),
+    };
     format!(
-        "Warning: {skill}/{model} reviewer call failed: {}",
-        crate::redact::for_log(&format!("{e:#}"), 300)
+        "Warning: {}/{} failed ({what}); used fallback {fallback_model}{}",
+        failed.skill_name,
+        failed.actual_model,
+        failed
+            .failure_detail
+            .as_deref()
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default()
     )
 }
 
@@ -398,6 +449,7 @@ pub(crate) fn execute_cell(
             actual_model: cell.model.clone(),
             exit_status: ExitStatus::Error,
             failure_reason: Some(FailureReason::BudgetCapHit),
+            failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,
@@ -462,13 +514,9 @@ pub(crate) fn execute_cell(
         Ok(LlmResponse { content, usage }) => (content, usage.unwrap_or_default()),
         Err(e) => {
             let classified = classify_reviewer_error(&e);
-            // The label alone ("network_error") also covers every HTTP 4xx;
-            // the provider's message is what says which.
-            // stderr, not tracing: the trace subscriber only runs with --trace.
-            eprintln!(
-                "{}",
-                reviewer_failure_note(&cell.skill.manifest.name, &cell.model, &e)
-            );
+            // No stderr line here (#761): the caller's per-file report prints
+            // the label and this cell's `failure_detail` once, so one failure
+            // is one line rather than a warning plus an error.
             return CellResult {
                 skill_name: cell.skill.manifest.name.clone(),
                 skill_run_id,
@@ -479,6 +527,7 @@ pub(crate) fn execute_cell(
                 actual_model: cell.model.clone(),
                 exit_status: ExitStatus::Error,
                 failure_reason: classified.0,
+                failure_detail: Some(failure_detail(&e)),
                 parse_error_class: classified.1,
                 findings_clamped: 0,
                 findings_dropped_invalid_json: 0,
@@ -496,6 +545,8 @@ pub(crate) fn execute_cell(
 
     // Handle Retry: one retry with continuation prompt.
     // The tuple tracks (findings, parse_error_class, findings_dropped, exit_status, failure_reason).
+    // A failed retry call also leaves its message here for the report.
+    let mut failure_detail_text: Option<String> = None;
     let (
         mut findings,
         parse_error_class,
@@ -541,10 +592,7 @@ pub(crate) fn execute_cell(
                     }
                 }
                 Err(e) => {
-                    eprintln!(
-                        "{}",
-                        reviewer_failure_note(&cell.skill.manifest.name, &cell.model, &e)
-                    );
+                    failure_detail_text = Some(failure_detail(&e));
                     let (reason, class) = classify_reviewer_error(&e);
                     (vec![], class, 0, ExitStatus::Error, reason)
                 }
@@ -571,6 +619,7 @@ pub(crate) fn execute_cell(
         actual_model: cell.model.clone(),
         exit_status,
         failure_reason,
+        failure_detail: failure_detail_text,
         parse_error_class,
         findings_clamped,
         findings_dropped_invalid_json,
@@ -588,10 +637,38 @@ pub(crate) fn execute_cell_with_fallback(
     reviewer: &dyn LlmReviewer,
     budget: &BudgetTracker,
 ) -> CellResult {
+    let (result, note) = run_with_fallback(cell, reviewer, budget);
+    if let Some(note) = note {
+        eprintln!("{note}");
+    }
+    result
+}
+
+/// The cell's result, and the one note to print when a fallback model
+/// recovered it.
+fn run_with_fallback(
+    cell: &CellSpec,
+    reviewer: &dyn LlmReviewer,
+    budget: &BudgetTracker,
+) -> (CellResult, Option<String>) {
+    // A failure no other model can get past: quorum's own call cap, or the
+    // key's spend cap or the key itself (#761); fallbacks share the key.
+    fn ends_fallback(r: &CellResult) -> bool {
+        matches!(
+            r.failure_reason,
+            Some(
+                FailureReason::BudgetCapHit
+                    | FailureReason::ProviderBudget
+                    | FailureReason::ProviderAuth
+            )
+        )
+    }
+
     let mut result = execute_cell(cell, reviewer, budget);
+    let primary = result.clone();
 
     if result.exit_status == ExitStatus::Error
-        && result.failure_reason != Some(FailureReason::BudgetCapHit)
+        && !ends_fallback(&result)
         && let Some(ref fallbacks) = cell.skill.manifest.fallback_models
     {
         for fallback_model in fallbacks {
@@ -599,19 +676,21 @@ pub(crate) fn execute_cell_with_fallback(
             fallback_cell.model = fallback_model.clone();
             let fallback_result = execute_cell(&fallback_cell, reviewer, budget);
             if fallback_result.exit_status == ExitStatus::Ok {
+                // Name the configured model, not the last fallback that failed.
+                let note = fallback_note(&primary, fallback_model);
                 result = fallback_result;
                 result.model_was_fallback = true;
                 result.actual_model = fallback_model.clone();
-                return result;
+                return (result, Some(note));
             }
-            if fallback_result.failure_reason == Some(FailureReason::BudgetCapHit) {
-                return fallback_result;
+            if ends_fallback(&fallback_result) {
+                return (fallback_result, None);
             }
             result = fallback_result;
         }
     }
 
-    result
+    (result, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -641,6 +720,7 @@ pub fn execute_matrix(
                 actual_model: cell.model.clone(),
                 exit_status: ExitStatus::Error,
                 failure_reason: Some(FailureReason::BudgetCapHit),
+                failure_detail: None,
                 parse_error_class: None,
                 findings_clamped: 0,
                 findings_dropped_invalid_json: 0,
@@ -824,24 +904,51 @@ fn build_invocation_record(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn reviewer_failure_note_carries_the_provider_message_redacted() {
-        let e = anyhow::anyhow!(
-            "API Error (400): 'temperature' does not support 0.3 with this model; key sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
-        );
-        let note = super::reviewer_failure_note("correctness", "gpt-6.1-sol", &e);
-        assert!(note.contains("correctness/gpt-6.1-sol"), "{note}");
-        assert!(
-            note.contains("'temperature' does not support 0.3"),
-            "{note}"
-        );
-        assert!(
-            !note.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
-            "{note}"
-        );
-    }
-
     use super::*;
+
+    /// The failed call's message is kept for the report, redacted; and when
+    /// a fallback recovers the cell, the one note names the failed model,
+    /// its kind and that message.
+    #[test]
+    fn failure_detail_carries_the_provider_message_redacted() {
+        struct Failing;
+        impl LlmReviewer for Failing {
+            fn review(&self, _: &str, _: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                Err(anyhow::anyhow!(
+                    "API Error (400): 'temperature' does not support 0.3 with this model; key sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"
+                ))
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill("correctness", None, Severity::High),
+            model: "gpt-6.1-sol".to_owned(),
+            file_path: "a.rs".to_owned(),
+            file_sha256: "sha".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let r = execute_cell(&cell, &Failing, &BudgetTracker::new(1_000_000, 100));
+        let detail = r
+            .failure_detail
+            .clone()
+            .expect("a failed call keeps its message");
+        assert!(
+            detail.contains("'temperature' does not support 0.3"),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{detail}"
+        );
+
+        let note = fallback_note(&r, "gpt-5.4");
+        assert!(
+            note.contains("correctness/gpt-6.1-sol failed (other); used fallback gpt-5.4: "),
+            "{note}"
+        );
+        assert!(note.contains(&detail), "{note}");
+    }
 
     /// Regression: cells expand to skills x models x files, so they do NOT
     /// line up 1:1 with the skills list. Reporting code that zipped cell
@@ -879,6 +986,77 @@ mod tests {
         assert_eq!(
             r.failure_reason, None,
             "a truncation is not a network failure"
+        );
+    }
+
+    /// Each kind is logged under the reason of the same name, so the audit
+    /// log, the stderr report and the kind read alike, and no two kinds share
+    /// a reason.
+    #[test]
+    fn every_call_failure_kind_is_logged_under_its_own_name() {
+        for kind in crate::llm_error::LlmErrorKind::ALL {
+            let debug = format!("{kind:?}");
+            let mut snake = String::new();
+            for (i, ch) in debug.chars().enumerate() {
+                if ch.is_ascii_uppercase() && i > 0 {
+                    snake.push('_');
+                }
+                snake.push(ch.to_ascii_lowercase());
+            }
+            assert_eq!(failure_reason_for(kind).as_str(), snake, "{kind:?}");
+        }
+    }
+
+    /// #761: a failure the client typed keeps its kind and its message all
+    /// the way to the cell, even under `.context(..)`; one it did not type
+    /// (a malformed answer) is `other`, not a network error it was never
+    /// shown to be.
+    #[test]
+    fn reviewer_failures_keep_their_kind_and_detail() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        struct Failing(fn() -> anyhow::Error);
+        impl LlmReviewer for Failing {
+            fn review(&self, _: &str, _: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                Err((self.0)())
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill("correctness", None, Severity::High),
+            model: "test-model".to_owned(),
+            file_path: "a.rs".to_owned(),
+            file_sha256: "sha".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let run = |f: fn() -> anyhow::Error| {
+            execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
+        };
+
+        let r = run(|| {
+            anyhow::Error::new(LlmCallError {
+                kind: LlmErrorKind::ProviderAuth,
+                status: Some(401),
+                message: "Invalid proxy server token passed".to_owned(),
+                context: "API Error",
+            })
+            .context("reviewing a.rs")
+        });
+        assert_eq!(r.failure_reason, Some(FailureReason::ProviderAuth));
+        assert!(
+            r.failure_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("API Error (401): Invalid proxy server token")),
+            "{:?}",
+            r.failure_detail
+        );
+
+        let r = run(|| anyhow::anyhow!("Unexpected API response structure: no content"));
+        assert_eq!(r.failure_reason, Some(FailureReason::Other));
+        assert!(
+            r.failure_detail
+                .as_deref()
+                .is_some_and(|d| d.contains("Unexpected API response structure"))
         );
     }
 
@@ -1649,6 +1827,39 @@ mod tests {
         assert_eq!(result.actual_model, "claude-opus-4-7");
     }
 
+    /// The recovery note names the configured model, not the last fallback
+    /// that failed before one succeeded.
+    #[test]
+    fn recovery_note_names_the_configured_model_after_several_fallbacks() {
+        let json = make_findings_json(&["Finding"]);
+        let reviewer = MockReviewer::new();
+        reviewer.add_error_response("gpt-5.4");
+        reviewer.add_error_response("claude-opus-4-7");
+        reviewer.add_response("gemini-2.5-pro", &json, sample_usage());
+        let cell = CellSpec {
+            skill: sample_skill_with_fallbacks(
+                "security",
+                None,
+                vec!["claude-opus-4-7".to_owned(), "gemini-2.5-pro".to_owned()],
+                Severity::Critical,
+            ),
+            model: "gpt-5.4".to_owned(),
+            file_path: "src/main.rs".to_owned(),
+            file_sha256: "abc123".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
+        assert_eq!(r.actual_model, "gemini-2.5-pro");
+        let note = note.expect("a recovered cell is announced");
+        assert!(
+            note.contains("security/gpt-5.4 failed")
+                && note.contains("used fallback gemini-2.5-pro"),
+            "{note}"
+        );
+    }
+
     #[test]
     fn all_fail_returns_last_error() {
         let reviewer = MockReviewer::new();
@@ -1673,6 +1884,109 @@ mod tests {
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
         assert_eq!(result.exit_status, ExitStatus::Error);
+    }
+
+    /// #761: a fallback model is called on the same key, so after a spent
+    /// budget or a rejected key it can only fail the same way (and, on a
+    /// budget, spend the next call). It is skipped, as for quorum's own cap.
+    #[test]
+    fn no_fallback_after_a_provider_budget_or_auth_failure() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        struct PrimaryFails {
+            kind: LlmErrorKind,
+            fallback_calls: Mutex<u32>,
+        }
+        impl LlmReviewer for PrimaryFails {
+            fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                if model == "gpt-5.4" {
+                    return Err(LlmCallError {
+                        kind: self.kind,
+                        status: Some(400),
+                        message: "no".to_owned(),
+                        context: "API Error",
+                    }
+                    .into());
+                }
+                *self.fallback_calls.lock().unwrap() += 1;
+                Ok(LlmResponse {
+                    content: "[]".to_owned(),
+                    usage: None,
+                })
+            }
+        }
+        for (kind, reason) in [
+            (LlmErrorKind::ProviderBudget, FailureReason::ProviderBudget),
+            (LlmErrorKind::ProviderAuth, FailureReason::ProviderAuth),
+        ] {
+            let reviewer = PrimaryFails {
+                kind,
+                fallback_calls: Mutex::new(0),
+            };
+            let cell = CellSpec {
+                skill: sample_skill_with_fallbacks(
+                    "security",
+                    None,
+                    vec!["claude-opus-4-7".to_owned()],
+                    Severity::Critical,
+                ),
+                model: "gpt-5.4".to_owned(),
+                file_path: "src/main.rs".to_owned(),
+                file_sha256: "abc123".to_owned(),
+                code: "fn main() {}".to_owned(),
+                focus: None,
+                context: None,
+            };
+            let r = execute_cell_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
+            assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
+            assert_eq!(*reviewer.fallback_calls.lock().unwrap(), 0, "{kind:?}");
+        }
+    }
+
+    /// #777: a key refused for one model may reach another, so the fallback
+    /// is tried and its answer used, as it was before #761.
+    #[test]
+    fn a_model_access_refusal_still_tries_the_fallback() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        struct PrimaryRefused;
+        impl LlmReviewer for PrimaryRefused {
+            fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
+                if model == "gpt-5.4" {
+                    return Err(LlmCallError {
+                        kind: LlmErrorKind::ProviderModelAccess,
+                        status: Some(401),
+                        message: "key not allowed to access model".to_owned(),
+                        context: "API Error",
+                    }
+                    .into());
+                }
+                Ok(LlmResponse {
+                    content: make_findings_json(&["Finding"]),
+                    usage: Some(sample_usage()),
+                })
+            }
+        }
+        let cell = CellSpec {
+            skill: sample_skill_with_fallbacks(
+                "security",
+                None,
+                vec!["claude-opus-4-7".to_owned()],
+                Severity::Critical,
+            ),
+            model: "gpt-5.4".to_owned(),
+            file_path: "src/main.rs".to_owned(),
+            file_sha256: "abc123".to_owned(),
+            code: "fn main() {}".to_owned(),
+            focus: None,
+            context: None,
+        };
+        let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
+        assert_eq!(r.exit_status, ExitStatus::Ok);
+        assert!(r.model_was_fallback);
+        assert_eq!(r.actual_model, "claude-opus-4-7");
+        assert!(
+            note.is_some_and(|n| n.contains("(provider_model_access)")),
+            "the recovery is announced with the kind"
+        );
     }
 
     #[test]
@@ -1777,6 +2091,7 @@ mod tests {
             actual_model: "gpt-5.4".to_owned(),
             exit_status: ExitStatus::Ok,
             failure_reason: None,
+            failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,
@@ -1821,6 +2136,7 @@ mod tests {
             actual_model: "gpt-5.4".to_owned(),
             exit_status: ExitStatus::Error,
             failure_reason: Some(FailureReason::ModelTimeout),
+            failure_detail: None,
             parse_error_class: Some(ParseErrorClass::Truncated),
             findings_clamped: 0,
             findings_dropped_invalid_json: 0,

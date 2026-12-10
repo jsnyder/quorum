@@ -935,7 +935,7 @@ pub fn group_by_skill(records: &[SkillInvocationRecord]) -> Vec<SkillAuditRow> {
                 }
                 if let Some(reason) = &r.failure_reason {
                     *row.failure_reasons
-                        .entry(format!("{reason:?}"))
+                        .entry(reason.as_str().to_owned())
                         .or_insert(0) += 1;
                 }
             }
@@ -2266,11 +2266,17 @@ mod tests {
         let mut c = inv("security", 0, 2);
         c.exit_status = ExitStatus::Error;
         c.failure_reason = Some(FailureReason::ModelTimeout);
+        let mut d = inv("security", 0, 3);
+        d.exit_status = ExitStatus::Error;
+        d.failure_reason = Some(FailureReason::ProviderBudget);
 
-        let rows = group_by_skill(&[a, b, c]);
+        let rows = group_by_skill(&[a, b, c, d]);
         assert_eq!(rows[0].parse_error_classes.get("wrong_schema"), Some(&2));
-        assert_eq!(rows[0].errors, 1);
-        assert_eq!(rows[0].failure_reasons.get("ModelTimeout"), Some(&1));
+        assert_eq!(rows[0].errors, 2);
+        // #761: the same names as the stderr report, `_meta.incomplete` and
+        // the audit log, so `stats --skills` reads like what the run printed.
+        assert_eq!(rows[0].failure_reasons.get("model_timeout"), Some(&1));
+        assert_eq!(rows[0].failure_reasons.get("provider_budget"), Some(&1));
     }
 
     #[test]

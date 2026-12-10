@@ -146,7 +146,7 @@ Test fixtures in `rules/<language>/tests/`. Gap analysis in `docs/feedback-patte
   response" and "the reviewed source" are not separable categories.
 - Provider-agnostic: single OpenAI-compatible client, no provider-specific code paths. One opt-in exception (#748): `POST {base}/decisions` (LiteLLM and OpenAI decision models), used only when `calibrate --decision-model` stored a stacker; any error falls back to `real_score` alone
 - JSON output grouped by file when piped, human output when TTY
-- Exit codes: 0 = clean, 1 = warnings, 2 = critical, 3 = tool error. Any file that fails to review makes the run exit 3 even when other files have findings, and is named in `_meta.incomplete.files_failed` and the PR review (#753)
+- Exit codes: 0 = clean, 1 = warnings, 2 = critical, 3 = tool error. Any file that fails to review makes the run exit 3 even when other files have findings, and is named in `_meta.incomplete.files_failed` and the PR review (#753). So does any failed skill-axis cell (a provider budget cap, a 4xx, a timeout, an unparseable answer): it is named with its failure kind in `_meta.incomplete.cells` and the PR review, and on stderr once, with the provider's message: redacted first, then capped at 200 characters (#761). It used to floor the exit at 1, the same code as warnings, which let a review whose model calls mostly failed pass for a normal one
 - No emojis in code or output
 - CLI design follows DESIGN.md (adapted from clig.dev principles)
 - Architecture documented in docs/ARCHITECTURE.md
@@ -179,6 +179,7 @@ Every integration test spawns the binary through `tests/support/mod.rs`:
 | `support::quorum_with_separate_quorum_home(home, qhome)` | `HOME` and `QUORUM_HOME` apart, to prove nothing lands under `$HOME/.quorum` |
 | `support::quorum_std(home)` | needs `Stdio` config or `spawn` |
 | `support::with_cassette(home, name, f)` | exercises the LLM path off a recorded response (free) |
+| `support::with_cassette_status(home, status, name, f)` | the same, answered with an HTTP status (a provider error) |
 | `support::quorum_live(home)` | real paid call; requires `QUORUM_TEST_LIVE=1` |
 
 `tests/spawn_helper_guard.rs` fails if a test reaches the binary any other way,
@@ -189,6 +190,12 @@ deny-by-default property itself.
 Cassettes live in `tests/fixtures/llm/` and are re-recorded by hand with
 `scripts/record-llm-cassette.sh` (which spends money, and redacts before
 writing). There is no record mode in the harness on purpose.
+
+Normal responses are recorded. Provider *error* bodies may be hand-written,
+because provoking a real one costs money or a broken key:
+`litellm_budget_exceeded.json` is synthetic, shaped like LiteLLM's budget
+error, and served with a status by `support::with_cassette_status(home, 400,
+name, f)` (#761).
 
 ## Repo review config (#632)
 
