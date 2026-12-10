@@ -5938,6 +5938,16 @@ fn backfill_linkage_with_options(
         ..Default::default()
     };
 
+    // No feedback file yet (a fresh install, possibly with no state dir) is
+    // nothing to link. Checked before the lock, which cannot be created in a
+    // directory that does not exist (Codex on #779).
+    if !feedback_path
+        .try_exists()
+        .with_context(|| format!("cannot check {}", feedback_path.display()))?
+    {
+        return Ok(report);
+    }
+
     // #494: lock the sidecar, never the data file. The rewrite renames a
     // replacement over `feedback_path`, and an advisory lock held on the old
     // inode does not protect the path afterwards.

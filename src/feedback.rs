@@ -554,6 +554,19 @@ impl FeedbackStore {
         // sees a stale corpus. Less costly than the write-side loss in #494
         // (nothing is destroyed, the answer is just wrong), and the same
         // mechanism, so it gets the same chokepoint.
+        //
+        // No feedback file yet (a fresh install, possibly with no state dir)
+        // is no feedback. Checked before the lock: creating the sidecar in a
+        // directory that does not exist failed, and a read should not create
+        // the state dir. A path that cannot be checked (permissions) is an
+        // error. A file appearing after this check is the next read's.
+        if !self
+            .path
+            .try_exists()
+            .with_context(|| format!("Failed to check feedback file: {}", self.path.display()))?
+        {
+            return Ok((vec![], LoadStats::default()));
+        }
         let lock_path = crate::file_util::sidecar_lock_path(&self.path);
         let lock_file = std::fs::OpenOptions::new()
             .create(true)
@@ -1298,6 +1311,24 @@ mod tests {
             .expect("record must succeed even if parent dir is missing");
         assert!(path.exists(), "feedback file must be created");
         assert_eq!(store.load_all().unwrap().len(), 1);
+    }
+
+    /// Codex on #779: a store whose directory does not exist yet (fresh
+    /// install) has no feedback. `load_all` opened its sidecar lock first,
+    /// which failed on the missing directory, and the daemon (which no longer
+    /// swallows store errors, #758) answered 500 to every review.
+    #[test]
+    fn load_all_with_a_missing_parent_directory_is_empty_and_creates_nothing() {
+        let dir = TempDir::new().unwrap();
+        let parent = dir.path().join("not-created-yet");
+        let store = FeedbackStore::new(parent.join("feedback.jsonl"));
+
+        let entries = store
+            .load_all()
+            .expect("no state dir yet means no feedback, not an error");
+
+        assert!(entries.is_empty());
+        assert!(!parent.exists(), "a read must not create the state dir");
     }
 
     #[test]

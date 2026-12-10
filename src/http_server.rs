@@ -218,6 +218,11 @@ pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonSt
     // #716: this read `$HOME/.quorum` directly, so the daemon ignored
     // QUORUM_HOME while every CLI command honoured it.
     let state_dir = quorum::state_dir::quorum_dir()?;
+    // A fresh install has no state dir yet. Create it at startup, as the CLI
+    // paths do on first write, so the daemon fails here (with the reason)
+    // if it cannot, rather than on every request (Codex on #779).
+    std::fs::create_dir_all(&state_dir)
+        .map_err(|e| anyhow::anyhow!("cannot create the state dir {}: {e}", state_dir.display()))?;
     let feedback_path = state_dir.join("feedback.jsonl");
     let feedback_store = FeedbackStore::new(feedback_path);
 
