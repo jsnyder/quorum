@@ -306,6 +306,20 @@ mod tests {
     /// [[suppress]], so a fixture-style suppression there zeroes every eval
     /// (caught by CodeRabbit on #742). The rule fixtures it does suppress
     /// stay suppressed (#727).
+    /// The repository's notes carry the review principles
+    /// (docs/PRINCIPLES.md): over the limit they would be cut in every
+    /// review, with only a one-line marker to say so.
+    #[test]
+    fn repo_config_notes_fit_the_limit() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let block = load(root)
+            .expect("repo .quorum/review.toml loads")
+            .notes_block()
+            .expect("the repo has notes");
+        assert!(!block.contains("omitted"), "{block}");
+        assert!(block.contains("Fail fast with useful output"), "{block}");
+    }
+
     #[test]
     fn repo_config_never_suppresses_eval_corpora() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
