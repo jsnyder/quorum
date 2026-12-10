@@ -5127,9 +5127,6 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         complexity_threshold: _,
         diff_file: _,
         show_out_of_diff: _,
-        // Not read by any path, the local one included, so refusing it here
-        // would wrongly blame the daemon.
-        provenance: _,
         // Refused: the daemon path does not read them.
         ensemble,
         reasoning_effort,
