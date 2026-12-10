@@ -46,18 +46,10 @@ jobs:
             echo "::error::Invalid PR number: '$PR_NUMBER'"
             exit 1
           fi
-          # #775: record maintainers' verdict replies (#734) before posting.
-          # A failed pull (one replier's access check, one bad verdict) must
-          # not stop the review for the rest of the PR's life: `report`'s
-          # dedupe reads the PR's own comments, not the pull. So the review
-          # is posted regardless, and then the job fails with the pull's
-          # exit code so the failure is not hidden.
-          pull_status=0
-          quorum feedback --pull "${GITHUB_REPOSITORY}#${PR_NUMBER}" || pull_status=$?
+          # #775: `report` does not re-post findings already commented on
+          # this PR; it reads the PR's own comments. `feedback --pull` (#734)
+          # is not run here: its rows would land in this runner's throwaway
+          # home and serve nothing. Maintainers run it locally.
           quorum report findings.json --pr "$PR_NUMBER"
-          if [ "$pull_status" -ne 0 ]; then
-            echo "::error::quorum feedback --pull failed (exit $pull_status); the review was posted, but some verdict replies were not recorded (see the log above)"
-            exit "$pull_status"
-          fi
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
