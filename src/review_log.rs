@@ -673,7 +673,16 @@ impl ReviewLog {
         .ok()
     }
 
-    pub fn resolve_finding_id(&self, file_path: &str, finding_title: &str) -> Option<String> {
+    /// The finding id a verdict on `finding_title` in `file_path` refers to.
+    ///
+    /// `Ok(None)` means the log has no matching finding. A database error or
+    /// a row that does not decode is `Err` (#758): those used to read as "no
+    /// match", so the verdict was recorded unlinked and nothing said why.
+    pub fn resolve_finding_id(
+        &self,
+        file_path: &str,
+        finding_title: &str,
+    ) -> anyhow::Result<Option<String>> {
         use std::sync::LazyLock;
         static STOP_WORDS: LazyLock<std::collections::HashSet<&'static str>> =
             LazyLock::new(|| {
@@ -688,9 +697,11 @@ impl ReviewLog {
             });
 
         let Backend::Sqlite(handle) = &self.backend else {
-            return None;
+            return Ok(None);
         };
-        let conn = handle.lock().ok()?;
+        let conn = handle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("review log connection lock is poisoned"))?;
 
         let norm_path = file_path.strip_prefix("./").unwrap_or(file_path);
         let path_variant = format!("./{norm_path}");
@@ -705,14 +716,14 @@ impl ReviewLog {
                  ORDER BY r.timestamp DESC, rfi.rowid ASC
                  LIMIT 200",
             )
-            .ok()?;
+            .context("finding id lookup: preparing the review log query")?;
         let candidates: Vec<(String, String)> = stmt
             .query_map(rusqlite::params![norm_path, path_variant], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
-            .ok()?
-            .filter_map(|r| r.ok())
-            .collect();
+            .context("finding id lookup: querying the review log")?
+            .collect::<Result<_, _>>()
+            .context("finding id lookup: reading a review log row")?;
 
         let query_norm = Self::normalize_title(finding_title);
         let query_words: std::collections::HashSet<&str> = query_norm
@@ -721,7 +732,7 @@ impl ReviewLog {
             .collect();
 
         if query_words.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let mut best_id: Option<String> = None;
@@ -770,7 +781,7 @@ impl ReviewLog {
                 file = file_path,
                 "auto-linked feedback to finding"
             );
-            best_id
+            Ok(best_id)
         } else {
             tracing::info!(
                 file = file_path,
@@ -778,7 +789,7 @@ impl ReviewLog {
                 best_score = best_score,
                 "no auto-link match found for feedback"
             );
-            None
+            Ok(None)
         }
     }
 
@@ -2647,7 +2658,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("src/auth.rs", "SQL injection risk");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "SQL injection risk")
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 
@@ -2665,7 +2678,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("src/auth.rs", "SQL injection");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "SQL injection")
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 
@@ -2683,7 +2698,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("src/other.rs", "SQL injection");
+        let result = log
+            .resolve_finding_id("src/other.rs", "SQL injection")
+            .unwrap();
         assert_eq!(result, None);
     }
 
@@ -2701,8 +2718,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result =
-            log.resolve_finding_id("src/auth.rs", "completely unrelated finding title xyz");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "completely unrelated finding title xyz")
+            .unwrap();
         assert_eq!(result, None);
     }
 
@@ -2713,7 +2731,9 @@ mod tests {
         let mut record = sample_record();
         record.finding_ids = vec!["LEGACY".into()];
         log.record(&record).unwrap();
-        let result = log.resolve_finding_id("src/auth.rs", "SQL injection");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "SQL injection")
+            .unwrap();
         assert_eq!(result, None);
     }
 
@@ -2731,10 +2751,12 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id(
-            "src/logistic.rs",
-            "predict_one trusts inconsistent public LogisticFit field lengths",
-        );
+        let result = log
+            .resolve_finding_id(
+                "src/logistic.rs",
+                "predict_one trusts inconsistent public LogisticFit field lengths",
+            )
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 
@@ -2767,7 +2789,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("src/auth.rs", "SQL injection");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "SQL injection")
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 
@@ -2785,7 +2809,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("./src/auth.rs", "SQL injection risk");
+        let result = log
+            .resolve_finding_id("./src/auth.rs", "SQL injection risk")
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 
@@ -2803,10 +2829,12 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id(
-            "src/main.rs",
-            "error-reporting path panics because it calls unwrap()",
-        );
+        let result = log
+            .resolve_finding_id(
+                "src/main.rs",
+                "error-reporting path panics because it calls unwrap()",
+            )
+            .unwrap();
         assert_eq!(result, None);
     }
 
@@ -2824,7 +2852,9 @@ mod tests {
             ..Default::default()
         }];
         log.record_with_meta(&record, &meta).unwrap();
-        let result = log.resolve_finding_id("src/auth.rs", "missing input validation");
+        let result = log
+            .resolve_finding_id("src/auth.rs", "missing input validation")
+            .unwrap();
         assert_eq!(result, Some("F1".to_string()));
     }
 }

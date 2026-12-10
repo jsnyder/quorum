@@ -5186,6 +5186,36 @@ mod daemon_review_tests {
     }
 }
 
+/// Open the review log `quorum feedback` links verdicts against. `Err` is the
+/// message to print; the verdict has not been recorded.
+fn open_review_log(quorum_home: &std::path::Path) -> Result<review_log::ReviewLog, String> {
+    crate::storage::initialize(quorum_home)
+        .map(review_log::ReviewLog::with_storage)
+        .map_err(|e| {
+            format!(
+                "Error: cannot open the review log in {}: {e:#}\n\
+                 The verdict was not recorded.",
+                quorum_home.display()
+            )
+        })
+}
+
+/// [`review_log::ReviewLog::resolve_finding_id`] for `quorum feedback` and the
+/// linkage backfill, with the error as the message to print (#758).
+/// `Ok(None)` is "no match".
+fn lookup_finding_id(
+    log: &review_log::ReviewLog,
+    file: &str,
+    finding: &str,
+) -> Result<Option<String>, String> {
+    log.resolve_finding_id(file, finding)
+        .map_err(|e| format!("Error: the finding id lookup in the review log failed: {e:#}"))
+}
+
+/// Appended to a failed lookup on the `quorum feedback` paths.
+const VERDICT_NOT_RECORDED: &str =
+    "The verdict was not recorded. Pass --finding-id to link it explicitly.";
+
 /// Core feedback logic -- testable with custom feedback path.
 /// `json`: explicit `--json` flag (when true, force JSON output even on a TTY).
 #[allow(clippy::too_many_arguments)]
@@ -5247,20 +5277,25 @@ fn run_feedback_inner(
     // in_diff, category); a flag still wins, since the person recording may
     // know better, but the default is what the review recorded rather than
     // nothing.
-    let (finding_id, attribution) = {
-        let resolved = (|| {
-            let quorum_home = quorum_home?;
-            let handle = crate::storage::initialize(quorum_home).ok()?;
-            let log = review_log::ReviewLog::with_storage(handle);
-            let fid = finding_id_override
-                .clone()
-                .or_else(|| log.resolve_finding_id(file, finding));
+    // #758: a review log that cannot be opened or read fails the command.
+    // Both used to read as "no match", so the verdict was recorded unlinked
+    // and nothing said why. Only a lookup that ran and found nothing is None.
+    let (finding_id, attribution) = match quorum_home {
+        None => (finding_id_override, None),
+        Some(quorum_home) => {
+            let log = match open_review_log(quorum_home) {
+                Ok(log) => log,
+                Err(msg) => return (3, msg),
+            };
+            let fid = match finding_id_override {
+                Some(fid) => Some(fid),
+                None => match lookup_finding_id(&log, file, finding) {
+                    Ok(fid) => fid,
+                    Err(msg) => return (3, format!("{msg}\n{VERDICT_NOT_RECORDED}")),
+                },
+            };
             let attr = fid.as_deref().and_then(|f| log.attribution_for(f));
-            Some((fid, attr))
-        })();
-        match resolved {
-            Some(pair) => pair,
-            None => (finding_id_override, None),
+            (fid, attr)
         }
     };
     let attribution = attribution.unwrap_or_default();
@@ -5562,12 +5597,23 @@ fn run_feedback(opts: cli::FeedbackOpts) -> i32 {
         };
         // Explicit --finding-id bypasses auto-resolve; otherwise fall back
         // to auto-resolution from the review log.
-        let finding_id = opts.finding_id.clone().or_else(|| {
-            let quorum_home = quorum_dir();
-            let handle = crate::storage::initialize(&quorum_home).ok()?;
-            let log = review_log::ReviewLog::with_storage(handle);
-            log.resolve_finding_id(&opts.file, &opts.finding)
-        });
+        // #758: a lookup that failed is an error, not "no match".
+        let finding_id = match opts.finding_id.clone() {
+            Some(fid) => Some(fid),
+            None => {
+                let looked_up = open_review_log(&quorum_dir()).and_then(|log| {
+                    lookup_finding_id(&log, &opts.file, &opts.finding)
+                        .map_err(|msg| format!("{msg}\n{VERDICT_NOT_RECORDED}"))
+                });
+                match looked_up {
+                    Ok(fid) => fid,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return 3;
+                    }
+                }
+            }
+        };
         let input = feedback::ExternalVerdictInput {
             file_path: opts.file.clone(),
             finding_title: opts.finding.clone(),
@@ -5862,6 +5908,9 @@ pub struct BackfillReport {
     /// Row counts by provenance tier, so a preview shows what is at stake.
     pub by_provenance: std::collections::BTreeMap<String, usize>,
     pub dry_run: bool,
+    /// Why the backfill stopped without rewriting, when a finding-id lookup
+    /// failed (#758). Already printed on stderr.
+    pub failed: Option<String>,
 }
 
 /// Re-run `resolve_finding_id` on every unlinked feedback entry and
@@ -5963,9 +6012,21 @@ fn backfill_linkage_with_options(quorum_home: &std::path::Path, dry_run: bool) -
         if entry.finding_id.is_some() {
             continue;
         }
-        if let Some(fid) = log.resolve_finding_id(&entry.file_path, &entry.finding_title) {
-            entry.finding_id = Some(fid);
-            report.newly_linked += 1;
+        // #758: a lookup that failed is not "no match". Stop before the
+        // rewrite rather than leave the rest of the file half-linked.
+        match lookup_finding_id(&log, &entry.file_path, &entry.finding_title) {
+            Ok(Some(fid)) => {
+                entry.finding_id = Some(fid);
+                report.newly_linked += 1;
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                let msg = format!("{msg}\nfeedback.jsonl was not rewritten.");
+                eprintln!("{msg}");
+                report.failed = Some(msg);
+                let _ = lock_file.unlock();
+                return report;
+            }
         }
     }
     let newly_linked = report.newly_linked;
@@ -6062,6 +6123,10 @@ fn run_backfill_linkage(opts: cli::BackfillLinkageOpts) -> i32 {
     drop(all_entries);
 
     let report = backfill_linkage_with_options(&quorum_home, opts.dry_run);
+    if report.failed.is_some() {
+        // Already printed by the backfill; nothing was rewritten.
+        return 3;
+    }
     let (newly_linked, candidates) = (report.newly_linked, report.candidates);
     if report.unparseable > 0 {
         eprintln!(

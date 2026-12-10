@@ -1,0 +1,149 @@
+//! #758: a failed finding-id lookup must fail `quorum feedback`, not record
+//! the verdict unlinked. `resolve_finding_id` turned `prepare`, `query_map`
+//! and row decode errors into `None` ("no match"), and the caller turned a
+//! review log it could not open into the same `None`.
+
+mod support;
+
+use rusqlite::Connection;
+use std::path::Path;
+use tempfile::TempDir;
+
+fn feedback(home: &Path, finding: &str) -> std::process::Output {
+    support::quorum_with_quorum_home(home)
+        .args([
+            "feedback",
+            "--file",
+            "src/auth.rs",
+            "--finding",
+            finding,
+            "--verdict",
+            "tp",
+            "--reason",
+            "fixed",
+            "--category",
+            "security",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// A review log holding one real review run, so a candidate row can join it.
+fn seeded_home() -> (TempDir, String) {
+    let home = TempDir::new().unwrap();
+    support::quorum_with_quorum_home(home.path())
+        .args(["review", "tests/fixtures/rust/clean.rs"])
+        .assert()
+        .code(0);
+    let conn = Connection::open(home.path().join("quorum.db")).unwrap();
+    let run_id: String = conn
+        .query_row("SELECT run_id FROM reviews", [], |r| r.get(0))
+        .unwrap();
+    (home, run_id)
+}
+
+fn feedback_rows(home: &Path) -> usize {
+    std::fs::read_to_string(home.join("feedback.jsonl"))
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_candidate_row_that_does_not_decode_fails_feedback_with_exit_3() {
+    let (home, run_id) = seeded_home();
+    // finding_id is a BLOB: TEXT affinity keeps blobs as blobs, so reading it
+    // as a String is a decode error, not a value.
+    Connection::open(home.path().join("quorum.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO review_finding_ids (run_id, finding_id, title, file_path)
+             VALUES (?1, X'00FF', 'SQL injection risk', 'src/auth.rs')",
+            [&run_id],
+        )
+        .unwrap();
+
+    let out = feedback(home.path(), "SQL injection risk");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a lookup that failed is not 'no match'; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("finding id"),
+        "stderr must say the finding-id lookup failed; got:\n{stderr}"
+    );
+    assert_eq!(
+        feedback_rows(home.path()),
+        0,
+        "no unlinked verdict may be recorded"
+    );
+}
+
+#[test]
+fn a_review_log_that_cannot_be_opened_fails_feedback_with_exit_3() {
+    // A schema written by a later quorum is the open failure `initialize`
+    // does not recover from (a damaged file is renamed aside, with a warning).
+    let (home, _) = seeded_home();
+    Connection::open(home.path().join("quorum.db"))
+        .unwrap()
+        .pragma_update(None, "user_version", 9999)
+        .unwrap();
+
+    let out = feedback(home.path(), "SQL injection risk");
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("cannot open the review log"),
+        "stderr must say the review log could not be opened; got:\n{stderr}"
+    );
+    assert_eq!(feedback_rows(home.path()), 0);
+}
+
+#[test]
+fn no_match_still_records_the_verdict_unlinked() {
+    let (home, _) = seeded_home();
+    let out = feedback(home.path(), "SQL injection risk");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(feedback_rows(home.path()), 1);
+}
+
+#[test]
+fn backfill_linkage_stops_with_exit_3_when_a_lookup_fails() {
+    let (home, run_id) = seeded_home();
+    // An unlinked verdict for the backfill to retry: nothing matches yet.
+    assert_eq!(
+        feedback(home.path(), "SQL injection risk").status.code(),
+        Some(0)
+    );
+    let before = std::fs::read(home.path().join("feedback.jsonl")).unwrap();
+    Connection::open(home.path().join("quorum.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO review_finding_ids (run_id, finding_id, title, file_path)
+             VALUES (?1, X'00FF', 'SQL injection risk', 'src/auth.rs')",
+            [&run_id],
+        )
+        .unwrap();
+
+    let out = support::quorum_with_quorum_home(home.path())
+        .args(["backfill-linkage", "--json"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
+    assert!(stderr.contains("finding id lookup"), "stderr:\n{stderr}");
+    assert_eq!(
+        std::fs::read(home.path().join("feedback.jsonl")).unwrap(),
+        before,
+        "a failed backfill must not rewrite feedback.jsonl"
+    );
+}
