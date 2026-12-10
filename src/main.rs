@@ -6988,9 +6988,10 @@ mod threshold_loading_tests {
 
     #[test]
     fn missing_toml_leaves_config_at_defaults() {
-        let tc = quorum::threshold_config::ThresholdConfig::load_from(std::path::Path::new(
-            "/nonexistent/thresholds.toml",
-        ))
+        let dir = TempDir::new().unwrap();
+        let tc = quorum::threshold_config::ThresholdConfig::load_from(
+            &dir.path().join("calibrator_thresholds.toml"),
+        )
         .unwrap();
         assert!(tc.is_none());
 

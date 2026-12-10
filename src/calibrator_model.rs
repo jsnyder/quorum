@@ -349,11 +349,9 @@ mod tests {
 
     #[test]
     fn load_from_missing_returns_none() {
-        assert!(
-            CalibratorModel::load_from(std::path::Path::new("/nonexistent/path"))
-                .unwrap()
-                .is_none()
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("calibrator_model.toml");
+        assert!(CalibratorModel::load_from(&absent).unwrap().is_none());
     }
 
     #[test]

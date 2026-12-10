@@ -162,7 +162,11 @@ pub fn write_all_atomic(files: &[(PathBuf, String)]) -> Result<(), StateFileErro
 
 /// Write `contents` to a fresh temp file beside `path` and fsync it.
 fn stage(path: &Path, contents: &str) -> Result<PathBuf, StateFileError> {
-    use std::io::Write as _;
+    stage_at(path, temp_path_for(path), contents)
+}
+
+/// A temp file name beside `path`, unique per process and instant.
+fn temp_path_for(path: &Path) -> PathBuf {
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -173,11 +177,25 @@ fn stage(path: &Path, contents: &str) -> Result<PathBuf, StateFileError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let tmp = dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()));
-    let result = std::fs::File::create(&tmp).and_then(|mut f| {
-        f.write_all(contents.as_bytes())?;
-        f.sync_all()
-    });
+    dir.join(format!(".{name}.tmp-{}-{nanos}", std::process::id()))
+}
+
+/// Write `contents` to `tmp`, which must not exist yet: `create_new` (O_EXCL)
+/// refuses anything already there, including a symlink planted at the
+/// predictable name, rather than following it and overwriting its target.
+/// Only a file this call created is removed on failure.
+fn stage_at(path: &Path, tmp: PathBuf, contents: &str) -> Result<PathBuf, StateFileError> {
+    use std::io::Write as _;
+    let write_err = |source| StateFileError::Write {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(write_err)?;
+    let result = f.write_all(contents.as_bytes()).and_then(|()| f.sync_all());
     match result {
         Ok(()) => Ok(tmp),
         Err(source) => {
@@ -295,6 +313,26 @@ mod tests {
             std::fs::read_dir(dir.path()).unwrap().count(),
             1,
             "a staged temp file was left behind"
+        );
+    }
+
+    /// Quorum review of #757: a symlink planted at the temp name is refused,
+    /// not followed, so its target is not overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn staging_refuses_a_symlink_at_the_temp_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let tmp = dir.path().join(".calibrator_model.toml.tmp-1-1");
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        let target = dir.path().join("calibrator_model.toml");
+        let err = stage_at(&target, tmp.clone(), "attacker-chosen").unwrap_err();
+        assert!(matches!(err, StateFileError::Write { .. }), "{err}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(
+            tmp.symlink_metadata().is_ok(),
+            "a file this call did not create was removed"
         );
     }
 

@@ -157,7 +157,8 @@ mod tests {
 
     #[test]
     fn read_from_missing_file_returns_none() {
-        let result = ThresholdConfig::load_from(Path::new("/nonexistent/path/thresholds.toml"));
+        let dir = tempfile::tempdir().unwrap();
+        let result = ThresholdConfig::load_from(&dir.path().join("calibrator_thresholds.toml"));
         assert!(result.unwrap().is_none());
     }
 
