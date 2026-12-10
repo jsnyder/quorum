@@ -340,12 +340,7 @@ impl ParsedDiff {
             // Between hunks: headers, boundaries and the allowed tolerances.
             if let Some(rest) = line.strip_prefix("diff --git ") {
                 deleted.extend(pending_delete.take());
-                // ponytail: unquoted, same-name sides only (a deletion's are).
-                git_path = rest
-                    .strip_prefix("a/")
-                    .and_then(|r| r.get(..r.len().saturating_sub(3) / 2))
-                    .filter(|p| rest == format!("a/{p} b/{p}"))
-                    .map(str::to_owned);
+                git_path = git_header_path(rest);
                 open = false;
                 in_file = false;
                 section_creates = false;
@@ -456,6 +451,31 @@ impl ParsedDiff {
 /// unquoted, and `None` when the quoting is broken. Otherwise `diff -u`
 /// appends `\t<timestamp>` (git appends a bare `\t` to a path with a
 /// space), and a CRLF patch can leave a `\r`; both go.
+/// The path of a `diff --git` line whose two sides name the same file (a
+/// deletion's always do), quoted or not; `None` otherwise. Both sides have
+/// the same length, so the split is in the middle.
+fn git_header_path(rest: &str) -> Option<String> {
+    let rest = rest.trim_end_matches('\r');
+    let half = rest.len() / 2;
+    let (old, new) = (rest.get(..half)?, rest.get(half + 1..)?);
+    if rest.len().is_multiple_of(2) || rest.as_bytes()[half] != b' ' {
+        return None;
+    }
+    let (old, new, quoted) = match (old.strip_prefix('"'), new.strip_prefix('"')) {
+        (Some(o), Some(n)) => (o, n, true),
+        _ => (old, new, false),
+    };
+    let body = old.strip_prefix("a/")?;
+    if new.strip_prefix("b/")? != body {
+        return None;
+    }
+    if quoted {
+        unquote_c(body)
+    } else {
+        Some(body.to_owned())
+    }
+}
+
 fn header_path(header: &str) -> Option<String> {
     let header = header.trim_end_matches('\r');
     if let Some(quoted) = header.strip_prefix('"') {
@@ -566,6 +586,11 @@ mod tests {
             "diff --git a/e.txt b/e.txt\ndeleted file mode 100644\nindex e69de29..0000000\ndiff --git a/b.png b/b.png\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/b.png and /dev/null differ\n",
         );
         assert_eq!(d.deleted, vec!["e.txt".to_owned(), "b.png".to_owned()]);
+        // quorum on #806: git quotes a name with a tab or non-ASCII bytes.
+        let d = parse(
+            "diff --git \"a/caf\\303\\251 x\" \"b/caf\\303\\251 x\"\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        );
+        assert_eq!(d.deleted, vec!["caf\u{e9} x".to_owned()]);
         assert!(
             parse("--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+n\n")
                 .deleted

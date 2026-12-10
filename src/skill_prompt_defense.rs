@@ -418,8 +418,15 @@ mod tests {
         assert!(w.starts_with(&format!("<whole_diff>\n{WHOLE_DIFF_NOTE}\n")));
         assert_eq!(w.matches("</whole_diff>").count(), 1, "{w}");
         assert!(w.ends_with("</whole_diff>"));
-        let fence = pick_fence_for(&defang_sandbox_tags(body));
-        assert!(fence.len() > 3, "a longer fence than the body's backticks");
+        // quorum on #806: read the fence off the rendered wrapper, not from
+        // the same helper, so a wrapper using a short fence goes red.
+        let after_note = &w[format!("<whole_diff>\n{WHOLE_DIFF_NOTE}\n").len()..];
+        let fence = after_note.split('\n').next().unwrap();
+        assert!(
+            fence.len() > 3 && fence.bytes().all(|b| b == b'`'),
+            "a longer fence than the body's backticks: {fence:?}"
+        );
+        assert!(w.ends_with(&format!("\n{fence}\n</whole_diff>")), "{w}");
         assert!(
             w.contains("===== not shown in full =====\nb.rs: not on disk\n"),
             "{w}"

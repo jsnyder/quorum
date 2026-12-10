@@ -2081,10 +2081,20 @@ pub fn whole_diff_paths(diff: &crate::diff::ParsedDiff) -> Vec<&str> {
     paths
 }
 
-/// Whether a run with this diff gets a whole diff at all: two or more
-/// files. With one, its own hunks are already in its view.
-pub fn whole_diff_applies(diff: &crate::diff::ParsedDiff) -> bool {
-    whole_diff_paths(diff).len() >= 2
+/// Whether a run with this diff gets a whole diff at all: when the diff
+/// names two or more files, or one that is not the file under review. A
+/// one-file diff reviewed as that file adds nothing: its hunks are already
+/// in its view. An unchanged caller reviewed beside its callee's change
+/// needs it (quorum on #806).
+pub fn whole_diff_applies(diff: &crate::diff::ParsedDiff, reviewed: &[PathBuf]) -> bool {
+    let paths = whole_diff_paths(diff);
+    match paths.as_slice() {
+        [] => false,
+        [only] => reviewed.iter().any(|f| {
+            crate::review_config::relative_to_root(f, &diff_root(f)).as_deref() != Some(*only)
+        }),
+        _ => true,
+    }
 }
 
 /// The whole-diff section (#800): every file the diff changes, in
@@ -2106,9 +2116,10 @@ pub fn whole_diff_applies(diff: &crate::diff::ParsedDiff) -> bool {
 pub fn whole_diff(
     diff: &crate::diff::ParsedDiff,
     root: &Path,
+    reviewed: &[PathBuf],
     exclude: &dyn Fn(&Path, &str) -> bool,
 ) -> anyhow::Result<Option<WholeDiff>> {
-    if !whole_diff_applies(diff) {
+    if !whole_diff_applies(diff, reviewed) {
         return Ok(None);
     }
     let root = std::fs::canonicalize(root).map_err(|e| {
@@ -2339,6 +2350,7 @@ mod tests {
         whole_diff(
             &crate::diff::ParsedDiff::parse(diff).unwrap(),
             root,
+            &[],
             exclude,
         )
         .unwrap()
@@ -2574,7 +2586,7 @@ mod tests {
             one_line_section("b.rs", "old_b", "new_b")
         );
         let parsed = crate::diff::ParsedDiff::parse(&diff).unwrap();
-        let err = whole_diff(&parsed, &dir.path().join("missing"), &|_, _| false).unwrap_err();
+        let err = whole_diff(&parsed, &dir.path().join("missing"), &[], &|_, _| false).unwrap_err();
         assert!(err.to_string().contains("cannot resolve"), "{err}");
     }
 

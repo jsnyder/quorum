@@ -1755,7 +1755,7 @@ fn whole_diff_for_run(
             redact::for_log(&root.display().to_string(), 1024)
         );
     }
-    let Some(whole) = pipeline::whole_diff(diff, &root, exclude)? else {
+    let Some(whole) = pipeline::whole_diff(diff, &root, files, exclude)? else {
         return Ok(None);
     };
     if whole.section.is_some() {
@@ -3600,7 +3600,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // only the reviewed ones, so every config it can consult is checked
         // first, with the reviewed files' rule (exit 3 naming the file). A
         // broken config must not fail open and send that file's hunks.
-        if pipeline::whole_diff_applies(&diff)
+        if pipeline::whole_diff_applies(&diff, &opts.files)
             && let Some(first) = opts.files.first()
         {
             let root = pipeline::diff_root(first);
@@ -5354,7 +5354,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         && diff_cfg
             .parsed_diff
             .as_deref()
-            .is_some_and(pipeline::whole_diff_applies)
+            .is_some_and(|d| pipeline::whole_diff_applies(d, &opts.files))
     {
         eprintln!(
             "Note: --daemon does not send the whole diff (#800): each file is reviewed with its own hunks only. Drop --daemon to include it."

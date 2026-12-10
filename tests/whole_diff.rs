@@ -363,27 +363,21 @@ fn a_broken_config_governing_another_changed_file_is_exit_3() {
     }
 }
 
-/// quorum on #806: the configs were validated before checking whether a
-/// whole diff applies, so a one-file diff (no section, nothing of that
-/// file sent) failed on a broken config governing only that file.
+/// quorum on #806: a one-file diff sent no section even when the reviewed
+/// file is not that file, so an unchanged caller never saw its callee's
+/// change. It applies whenever a reviewed file's own hunks are not the
+/// whole change.
 #[test]
-fn a_broken_config_is_not_consulted_when_no_whole_diff_applies() {
+fn a_one_file_diff_of_a_file_not_under_review_is_shown() {
     let (dir, a, _b, _) = project();
-    let nested = dir.path().join("nested");
-    std::fs::create_dir_all(nested.join(".quorum")).unwrap();
-    std::fs::write(
-        nested.join(".quorum").join("review.toml"),
-        "[[scope]\nnot valid",
-    )
-    .unwrap();
-    std::fs::write(nested.join("b.rs"), B_SRC).unwrap();
-    let diff = dir.path().join("nested.patch");
-    let only_b = format!(
-        "diff --git a/src/b.rs{}",
-        DIFF.split("diff --git a/src/b.rs").nth(1).unwrap()
-    );
-    std::fs::write(&diff, only_b.replace("src/b.rs", "nested/b.rs")).unwrap();
-    let (out, _) = review(&["--diff-file".as_ref(), diff.as_os_str(), a.as_os_str()]);
+    let only_b = dir.path().join("only_b.patch");
+    let b_part = DIFF.split("diff --git a/src/b.rs").nth(1).unwrap();
+    std::fs::write(&only_b, format!("diff --git a/src/b.rs{b_part}")).unwrap();
+    let (out, prompts) = review(&["--diff-file".as_ref(), only_b.as_os_str(), a.as_os_str()]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code(), Some(3), "{stderr}");
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    assert!(!prompts.is_empty(), "{stderr}");
+    for p in &prompts {
+        assert!(section_of(p).contains(B_HUNK_LINE), "{p}");
+    }
 }
