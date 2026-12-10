@@ -151,11 +151,24 @@ impl SkillManifest {
 // Loaded skill (manifest + metadata)
 // ---------------------------------------------------------------------------
 
+/// Where a loaded manifest came from (see [`load_skills`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillOrigin {
+    /// Compiled into the binary.
+    Embedded,
+    /// `skills/` in the binary's own directory: identical copies of a
+    /// built-in, or skills the build does not have.
+    BesideBinary,
+    /// `<state dir>/skills/`: the deliberate override.
+    User,
+}
+
 /// A fully loaded and validated skill manifest with provenance metadata.
 #[derive(Debug, Clone)]
 pub struct LoadedSkill {
     pub manifest: SkillManifest,
     pub trust_tier: TrustTier,
+    pub origin: SkillOrigin,
     pub source_path: PathBuf,
     pub manifest_sha256: String,
 }
@@ -326,9 +339,6 @@ const EMBEDDED_SKILLS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The `source_path` directory of a manifest compiled into the binary.
-const EMBEDDED_SOURCE_DIR: &str = "<embedded>";
-
 fn load_embedded_skills(
     skills_by_name: &mut HashMap<String, LoadedSkill>,
     bundled_namespaces: &mut HashMap<String, String>,
@@ -337,15 +347,18 @@ fn load_embedded_skills(
         let manifest = parse_embedded(filename, content);
         let sha = canonical_sha256(&manifest).expect("embedded skill must hash");
         let name = manifest.name.clone();
-        if let Some(ns) = manifest.calibration_namespace.clone() {
-            bundled_namespaces.insert(ns, name.clone());
-        }
+        // The effective namespace, as a bundled directory claims it: with
+        // only explicit ones claimed, a user copy of a built-in under its
+        // default namespace loaded and calibrated against the built-in's
+        // verdicts (#780).
+        bundled_namespaces.insert(manifest.effective_namespace().to_owned(), name.clone());
         skills_by_name.insert(
             name,
             LoadedSkill {
                 manifest,
                 trust_tier: TrustTier::Bundled,
-                source_path: Path::new(EMBEDDED_SOURCE_DIR).join(filename),
+                origin: SkillOrigin::Embedded,
+                source_path: PathBuf::from(format!("<embedded>/{filename}")),
                 manifest_sha256: sha,
             },
         );
@@ -355,19 +368,22 @@ fn load_embedded_skills(
 /// Load skill manifests from embedded defaults, bundled directory, and user directory.
 ///
 /// Phase 0: embedded skills compiled into the binary (always available).
-/// Phase 1: filesystem `bundled_dir/skills/*.toml`. May add skills; a file
-///          that differs from the embedded manifest of the same name is an
-///          error, not an override (a stale copy beside the binary silently
+/// Phase 1: `bundled_dir/skills/*.toml`, the directory beside the binary. May
+///          add skills; a file that differs from the embedded manifest of the
+///          same name is an error, not an override (a stale copy there
 ///          replaced three axes with their June prompts and dropped #631's
 ///          `test_files_only` gate). Deliberate overrides go in Phase 2.
 /// Phase 2: `user_dir/skills/*.toml` (overrides bundled on name collision).
 ///
 /// Calibration namespace collisions across tiers are a hard error: if a user
 /// skill claims a namespace already owned by a bundled skill, the load fails
-/// with an actionable message.
+/// with an actionable message. An override of a built-in therefore sets its
+/// own `calibration_namespace`.
 ///
-/// Malformed TOML files are skipped with a `tracing::warn` rather than
-/// aborting the entire load.
+/// Fail fast (#780): a manifest that cannot be read, does not parse or fails
+/// validation, and a `skills` path that is not a plain directory, fail the
+/// load with the path. They were skipped with a `tracing::warn`, so a broken
+/// override silently fell back to the built-in. A missing directory is fine.
 pub fn load_skills(bundled_dir: &Path, user_dir: &Path) -> anyhow::Result<Vec<LoadedSkill>> {
     load_skills_impl(bundled_dir, user_dir, true)
 }
@@ -401,10 +417,11 @@ fn load_skills_impl(
         load_embedded_skills(&mut skills_by_name, &mut bundled_namespaces);
     }
 
-    // Phase 1: filesystem bundled skills (override embedded on name collision).
+    // Phase 1: the directory beside the binary. Adds skills; may not replace
+    // an embedded one with different content.
     load_from_dir(
         bundled_dir,
-        TrustTier::Bundled,
+        SkillOrigin::BesideBinary,
         &mut skills_by_name,
         &mut bundled_namespaces,
         None,
@@ -413,7 +430,7 @@ fn load_skills_impl(
     // Phase 2: user skills. Check namespace collisions against bundled.
     load_from_dir(
         user_dir,
-        TrustTier::User,
+        SkillOrigin::User,
         &mut skills_by_name,
         &mut HashMap::new(),
         Some(&bundled_namespaces),
@@ -499,54 +516,48 @@ fn read_manifest_file(path: &Path) -> std::io::Result<String> {
 /// Scan a single directory for `*.toml` skill manifests.
 fn load_from_dir(
     base_dir: &Path,
-    tier: TrustTier,
+    origin: SkillOrigin,
     skills: &mut HashMap<String, LoadedSkill>,
     own_namespaces: &mut HashMap<String, String>,
     bundled_namespaces: Option<&HashMap<String, String>>,
 ) -> anyhow::Result<()> {
+    let tier = match origin {
+        SkillOrigin::Embedded | SkillOrigin::BesideBinary => TrustTier::Bundled,
+        SkillOrigin::User => TrustTier::User,
+    };
     let dir = base_dir.join("skills");
 
     // Symlink guard on the skills directory itself — mirrors ast-grep #120.
-    // `symlink_metadata` does NOT follow symlinks, unlike `is_dir()`.
+    // `symlink_metadata` does NOT follow symlinks, unlike `is_dir()`. Only a
+    // missing directory is "no skills"; anything else there that cannot be
+    // read as one fails the load (#780).
     let dir_meta = match std::fs::symlink_metadata(&dir) {
         Ok(m) => m,
-        Err(_) => return Ok(()), // not present is fine
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("cannot read skills directory {}: {e}", dir.display()),
     };
     if dir_meta.file_type().is_symlink() {
-        tracing::warn!(
-            path = %dir.display(),
-            "skill_manifest: skipping symlinked skills directory"
+        bail!(
+            "skills directory {} is a symlink, which is not followed; \
+             replace it with a directory",
+            dir.display()
         );
-        return Ok(());
     }
     if !dir_meta.file_type().is_dir() {
-        return Ok(());
+        bail!("{} is not a directory", dir.display());
     }
 
-    let mut entries: Vec<PathBuf> = match std::fs::read_dir(&dir) {
-        Ok(rd) => rd
-            .filter_map(|entry| match entry {
-                Ok(e) => Some(e.path()),
-                Err(e) => {
-                    tracing::warn!(
-                        path = %dir.display(),
-                        error = %e,
-                        "skill_manifest: failed to read directory entry; skipping"
-                    );
-                    None
-                }
-            })
-            .filter(|p| p.extension().and_then(|e| e.to_str()).map(|e| e == "toml") == Some(true))
-            .collect(),
-        Err(e) => {
-            tracing::warn!(
-                path = %dir.display(),
-                error = %e,
-                "skill_manifest: failed to read skills directory"
-            );
-            return Ok(());
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let read = std::fs::read_dir(&dir)
+        .map_err(|e| anyhow::anyhow!("cannot read skills directory {}: {e}", dir.display()))?;
+    for entry in read {
+        let path = entry
+            .map_err(|e| anyhow::anyhow!("cannot read skills directory {}: {e}", dir.display()))?
+            .path();
+        if path.extension().and_then(|e| e.to_str()) == Some("toml") {
+            entries.push(path);
         }
-    };
+    }
     entries.sort();
 
     // Two manifests in the same directory sharing a `name` would otherwise
@@ -555,38 +566,12 @@ fn load_from_dir(
     let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for path in entries {
-        let toml_str = match read_manifest_file(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "skill_manifest: failed to read skill file; skipping"
-                );
-                continue;
-            }
-        };
-
-        let manifest: SkillManifest = match toml::from_str(&toml_str) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "skill_manifest: malformed TOML; skipping"
-                );
-                continue;
-            }
-        };
-
-        if let Err(e) = validate_manifest(&manifest, &path) {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "skill_manifest: validation failed; skipping"
-            );
-            continue;
-        }
+        let toml_str = read_manifest_file(&path)
+            .map_err(|e| anyhow::anyhow!("cannot read skill manifest {}: {e}", path.display()))?;
+        let manifest: SkillManifest = toml::from_str(&toml_str).map_err(|e| {
+            anyhow::anyhow!("skill manifest {} does not parse: {e}", path.display())
+        })?;
+        validate_manifest(&manifest, &path)?;
 
         // Same-tier duplicate skill name: would silently overwrite on insert.
         if !seen_names.insert(manifest.name.clone()) {
@@ -634,27 +619,21 @@ fn load_from_dir(
 
         let sha = canonical_sha256(&manifest)?;
 
-        // The bundled directory is the one beside the binary. Nothing ships
-        // manifests there since they were compiled in (June 2026), so a file
-        // that differs from the compiled-in skill of the same name is a stale
-        // copy, and replacing the built-in quietly is what let `target/release`
-        // run June's prompts without `test_files_only`. Identical copies are
-        // harmless; the user directory is the documented override.
-        if tier == TrustTier::Bundled
+        // Nothing ships manifests beside the binary since they were compiled
+        // in (June 2026), so a file there that differs from the built-in of
+        // the same name is a stale copy; replacing the built-in quietly is
+        // what let `target/release` run June's prompts without
+        // `test_files_only`. Identical copies are harmless.
+        if origin == SkillOrigin::BesideBinary
             && let Some(built_in) = skills.get(&manifest.name)
-            && built_in.source_path.starts_with(EMBEDDED_SOURCE_DIR)
+            && built_in.origin == SkillOrigin::Embedded
             && built_in.manifest_sha256 != sha
         {
             bail!(
-                "skill manifest {} would replace the built-in {:?} skill \
-                 (version {} there, {} built in); manifests are compiled into \
-                 the binary, so a different copy next to it is stale. Delete \
-                 it, or put a deliberate override in the user skills directory \
-                 (<QUORUM_HOME>/skills, default ~/.quorum/skills)",
+                "{} differs from the built-in {:?} skill (stale copy?). Delete it; \
+                 to override, put it in $QUORUM_HOME/skills with its own calibration_namespace",
                 path.display(),
                 manifest.name,
-                manifest.version,
-                built_in.manifest.version,
             );
         }
 
@@ -665,6 +644,7 @@ fn load_from_dir(
             LoadedSkill {
                 manifest,
                 trust_tier: tier.clone(),
+                origin,
                 source_path: path,
                 manifest_sha256: sha,
             },
@@ -688,6 +668,17 @@ mod tests {
         let skills_dir = dir.join("skills");
         std::fs::create_dir_all(&skills_dir).unwrap();
         std::fs::write(skills_dir.join(filename), toml_content).unwrap();
+    }
+
+    /// The load error for directories holding a manifest that cannot be
+    /// used. Such a file used to be skipped with a `tracing::warn`, so a
+    /// broken override quietly fell back to the built-in (#780).
+    fn load_error(bundled: &Path, user: &Path) -> String {
+        format!(
+            "{:#}",
+            load_skills_dirs_only(bundled, user)
+                .expect_err("a manifest that cannot be used must fail the load")
+        )
     }
 
     fn minimal_toml(name: &str) -> String {
@@ -777,10 +768,10 @@ primary = "User prompt."
         assert_eq!(skills[0].trust_tier, TrustTier::User);
     }
 
-    // ── Empty explicit calibration_namespace is rejected (skipped) ──
+    // ── Empty explicit calibration_namespace is rejected ──
 
     #[test]
-    fn empty_calibration_namespace_skipped() {
+    fn empty_calibration_namespace_rejected() {
         let bundled = tempdir().unwrap();
         let user = tempdir().unwrap();
 
@@ -800,10 +791,10 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
+        let err = load_error(bundled.path(), user.path());
         assert!(
-            skills.is_empty(),
-            "skill with empty calibration_namespace must be skipped"
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
         );
     }
 
@@ -876,9 +867,11 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
-        // Malformed/invalid manifests are skipped with a warning, not hard errors.
-        assert!(skills.is_empty());
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
+        );
     }
 
     #[test]
@@ -901,8 +894,11 @@ mode = "pure"
 primary = ""
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
-        assert!(skills.is_empty());
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
+        );
     }
 
     // ── Unknown axis value fails ──
@@ -927,10 +923,10 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
+        let err = load_error(bundled.path(), user.path());
         assert!(
-            skills.is_empty(),
-            "unknown axis should fail deserialization"
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
         );
     }
 
@@ -956,10 +952,10 @@ mode = "indexed"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
+        let err = load_error(bundled.path(), user.path());
         assert!(
-            skills.is_empty(),
-            "non-pure capability mode should be rejected as reserved"
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
         );
     }
 
@@ -1040,11 +1036,10 @@ primary = "prompt"
             );
             write_skill(user.path(), &format!("{name}.toml"), &toml);
         }
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
+        let err = load_error(bundled.path(), user.path());
         assert!(
-            skills.is_empty(),
-            "a reserved selection name loaded as a skill: {:?}",
-            skills.iter().map(|s| &s.manifest.name).collect::<Vec<_>>()
+            err.contains("Audit.toml"),
+            "the error must name the file: {err}"
         );
     }
 
@@ -1208,19 +1203,21 @@ primary   =   "p"
         assert!(skills.is_empty());
     }
 
-    // ── Malformed TOML: skip with warning, don't abort ──
+    // ── Malformed TOML fails the load, naming the file ──
 
     #[test]
-    fn malformed_toml_skipped_good_skill_loaded() {
+    fn malformed_toml_fails_the_load() {
         let bundled = tempdir().unwrap();
         let user = tempdir().unwrap();
 
         write_skill(bundled.path(), "bad.toml", "this is not {{ valid toml");
         write_skill(bundled.path(), "good.toml", &minimal_toml("good-skill"));
 
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
-        assert_eq!(skills.len(), 1);
-        assert_eq!(skills[0].manifest.name, "good-skill");
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
+        );
     }
 
     // ── Full schema round-trip ──
@@ -1380,8 +1377,11 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
-        assert!(skills.is_empty(), "invalid semver should be rejected");
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
+        );
     }
 
     // ── Semver validation unit tests ──
@@ -1582,10 +1582,10 @@ mode = "pure"
 primary = "prompt"
 "#;
         write_skill(bundled.path(), "bad.toml", toml);
-        let skills = load_skills_dirs_only(bundled.path(), user.path()).unwrap();
+        let err = load_error(bundled.path(), user.path());
         assert!(
-            skills.is_empty(),
-            "empty preferred_model should be rejected"
+            err.contains("bad.toml"),
+            "the error must name the file: {err}"
         );
     }
 
@@ -1728,6 +1728,116 @@ primary = "prompt"
             .find(|s| s.manifest.name == "testing-antipatterns")
             .unwrap();
         assert!(ta.manifest.test_files_only);
+    }
+
+    /// #780: the stale-copy error's advice must work as stated. A user copy
+    /// that keeps the built-in's namespace collides with it (here, as
+    /// registered by an identical copy beside the binary); with its own
+    /// `calibration_namespace` it loads and replaces the built-in.
+    #[test]
+    fn the_stale_copy_advice_works_as_stated() {
+        let shipped = include_str!("../skills/testing-antipatterns.toml");
+        let stale = tempdir().unwrap();
+        write_skill(
+            stale.path(),
+            "testing-antipatterns.toml",
+            &shipped.replace("\ntest_files_only = true\n", "\n"),
+        );
+        let empty = tempdir().unwrap();
+        let advice = load_skills(stale.path(), empty.path())
+            .expect_err("a differing copy must not replace the built-in")
+            .to_string();
+        assert!(advice.contains("calibration_namespace"), "{advice}");
+        assert!(
+            advice.len() - stale.path().display().to_string().len() < 220,
+            "cause and one fix, not a paragraph: {advice}"
+        );
+
+        let beside = tempdir().unwrap();
+        write_skill(beside.path(), "testing-antipatterns.toml", shipped);
+        let edited = shipped.replacen("version = \"1.0.0\"", "version = \"9.0.0\"", 1);
+        let same_ns = tempdir().unwrap();
+        write_skill(same_ns.path(), "testing-antipatterns.toml", &edited);
+        let err = format!(
+            "{:#}",
+            load_skills(beside.path(), same_ns.path()).expect_err("namespace collision")
+        );
+        assert!(err.contains("calibration namespace"), "{err}");
+        // The same with no copy beside the binary: the built-in's own
+        // namespace is claimed too, or the override's verdicts would
+        // calibrate the built-in.
+        let err = format!(
+            "{:#}",
+            load_skills(empty.path(), same_ns.path()).expect_err("collides with the built-in")
+        );
+        assert!(err.contains("calibration namespace"), "{err}");
+
+        let own_ns = tempdir().unwrap();
+        write_skill(
+            own_ns.path(),
+            "testing-antipatterns.toml",
+            &format!("calibration_namespace = \"my-testing\"\n{edited}"),
+        );
+        let skills = load_skills(beside.path(), own_ns.path()).unwrap();
+        let ta = skills
+            .iter()
+            .find(|s| s.manifest.name == "testing-antipatterns")
+            .unwrap();
+        assert_eq!(ta.manifest.version, "9.0.0");
+        assert_eq!(ta.origin, SkillOrigin::User);
+    }
+
+    /// #780: a user override that cannot be used must fail the load. It was
+    /// skipped with a `tracing::warn`, so the built-in quietly ran instead.
+    #[test]
+    fn a_broken_user_override_fails_instead_of_falling_back() {
+        let bundled = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "testing-antipatterns.toml",
+            "name = \"testing-antipatterns\"\nversion = [",
+        );
+        let err = format!(
+            "{:#}",
+            load_skills(bundled.path(), user.path()).expect_err("broken override")
+        );
+        assert!(err.contains("testing-antipatterns.toml"), "{err}");
+    }
+
+    /// #780: a `skills` path the loader cannot read as a directory of
+    /// manifests (a file, a symlinked directory, a symlinked manifest) is an
+    /// error naming it, not a directory with nothing in it.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_skills_path_fails_the_load() {
+        let bundled = tempdir().unwrap();
+
+        let file = tempdir().unwrap();
+        std::fs::write(file.path().join("skills"), "").unwrap();
+        let err = load_error(bundled.path(), file.path());
+        assert!(err.contains("skills"), "a file named skills: {err}");
+
+        let target = tempdir().unwrap();
+        write_skill(target.path(), "x.toml", &minimal_toml("x"));
+        let linked_dir = tempdir().unwrap();
+        std::os::unix::fs::symlink(
+            target.path().join("skills"),
+            linked_dir.path().join("skills"),
+        )
+        .unwrap();
+        let err = load_error(bundled.path(), linked_dir.path());
+        assert!(err.contains("symlink"), "a symlinked skills dir: {err}");
+
+        let linked_file = tempdir().unwrap();
+        std::fs::create_dir(linked_file.path().join("skills")).unwrap();
+        std::os::unix::fs::symlink(
+            target.path().join("skills/x.toml"),
+            linked_file.path().join("skills/x.toml"),
+        )
+        .unwrap();
+        let err = load_error(bundled.path(), linked_file.path());
+        assert!(err.contains("x.toml"), "a symlinked manifest: {err}");
     }
 
     /// #758: an embedded manifest that does not parse is a build defect. It

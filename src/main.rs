@@ -2088,6 +2088,7 @@ mod axes_tests {
             source_path: std::path::PathBuf::from(format!("skills/{}.toml", name)),
             manifest_sha256: "abc123".to_string(),
             trust_tier: crate::skill_manifest::TrustTier::Bundled,
+            origin: crate::skill_manifest::SkillOrigin::Embedded,
         }
     }
 
@@ -2596,6 +2597,7 @@ mod skill_integration_tests {
                 ast_rules: vec![],
             },
             trust_tier: skill_manifest::TrustTier::Bundled,
+            origin: skill_manifest::SkillOrigin::Embedded,
             source_path: std::path::PathBuf::from(format!("skills/{name}.toml")),
             manifest_sha256: "test-sha".into(),
         }

@@ -166,7 +166,15 @@ fn sanitize(cmd: &mut Command) {
 /// by `ProdDeps::from_env` per src/context/cli.rs) so a test cannot leak into
 /// the developer's real profile on either platform.
 pub fn quorum(home: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("quorum").expect("quorum binary builds");
+    isolate(
+        Command::cargo_bin("quorum").expect("quorum binary builds"),
+        home,
+    )
+}
+
+/// `HOME`/`USERPROFILE` pinned to `home` and the env stripped: what every
+/// `assert_cmd` constructor here applies, in one place.
+fn isolate(mut cmd: Command, home: &Path) -> Command {
     cmd.env("HOME", home).env("USERPROFILE", home);
     sanitize(&mut cmd);
     cmd
@@ -313,10 +321,7 @@ pub fn quorum_relocated(home: &Path, dir: &Path) -> Command {
     if std::fs::hard_link(&built, &placed).is_err() {
         std::fs::copy(&built, &placed).expect("copy the quorum binary");
     }
-    let mut cmd = Command::new(placed);
-    cmd.env("HOME", home).env("USERPROFILE", home);
-    sanitize(&mut cmd);
-    cmd
+    isolate(Command::new(placed), home)
 }
 
 /// [`with_cassette_status`] for a command built by another helper here, such
