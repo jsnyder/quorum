@@ -1997,14 +1997,14 @@ pub fn check_diff_matches(
     change_view(file_path, source, None, cfg, ViewScope::WholeFile).map(drop)
 }
 
-/// #800: the most characters of hunk text the whole-diff section carries,
-/// the cap the #763 spike measured with.
+/// #800: the most bytes of hunk text the whole-diff section carries, the
+/// cap the #763 spike measured with.
 pub const WHOLE_DIFF_CAP: usize = 40_000;
 
 /// A changed file larger than this is not read for the whole diff: it is
 /// redacted whole before its hunks are taken, and its hunks are unlikely
 /// to fit the cap.
-const WHOLE_DIFF_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const WHOLE_DIFF_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// The run's whole diff (#800), from [`whole_diff`].
 #[derive(Debug)]
@@ -2012,39 +2012,109 @@ pub struct WholeDiff {
     /// The rendered `<whole_diff>` section, carried byte-identical by every
     /// model call of the run. `None` when no file could be shown.
     pub section: Option<std::sync::Arc<str>>,
-    /// Files shown, and the characters of hunk text they take.
+    /// Files shown, and the bytes of hunk text they take.
     pub shown: usize,
-    pub chars: usize,
-    /// Files left out, each with the reason; also listed in the section.
-    pub not_shown: Vec<(String, &'static str)>,
+    pub bytes: usize,
+    /// Files left out, cut, or deleted, each with the reason; also listed
+    /// in the section.
+    pub not_shown: Vec<(String, String)>,
 }
 
-/// The whole-diff section (#800): every file the diff changes, in path
-/// order, its hunks taken from the file as it is on disk under `root` (the
-/// root the diff's paths are relative to) through `focus::hunks_for_file`,
-/// so every line shown comes from a whole file redacted before anything is
-/// cut, exactly as [`change_view`] shows a reviewed file's hunks (#787).
-/// Files go in whole or not at all, up to [`WHOLE_DIFF_CAP`] characters; a
-/// file that does not fit is left out and later ones still go in.
-///
-/// `None` when the diff names fewer than two files: a file's own hunks are
-/// already in its view. A file that cannot be shown faithfully (not on
-/// disk, outside `root`, not text, too large, or not matching the diff) is
-/// left out and named with the reason rather than sent unredacted; the
-/// caller announces the list. Deleted files are not in a `ParsedDiff`.
-pub fn whole_diff(diff: &crate::diff::ParsedDiff, root: &Path) -> Option<WholeDiff> {
-    let mut paths: Vec<&str> = diff.sections.iter().map(|s| s.path.as_str()).collect();
-    paths.sort_unstable();
-    paths.dedup();
-    if paths.len() < 2 {
-        return None;
+/// Where a changed file goes in the whole diff (#800): the code a defect
+/// lives in first, then other files (configuration, docs, data), then
+/// tests, fixtures, snapshots, lockfiles and generated files, which in
+/// eval/real filled the cap before the source they exercise.
+fn whole_diff_rank(path: &str) -> u8 {
+    const CODE: &[&str] = &[
+        "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "rb", "c", "h",
+        "cc", "cpp", "hpp", "cs", "swift", "php", "scala", "sh", "bash", "sql", "vue", "svelte",
+    ];
+    let lower = path.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let low = quorum::calibrate::is_test_file_path(path)
+        || quorum::calibrate::is_mock_or_fixture_path(path)
+        || quorum::calibrate::is_generated_or_vendor_path(path)
+        || name.ends_with(".snap")
+        || lower
+            .split('/')
+            .any(|p| p == "__snapshots__" || p == "snapshots")
+        || name.ends_with(".lock")
+        || matches!(
+            name,
+            "package-lock.json" | "pnpm-lock.yaml" | "go.sum" | "npm-shrinkwrap.json"
+        );
+    if low {
+        return 2;
     }
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    u8::from(!CODE.contains(&ext))
+}
+
+/// The files the whole diff covers (#800): every changed path once, then
+/// every deleted one the diff does not also change, in [`whole_diff_rank`]
+/// order, path order within a rank. The daemon's note and [`whole_diff`]
+/// both decide from this list, so they cannot disagree.
+pub fn whole_diff_paths(diff: &crate::diff::ParsedDiff) -> Vec<&str> {
+    let mut paths: Vec<&str> = diff.sections.iter().map(|s| s.path.as_str()).collect();
+    paths.sort_unstable_by_key(|p| (whole_diff_rank(p), *p));
+    paths.dedup();
+    let mut deleted: Vec<&str> = diff
+        .deleted
+        .iter()
+        .map(String::as_str)
+        .filter(|d| !paths.contains(d))
+        .collect();
+    deleted.sort_unstable();
+    deleted.dedup();
+    paths.extend(deleted);
+    paths
+}
+
+/// Whether a run with this diff gets a whole diff at all: two or more
+/// files. With one, its own hunks are already in its view.
+pub fn whole_diff_applies(diff: &crate::diff::ParsedDiff) -> bool {
+    whole_diff_paths(diff).len() >= 2
+}
+
+/// The whole-diff section (#800): every file the diff changes, in
+/// [`whole_diff_paths`] order, its hunks taken from the file as it is on
+/// disk under `root` (the root the diff's paths are relative to) through
+/// `focus::hunks_for_file`, so every line shown comes from a whole file
+/// redacted before anything is cut, exactly as [`change_view`] shows a
+/// reviewed file's hunks (#787). Up to [`WHOLE_DIFF_CAP`] bytes; a file
+/// that does not fit is left out and later ones still go in. A file whose
+/// hunks `hunks_for_file` cut (its 400-line / 64 KiB cap) goes in cut.
+///
+/// `Ok(None)` when [`whole_diff_applies`] is false. A file that cannot be
+/// shown faithfully (not on disk, outside `root`, not text, too large, or
+/// not matching the diff), one `exclude` keeps from the model (a
+/// repository scope, #632), one cut, and one the change deletes are named
+/// with the reason, in the section and in `not_shown` for the caller to
+/// announce. `Err` when `root` cannot be resolved: no path could be
+/// checked against it.
+pub fn whole_diff(
+    diff: &crate::diff::ParsedDiff,
+    root: &Path,
+    exclude: &dyn Fn(&Path, &str) -> bool,
+) -> anyhow::Result<Option<WholeDiff>> {
+    if !whole_diff_applies(diff) {
+        return Ok(None);
+    }
+    let root = std::fs::canonicalize(root).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot resolve {} to read the changed files from: {e}",
+            redact::for_log(&root.display().to_string(), 1024)
+        )
+    })?;
     let mut files = String::new();
     let mut shown = 0usize;
-    let mut not_shown: Vec<(String, &'static str)> = Vec::new();
-    for path in paths {
-        let hunks = match whole_diff_hunks(diff, path, &root) {
+    let mut not_shown: Vec<(String, String)> = Vec::new();
+    for path in whole_diff_paths(diff) {
+        if !diff.sections.iter().any(|s| s.path == path) {
+            not_shown.push((path.to_owned(), "deleted in this change".to_owned()));
+            continue;
+        }
+        let hunks = match whole_diff_hunks(diff, path, &root, exclude) {
             Ok(h) => h,
             Err(why) => {
                 not_shown.push((path.to_owned(), why));
@@ -2064,8 +2134,17 @@ pub fn whole_diff(diff: &crate::diff::ParsedDiff, root: &Path) -> Option<WholeDi
             entry.push('\n');
         }
         if files.len() + entry.len() > WHOLE_DIFF_CAP {
-            not_shown.push((path.to_owned(), "over the 40000-character cap"));
+            not_shown.push((
+                path.to_owned(),
+                format!("over the {WHOLE_DIFF_CAP}-byte cap"),
+            ));
             continue;
+        }
+        if let Some((kept, dropped)) = hunks.cut {
+            not_shown.push((
+                path.to_owned(),
+                format!("cut after {kept} lines: {dropped} more not shown"),
+            ));
         }
         files.push_str(&entry);
         shown += 1;
@@ -2075,12 +2154,12 @@ pub fn whole_diff(diff: &crate::diff::ParsedDiff, root: &Path) -> Option<WholeDi
             &files, &not_shown,
         ))
     });
-    Some(WholeDiff {
+    Ok(Some(WholeDiff {
         section,
         shown,
-        chars: files.len(),
+        bytes: files.len(),
         not_shown,
-    })
+    }))
 }
 
 /// One changed file's redacted hunks for [`whole_diff`], or why it is left
@@ -2089,44 +2168,51 @@ fn whole_diff_hunks(
     diff: &crate::diff::ParsedDiff,
     path: &str,
     root: &Path,
-) -> Result<quorum::focus::FileHunks, &'static str> {
-    let file = std::fs::canonicalize(root.join(path)).map_err(|_| "not on disk")?;
+    exclude: &dyn Fn(&Path, &str) -> bool,
+) -> Result<quorum::focus::FileHunks, String> {
+    let file = std::fs::canonicalize(root.join(path)).map_err(|_| "not on disk".to_owned())?;
     // A `../` path or a symlink out of the tree: nothing outside the
     // repository is read for the model.
     if !file.starts_with(root) {
-        return Err("outside the repository");
+        return Err("outside the repository".to_owned());
     }
-    let meta = std::fs::metadata(&file).map_err(|_| "not on disk")?;
+    let meta = std::fs::metadata(&file).map_err(|_| "not on disk".to_owned())?;
     if !meta.is_file() {
-        return Err("not a regular file");
+        return Err("not a regular file".to_owned());
     }
     if meta.len() > WHOLE_DIFF_MAX_FILE_BYTES {
-        return Err("larger than 2 MiB");
+        return Err(format!(
+            "larger than {} MiB",
+            WHOLE_DIFF_MAX_FILE_BYTES / (1024 * 1024)
+        ));
     }
-    let source = std::fs::read_to_string(&file).map_err(|_| "not UTF-8 text")?;
+    let source = std::fs::read_to_string(&file).map_err(|_| "not UTF-8 text".to_owned())?;
+    if exclude(&file, &source) {
+        return Err("kept from the model by .quorum/review.toml".to_owned());
+    }
     match quorum::focus::hunks_for_file(diff, &|p| p == path, &source) {
         Ok(Some(h)) => Ok(h),
-        Ok(None) => Err("no text hunks"),
-        Err(_) => Err("the diff does not match the file on disk"),
+        Ok(None) => Err("no text hunks".to_owned()),
+        Err(_) => Err("the diff does not match the file on disk".to_owned()),
     }
 }
 
-/// The root a run's diff paths are relative to (#800): the git root above
-/// `review_path`, as [`ReviewPathResolver::for_diff`] resolves them, else
-/// its project root.
+/// The root a run's diff paths are relative to (#800): the nearest
+/// repository root at or above `review_path` (a `.git` entry), else its
+/// project root.
 pub fn diff_root(review_path: &Path) -> std::path::PathBuf {
     if let Ok(abs) = std::fs::canonicalize(review_path)
-        && let Some(root) = abs.ancestors().skip(1).find(|d| d.join(".git").exists())
+        && let Some(root) = abs.ancestors().find(|d| d.join(".git").exists())
     {
         return root.to_path_buf();
     }
     find_project_root(review_path)
 }
 
-/// `system` followed by the run's whole diff (#800), for a path whose
-/// system message is its fixed instructions: the single-prompt path and
-/// `--deep`. The axes put it after the base prompt themselves
-/// (`skill_executor::execute_cell`).
+/// `system` followed by the run's whole diff (#800), for the single-prompt
+/// path, whose system message is its fixed instructions. The axes put it
+/// after the base prompt themselves (`skill_executor::execute_cell`), and
+/// `--deep`, whose system prompt names the file, puts it first.
 pub fn with_whole_diff<'a>(system: &'a str, whole: Option<&str>) -> std::borrow::Cow<'a, str> {
     match whole {
         Some(w) => std::borrow::Cow::Owned(format!("{system}\n\n{w}")),
@@ -2224,7 +2310,20 @@ mod tests {
     }
 
     fn whole_diff_of(root: &Path, diff: &str) -> Option<WholeDiff> {
-        whole_diff(&crate::diff::ParsedDiff::parse(diff).unwrap(), root)
+        whole_diff_excluding(root, diff, &|_, _| false)
+    }
+
+    fn whole_diff_excluding(
+        root: &Path,
+        diff: &str,
+        exclude: &dyn Fn(&Path, &str) -> bool,
+    ) -> Option<WholeDiff> {
+        whole_diff(
+            &crate::diff::ParsedDiff::parse(diff).unwrap(),
+            root,
+            exclude,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2273,12 +2372,12 @@ mod tests {
         );
         let w = whole_diff_of(dir.path(), &diff).unwrap();
         assert_eq!(w.shown, 1);
-        assert!(w.chars <= WHOLE_DIFF_CAP);
+        assert!(w.bytes <= WHOLE_DIFF_CAP);
         let s = w.section.unwrap();
         assert!(!s.contains(&big_new), "a.rs does not fit");
         assert!(s.contains("===== b.rs ====="), "b.rs still goes in");
         assert!(
-            s.contains("a.rs: over the 40000-character cap"),
+            s.contains(&format!("a.rs: over the {WHOLE_DIFF_CAP}-byte cap")),
             "the cut is stated in the section:\n{s}"
         );
     }
@@ -2308,6 +2407,144 @@ mod tests {
             "{s}"
         );
         assert_eq!(w.shown, 1);
+    }
+
+    /// Review round 1 on #800: tests, fixtures, snapshots and lockfiles
+    /// filled the cap before the source in 14 of 29 eval/real cases. Source
+    /// goes first, then other files, then those; path order within each.
+    #[test]
+    fn whole_diff_puts_source_before_tests_snapshots_and_lockfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "Cargo.lock",
+            "README.md",
+            "src/__snapshots__/x.snap",
+            "src/lib.rs",
+            "tests/it.rs",
+            "web/app.test.ts",
+            "web/app.ts",
+        ];
+        let mut diff = String::new();
+        for f in files {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "new\n").unwrap();
+            diff.push_str(&one_line_section(f, "old", "new"));
+        }
+        let s = whole_diff_of(dir.path(), &diff).unwrap().section.unwrap();
+        let order: Vec<&str> = s
+            .lines()
+            .filter_map(|l| l.strip_prefix("===== ")?.strip_suffix(" ====="))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "src/lib.rs",
+                "web/app.ts",
+                "README.md",
+                "Cargo.lock",
+                "src/__snapshots__/x.snap",
+                "tests/it.rs",
+                "web/app.test.ts",
+            ]
+        );
+    }
+
+    /// Review round 1 on #800: the section promises the files it leaves out
+    /// are listed; a deleted file was in no list at all.
+    #[test]
+    fn whole_diff_names_deleted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "new_a\n").unwrap();
+        let diff = format!(
+            "{}diff --git a/z.rs b/z.rs\ndeleted file mode 100644\n--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n",
+            one_line_section("a.rs", "old_a", "new_a")
+        );
+        let w = whole_diff_of(dir.path(), &diff).expect("two files: a.rs and the deleted z.rs");
+        let s = w.section.unwrap();
+        assert!(s.contains("z.rs: deleted in this change"), "{s}");
+        assert!(
+            !s.contains("-gone"),
+            "a deleted file's lines are not sent: {s}"
+        );
+        assert!(w.not_shown.iter().any(|(p, _)| p == "z.rs"));
+    }
+
+    /// Review round 1 on #800: `hunks_for_file` caps a file's hunks (400
+    /// lines / 64 KiB), so "whole or not at all" was false; a cut file is
+    /// named with how much was cut.
+    #[test]
+    fn whole_diff_names_a_file_its_hunk_cap_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = quorum::focus::MAX_HUNK_LINES + 50;
+        let body: String = (0..n).map(|i| format!("l{i}\n")).collect();
+        std::fs::write(dir.path().join("big.rs"), &body).unwrap();
+        std::fs::write(dir.path().join("b.rs"), "new_b\n").unwrap();
+        let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+        let diff = format!(
+            "diff --git a/big.rs b/big.rs\nnew file mode 100644\n--- /dev/null\n+++ b/big.rs\n@@ -0,0 +1,{n} @@\n{added}{}",
+            one_line_section("b.rs", "old_b", "new_b")
+        );
+        let w = whole_diff_of(dir.path(), &diff).unwrap();
+        let s = w.section.unwrap();
+        assert!(s.contains("===== big.rs (new file) ====="), "{s}");
+        assert!(
+            s.contains("big.rs: cut after 400 lines: 51 more not shown"),
+            "{}",
+            &s[s.len().saturating_sub(600)..]
+        );
+    }
+
+    /// Review round 1 on #800: a file `.quorum/review.toml` keeps from the
+    /// model reached it anyway, in every other file's whole diff.
+    #[test]
+    fn whole_diff_leaves_out_what_the_repository_keeps_from_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "new_a\n").unwrap();
+        std::fs::write(dir.path().join("b.rs"), "new_b\n").unwrap();
+        let diff = format!(
+            "{}{}",
+            one_line_section("a.rs", "old_a", "new_a"),
+            one_line_section("b.rs", "old_b", "new_b")
+        );
+        let w = whole_diff_excluding(dir.path(), &diff, &|p, _| p.ends_with("b.rs")).unwrap();
+        let s = w.section.unwrap();
+        assert!(!s.contains("new_b") && !s.contains("old_b"), "{s}");
+        assert!(
+            s.contains("b.rs: kept from the model by .quorum/review.toml"),
+            "{s}"
+        );
+        assert_eq!(w.shown, 1);
+    }
+
+    /// An unresolvable root fails the run instead of quietly reading the
+    /// files against another directory.
+    #[test]
+    fn whole_diff_fails_when_the_root_cannot_be_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = format!(
+            "{}{}",
+            one_line_section("a.rs", "old_a", "new_a"),
+            one_line_section("b.rs", "old_b", "new_b")
+        );
+        let parsed = crate::diff::ParsedDiff::parse(&diff).unwrap();
+        let err = whole_diff(&parsed, &dir.path().join("missing"), &|_, _| false).unwrap_err();
+        assert!(err.to_string().contains("cannot resolve"), "{err}");
+    }
+
+    /// Quorum on #800: a repository nested inside another resolves to the
+    /// nearest root, the inner one.
+    #[test]
+    fn diff_root_is_the_nearest_repository() {
+        let outer = tempfile::tempdir().unwrap();
+        let inner = outer.path().join("inner");
+        std::fs::create_dir_all(outer.path().join(".git")).unwrap();
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        let file = inner.join("src").join("a.rs");
+        std::fs::write(&file, "a\n").unwrap();
+        assert_eq!(diff_root(&file), std::fs::canonicalize(&inner).unwrap());
+        assert_eq!(diff_root(&inner), std::fs::canonicalize(&inner).unwrap());
     }
 
     #[test]

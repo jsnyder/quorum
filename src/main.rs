@@ -1697,23 +1697,38 @@ fn load_diff_file(opts: &cli::ReviewOpts) -> Result<Option<LoadedDiff>, ()> {
     }))
 }
 
-/// The run's whole-diff section (#800), with its paths resolved against
-/// the first reviewed file's git root (the diff's paths are relative to
-/// it), announced on stderr: what it adds to every call, and every file it
-/// leaves out with the reason.
+/// The run's whole-diff section (#800), the one place it is built: with
+/// its paths resolved against the first reviewed file's repository root
+/// (the diff's paths are relative to it), the files `exclude` keeps from
+/// the model left out, announced on stderr: what it adds to every call,
+/// and every file it leaves out, cuts or names as deleted, with the reason.
+/// Files under different roots are announced too: only the first one's
+/// changed files can be read.
+///
+/// `Ok(None)` without files or when the diff names fewer than two files.
+/// `Err` (the run is exit 3) when the root cannot be resolved.
 fn whole_diff_for_run(
     diff: &quorum::diff::ParsedDiff,
     files: &[std::path::PathBuf],
-) -> Option<std::sync::Arc<str>> {
-    let root = files.first().map_or_else(
-        || std::env::current_dir().unwrap_or_default(),
-        |f| pipeline::diff_root(f),
-    );
-    let whole = pipeline::whole_diff(diff, &root)?;
+    exclude: &dyn Fn(&std::path::Path, &str) -> bool,
+) -> anyhow::Result<Option<std::sync::Arc<str>>> {
+    let Some(first) = files.first() else {
+        return Ok(None);
+    };
+    let root = pipeline::diff_root(first);
+    if files.iter().any(|f| pipeline::diff_root(f) != root) {
+        eprintln!(
+            "Note: the reviewed files are in more than one repository; the whole diff reads the changed files under {} only",
+            redact::for_log(&root.display().to_string(), 1024)
+        );
+    }
+    let Some(whole) = pipeline::whole_diff(diff, &root, exclude)? else {
+        return Ok(None);
+    };
     if whole.section.is_some() {
         eprintln!(
-            "Whole diff: every model call also gets {} changed file(s), {} characters of hunks (--no-whole-diff turns it off)",
-            whole.shown, whole.chars
+            "Whole diff: every model call also gets {} changed file(s), {} bytes of hunks (--no-whole-diff turns it off)",
+            whole.shown, whole.bytes
         );
     } else {
         eprintln!("Note: no whole diff is sent: none of the changed files could be shown");
@@ -1725,12 +1740,12 @@ fn whole_diff_for_run(
             .map(|(p, why)| format!("{} ({why})", redact::for_log(p, 512)))
             .collect();
         eprintln!(
-            "Note: the whole diff leaves out {} file(s): {}",
+            "Note: the whole diff does not show {} file(s) in full: {}",
             list.len(),
             list.join(", ")
         );
     }
-    whole.section
+    Ok(whole.section)
 }
 
 /// `pipeline::check_diff_matches` on every file under review (#787): false
@@ -3229,15 +3244,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     };
 
     let parsed_diff = parsed_diff.map(std::sync::Arc::new);
-    // #800: the whole diff, built once so every model call of the run
-    // carries the same bytes.
-    let whole_diff = if opts.no_whole_diff {
-        None
-    } else {
-        parsed_diff
-            .as_deref()
-            .and_then(|d| whole_diff_for_run(d, &opts.files))
-    };
 
     // Create semaphore for parallel LLM concurrency control
     let semaphore = if opts.parallel > 1 {
@@ -3463,7 +3469,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         feedback_store: Some(feedback_path.clone()),
         diff_ranges,
         parsed_diff,
-        whole_diff,
         framework_overrides: opts.framework.clone(),
         skip_context7: opts.skip_context7,
         fast: opts.fast,
@@ -3522,6 +3527,22 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     if let Err(e) = repo_scopes.validate(&opts.files) {
         eprintln!("error: {e}");
         return 3;
+    }
+    // #800: the whole diff, built once so every model call of the run
+    // carries the same bytes; after the scopes are known, so a file a
+    // repository keeps from the model is kept out of it too.
+    if !opts.no_whole_diff
+        && let Some(diff) = pipeline_cfg.parsed_diff.clone()
+    {
+        let scopes = repo_scopes.clone();
+        let exclude = move |file: &std::path::Path, source: &str| scopes.asks_nothing(file, source);
+        match whole_diff_for_run(&diff, &opts.files, &exclude) {
+            Ok(section) => pipeline_cfg.whole_diff = section,
+            Err(e) => {
+                eprintln!("Error: whole diff: {e}. Pass --no-whole-diff to review without it.");
+                return 3;
+            }
+        }
     }
     if !suppress_rules.is_empty() {
         tracing::debug!(
@@ -5237,7 +5258,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         && diff_cfg
             .parsed_diff
             .as_deref()
-            .is_some_and(|d| d.ranges().len() > 1)
+            .is_some_and(pipeline::whole_diff_applies)
     {
         eprintln!(
             "Note: --daemon does not send the whole diff (#800): each file is reviewed with its own hunks only. Drop --daemon to include it."

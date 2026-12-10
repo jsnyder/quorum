@@ -200,6 +200,10 @@ impl std::error::Error for MalformedDiff {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedDiff {
     pub sections: Vec<DiffSection>,
+    /// The `--- a/` path of every section whose new side is `/dev/null`
+    /// (a deleted file), in diff order. Its hunks are not kept; the names
+    /// are, so the whole diff (#800) can say what the change removed.
+    pub deleted: Vec<String>,
 }
 
 /// Where the parser is relative to hunks.
@@ -249,6 +253,7 @@ impl ParsedDiff {
     pub fn parse(diff: &str) -> Result<Self, MalformedDiff> {
         let lines: Vec<&str> = diff.lines().collect();
         let mut sections: Vec<DiffSection> = Vec::new();
+        let mut deleted: Vec<String> = Vec::new();
         // Hunks go to the last section only while it is open.
         let mut open = false;
         // Inside a file's section (from its `--- `/`+++ ` header to the next
@@ -360,6 +365,9 @@ impl ParsedDiff {
                 if path != "/dev/null" && !path.starts_with("b/") {
                     return Err(fail(MalformedKind::UnprefixedNewPath, state, &name));
                 }
+                if path == "/dev/null" && !old_name.is_empty() && old_name != "/dev/null" {
+                    deleted.push(old_name.clone());
+                }
                 if let Some(path) = path.strip_prefix("b/") {
                     sections.push(DiffSection {
                         path: path.to_string(),
@@ -413,7 +421,7 @@ impl ParsedDiff {
                 },
             });
         }
-        Ok(Self { sections })
+        Ok(Self { sections, deleted })
     }
 
     /// The changed line ranges per file, one entry per section in diff
@@ -526,6 +534,22 @@ mod tests {
         assert!(err.to_string().contains("--dst-prefix=b/"), "{err}");
         let deletion = parse("--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n");
         assert!(deletion.ranges().is_empty());
+    }
+
+    /// #800: a deleted file keeps no section, but its name is kept, so the
+    /// whole diff can say the change removed it.
+    #[test]
+    fn a_deleted_file_is_named() {
+        let d = parse(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/z.rs b/z.rs\ndeleted file mode 100644\n--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n",
+        );
+        assert_eq!(d.deleted, vec!["z.rs".to_owned()]);
+        assert_eq!(d.sections.len(), 1);
+        assert!(
+            parse("--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+n\n")
+                .deleted
+                .is_empty()
+        );
     }
 
     /// A header with no closing `@@` is not a header; inside a file's

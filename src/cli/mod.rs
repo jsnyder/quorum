@@ -671,8 +671,8 @@ pub struct ReviewOpts {
     pub show_out_of_diff: bool,
 
     /// With --diff-file, do not send every model call the whole diff (the
-    /// hunks of every changed file, a reference section of up to 40,000
-    /// characters, #800); each file's review then sees only its own hunks.
+    /// hunks of every changed file, a reference section of up to 40000
+    /// bytes, #800); each file's review then sees only its own hunks.
     /// For measuring the section's effect
     #[arg(long, requires = "diff_file")]
     pub no_whole_diff: bool,
@@ -2435,6 +2435,22 @@ mod tests {
             "--judge-model help does not name the actual default \
              ({}): {window}",
             super::DEFAULT_JUDGE_MODEL
+        );
+    }
+
+    /// #800: `--no-whole-diff`'s help states the cap the code applies.
+    #[test]
+    fn no_whole_diff_help_names_the_cap() {
+        use clap::CommandFactory;
+        let help = format!("{}", super::ReviewOpts::command().render_long_help());
+        let idx = help.find("--no-whole-diff").expect("in the help");
+        let rest = &help[idx..];
+        let end = rest[1..].find("\n      --").map_or(rest.len(), |i| i + 1);
+        // Wrapped lines rejoined: the wrap point moves with the text.
+        let window = rest[..end].split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            window.contains(&format!("{} bytes", crate::pipeline::WHOLE_DIFF_CAP)),
+            "{window}"
         );
     }
 }

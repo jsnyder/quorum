@@ -90,9 +90,23 @@ fn review(args: &[&std::ffi::OsStr]) -> (std::process::Output, Vec<String>) {
 
 /// The request for a.rs carries b.rs's hunk inside the section, and every
 /// request carries the same section.
-fn assert_whole_diff(label: &str, out: &std::process::Output, prompts: &[String], a: &Path) {
+fn assert_whole_diff(
+    label: &str,
+    out: &std::process::Output,
+    prompts: &[String],
+    a: &Path,
+    reviewed: &[&Path],
+) {
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(3), "{label}: tool error:\n{stderr}");
     assert!(!prompts.is_empty(), "{label}: no model call:\n{stderr}");
+    for f in reviewed {
+        let name = f.to_string_lossy();
+        assert!(
+            prompts.iter().any(|p| outside_section(p).contains(&*name)),
+            "{label}: {name} was not reviewed:\n{stderr}"
+        );
+    }
     let a_name = a.to_string_lossy();
     let for_a: Vec<&String> = prompts
         .iter()
@@ -143,7 +157,13 @@ fn every_axis_request_carries_the_whole_diff() {
             "--parallel {parallel}: two axes per file at least, got {}",
             prompts.len()
         );
-        assert_whole_diff(&format!("axes --parallel {parallel}"), &out, &prompts, &a);
+        assert_whole_diff(
+            &format!("axes --parallel {parallel}"),
+            &out,
+            &prompts,
+            &a,
+            &[&a, &b],
+        );
     }
 }
 
@@ -152,7 +172,7 @@ fn every_axis_request_carries_the_whole_diff() {
 fn a_changed_file_not_under_review_is_shown_too() {
     let (_dir, a, _b, diff) = project();
     let (out, prompts) = review(&["--diff-file".as_ref(), diff.as_os_str(), a.as_os_str()]);
-    assert_whole_diff("axes, a.rs only", &out, &prompts, &a);
+    assert_whole_diff("axes, a.rs only", &out, &prompts, &a, &[&a]);
 }
 
 /// The single-prompt path (`--ensemble`) and `--deep`.
@@ -174,8 +194,57 @@ fn ensemble_and_deep_requests_carry_the_whole_diff() {
             b.as_os_str(),
         ]);
         let (out, prompts) = review(&args);
-        assert_whole_diff(label, &out, &prompts, &a);
+        assert_whole_diff(label, &out, &prompts, &a, &[&a, &b]);
+        if label == "--deep" {
+            // Review round 1: `--deep`'s system prompt names the file, so
+            // the section goes first, a prefix every file's loop shares.
+            let section = section_of(&prompts[0]);
+            for p in &prompts {
+                assert!(
+                    p.starts_with(section),
+                    "--deep: the system message must start with the whole diff:\n{p}"
+                );
+            }
+        }
     }
+}
+
+/// Review round 1: a file `.quorum/review.toml` keeps from the model was
+/// sent anyway, in every other file's whole diff. It is named instead.
+#[test]
+fn a_file_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
+    let (dir, a, b, diff) = project();
+    std::fs::create_dir_all(dir.path().join(".quorum")).unwrap();
+    std::fs::write(
+        dir.path().join(".quorum").join("review.toml"),
+        "[[scope]]\npaths = [\"src/b.rs\"]\naxes = []\n",
+    )
+    .unwrap();
+    let (out, prompts) = review(&[
+        "--diff-file".as_ref(),
+        diff.as_os_str(),
+        a.as_os_str(),
+        b.as_os_str(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(3), "{stderr}");
+    assert!(!prompts.is_empty(), "a.rs is reviewed:\n{stderr}");
+    for p in &prompts {
+        let section = section_of(p);
+        assert!(
+            !section.contains(B_HUNK_LINE),
+            "b.rs's hunk was sent:\n{section}"
+        );
+        assert!(
+            section.contains("src/b.rs: kept from the model by .quorum/review.toml"),
+            "{section}"
+        );
+        assert!(section.contains(A_HUNK_LINE), "{section}");
+    }
+    assert!(
+        stderr.contains("src/b.rs (kept from the model by .quorum/review.toml)"),
+        "announced on stderr:\n{stderr}"
+    );
 }
 
 /// `--no-whole-diff` is the opt-out, for measuring before and after: no

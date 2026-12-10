@@ -495,5 +495,11 @@ fn a_credential_in_another_changed_files_hunk_does_not_leave_the_process() {
                 .all(|b| b.contains("<whole_diff>") && b.contains("+let message =")),
             "{args:?}: b.rs's hunks must be sent in the whole diff, or this proves nothing"
         );
+        // The second hunk, the one whose removed line held the value, must
+        // be sent too: only then is its redaction exercised.
+        assert!(
+            bodies.iter().all(|b| b.contains("hello world")),
+            "{args:?}: b.rs's second hunk must be sent, or this proves nothing"
+        );
     }
 }
