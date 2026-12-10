@@ -188,3 +188,68 @@ fn a_daemon_on_a_state_dir_that_does_not_exist_yet_reviews_normally() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Send `GET <path>` to the daemon and return the raw HTTP response.
+fn http_get(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
+}
+
+/// #774: `/stats` counted the store with `count().unwrap_or(0)`, so a store
+/// it could not read reported `"feedback_count":0`, the same answer as a
+/// fresh install. It is an error with the reason, as `/review` is (#758).
+#[test]
+fn unreadable_feedback_store_fails_daemon_stats_with_the_reason() {
+    let daemon_home = TempDir::new().unwrap();
+    std::fs::write(
+        daemon_home.path().join("feedback.jsonl"),
+        b"\xff\xfe not utf-8\n",
+    )
+    .unwrap();
+    let (_daemon, port) = start_daemon(daemon_home.path(), daemon_home.path());
+
+    let response = http_get(port, "/stats");
+
+    assert!(
+        response.starts_with("HTTP/1.1 500"),
+        "an unreadable store is a server error, not a count of 0; response:\n{response}"
+    );
+    assert!(
+        response.contains("Could not load feedback store")
+            && response.contains("Failed to read feedback file"),
+        "the reason must reach the caller; response:\n{response}"
+    );
+    assert!(
+        !response.contains("feedback_count"),
+        "no count may be reported for a store that was not read; response:\n{response}"
+    );
+}
+
+/// The other side of #774: a readable store still reports its count, so the
+/// error above is not an endpoint that always fails.
+#[test]
+fn daemon_stats_reports_the_feedback_count_of_a_readable_store() {
+    let daemon_home = TempDir::new().unwrap();
+    let (_daemon, port) = start_daemon(daemon_home.path(), daemon_home.path());
+
+    let response = http_get(port, "/stats");
+
+    assert!(
+        response.starts_with("HTTP/1.1 200"),
+        "response:\n{response}"
+    );
+    assert!(
+        response.contains("\"feedback_count\":0"),
+        "response:\n{response}"
+    );
+}

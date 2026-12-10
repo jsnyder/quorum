@@ -92,10 +92,14 @@ async fn health(State(state): State<Arc<DaemonState>>) -> Json<HealthResponse> {
     })
 }
 
-async fn stats(State(state): State<Arc<DaemonState>>) -> Json<StatsResponse> {
+async fn stats(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<StatsResponse>, (StatusCode, String)> {
     let cs = state.parse_cache.stats();
-    let feedback_count = state.feedback_store.count().unwrap_or(0);
-    Json(StatsResponse {
+    // #774: an unreadable store is an error, not a count of 0 (the same
+    // answer as a fresh install). Shaped like `/review`'s since #758.
+    let feedback_count = state.feedback_store.count().map_err(feedback_store_error)?;
+    Ok(Json(StatsResponse {
         cache: CacheStatsJson {
             size: cs.size,
             capacity: cs.capacity,
@@ -104,7 +108,16 @@ async fn stats(State(state): State<Arc<DaemonState>>) -> Json<StatsResponse> {
             hit_rate: cs.hit_rate(),
         },
         feedback_count,
-    })
+    }))
+}
+
+/// The response for a feedback store that could not be read: a 500 with the
+/// reason, never a default (#758 for `/review`, #774 for `/stats`).
+fn feedback_store_error(e: anyhow::Error) -> (StatusCode, String) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        format!("Could not load feedback store: {e:#}"),
+    )
 }
 
 async fn review(
@@ -122,12 +135,10 @@ async fn review(
 
     // #758: an unreadable store is an error, not "no feedback". Defaulting
     // to empty gave an uncalibrated review that looked like a normal one.
-    let feedback = state.feedback_store.load_all().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Could not load feedback store: {e:#}"),
-        )
-    })?;
+    let feedback = state
+        .feedback_store
+        .load_all()
+        .map_err(feedback_store_error)?;
     // Bound the caller-supplied override. This array multiplies LLM calls --
     // one review pass per model -- so accepting it unvalidated turns a single
     // HTTP request into arbitrary API spend. Cap the count and the identifier
