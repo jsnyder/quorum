@@ -1,0 +1,4 @@
+cache/
+readable/
+__pycache__/
+.DS_Store
