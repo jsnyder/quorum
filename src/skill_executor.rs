@@ -306,7 +306,6 @@ pub struct CellResult {
     pub failure_detail: Option<String>,
     pub parse_error_class: Option<ParseErrorClass>,
     pub findings_clamped: u32,
-    pub findings_dropped_invalid_json: u32,
     pub prompt_sha256: String,
     pub prompt_family: String,
 }
@@ -452,7 +451,6 @@ pub(crate) fn execute_cell(
             failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
-            findings_dropped_invalid_json: 0,
             prompt_sha256: String::new(),
             prompt_family: String::new(),
         };
@@ -530,7 +528,6 @@ pub(crate) fn execute_cell(
                 failure_detail: Some(failure_detail(&e)),
                 parse_error_class: classified.1,
                 findings_clamped: 0,
-                findings_dropped_invalid_json: 0,
                 prompt_sha256,
                 prompt_family,
             };
@@ -576,7 +573,6 @@ pub(crate) fn execute_cell(
         failure_detail: None,
         parse_error_class,
         findings_clamped,
-        findings_dropped_invalid_json: 0,
         prompt_sha256,
         prompt_family,
     }
@@ -677,7 +673,6 @@ pub fn execute_matrix(
                 failure_detail: None,
                 parse_error_class: None,
                 findings_clamped: 0,
-                findings_dropped_invalid_json: 0,
                 prompt_sha256: String::new(),
                 prompt_family: String::new(),
             };
@@ -843,7 +838,6 @@ fn build_invocation_record(
         duration_ms: result.duration_ms,
         findings_emitted: result.findings.len() as u32,
         findings_clamped: result.findings_clamped,
-        findings_dropped_invalid_json: result.findings_dropped_invalid_json,
         parse_error_class: result.parse_error_class,
         exit_status: result.exit_status.clone(),
         failure_reason: result.failure_reason.clone(),
@@ -904,51 +898,13 @@ mod tests {
         assert!(note.contains(&detail), "{note}");
     }
 
-    /// Regression: cells expand to skills x models x files, so they do NOT
-    /// line up 1:1 with the skills list. Reporting code that zipped cell
-    /// results against `skills` truncated later failures and mislabelled a
-    /// second model's result as the next skill. `--model a,b` is the trigger.
-    /// A truncated answer is logged as `truncated`, not `network_error`:
-    /// before, the client turned it into a plain error and the executor
-    /// filed every one of them under the network.
+    /// A truncated answer (the client's `TruncatedResponse`) fails the cell
+    /// with exit status `Error` and parse class `Truncated`, not under the
+    /// network: before, the client turned it into a plain error and the
+    /// executor filed every one of them as `network_error`. It costs exactly
+    /// one reviewer call and one reservation from the call budget (#772).
     #[test]
     fn truncated_response_is_a_truncated_parse_class_not_a_network_error() {
-        struct Truncating;
-        impl LlmReviewer for Truncating {
-            fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
-                Err(crate::skill_output::TruncatedResponse {
-                    model: model.to_owned(),
-                    detail: "finish_reason=length".to_owned(),
-                }
-                .into())
-            }
-        }
-        let skill = sample_skill("correctness", None, Severity::High);
-        let cell = CellSpec {
-            skill,
-            model: "test-model".to_owned(),
-            file_path: "a.rs".to_owned(),
-            file_sha256: "sha".to_owned(),
-            code: "fn main() {}".to_owned(),
-            focus: None,
-            context: None,
-        };
-        let budget = BudgetTracker::new(1_000_000, 100);
-        let r = execute_cell(&cell, &Truncating, &budget);
-        assert_eq!(r.exit_status, ExitStatus::Error);
-        assert_eq!(r.parse_error_class, Some(ParseErrorClass::Truncated));
-        assert_eq!(
-            r.failure_reason, None,
-            "a truncation is not a network failure"
-        );
-    }
-
-    /// #772: a truncated reply fails the cell as `Truncated` and is never
-    /// retried, so it costs exactly one call from the review's budget. The
-    /// retry that used to follow a truncation skipped the call budget; it was
-    /// unreachable and is gone, and this pins that nothing brings it back.
-    #[test]
-    fn truncated_reply_fails_the_cell_after_one_call_and_is_never_retried() {
         struct Truncating(AtomicU64);
         impl LlmReviewer for Truncating {
             fn review(&self, _: &str, model: &str, _: &str) -> anyhow::Result<LlmResponse> {
@@ -977,9 +933,13 @@ mod tests {
         assert_eq!(r.exit_status, ExitStatus::Error);
         assert_eq!(r.parse_error_class, Some(ParseErrorClass::Truncated));
         assert_eq!(
+            r.failure_reason, None,
+            "a truncation is not a network failure"
+        );
+        assert_eq!(
             reviewer.0.load(Ordering::Relaxed),
             1,
-            "a truncated reply was retried"
+            "one reviewer call per truncated cell"
         );
         assert_eq!(budget.snapshot().0, 1, "one call reserved, no more");
     }
@@ -2090,7 +2050,6 @@ mod tests {
             failure_detail: None,
             parse_error_class: None,
             findings_clamped: 0,
-            findings_dropped_invalid_json: 0,
             prompt_sha256: "sha-prompt".to_owned(),
             prompt_family: "openai".to_owned(),
         };
@@ -2135,7 +2094,6 @@ mod tests {
             failure_detail: None,
             parse_error_class: Some(ParseErrorClass::Truncated),
             findings_clamped: 0,
-            findings_dropped_invalid_json: 0,
             prompt_sha256: String::new(),
             prompt_family: String::new(),
         };

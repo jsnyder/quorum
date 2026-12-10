@@ -835,7 +835,6 @@ pub struct SkillAuditRow {
     /// resets this constantly; a broken one climbs forever.
     pub zero_streak: u32,
     pub findings_clamped: u64,
-    pub findings_dropped_invalid_json: u64,
     /// Runs whose `exit_status` was `Error`.
     pub errors: u32,
     /// Runs that fell back off the requested model.
@@ -891,7 +890,6 @@ pub fn group_by_skill(records: &[SkillInvocationRecord]) -> Vec<SkillAuditRow> {
                 zero_finding_runs: 0,
                 zero_streak: 0,
                 findings_clamped: 0,
-                findings_dropped_invalid_json: 0,
                 errors: 0,
                 model_fallbacks: 0,
                 avg_duration_ms: 0,
@@ -918,7 +916,6 @@ pub fn group_by_skill(records: &[SkillInvocationRecord]) -> Vec<SkillAuditRow> {
                     row.zero_finding_runs += 1;
                 }
                 row.findings_clamped += u64::from(r.findings_clamped);
-                row.findings_dropped_invalid_json += u64::from(r.findings_dropped_invalid_json);
                 if matches!(r.exit_status, ExitStatus::Error) {
                     row.errors += 1;
                 }
@@ -2187,7 +2184,6 @@ mod tests {
             duration_ms: 1000,
             findings_emitted: findings,
             findings_clamped: 0,
-            findings_dropped_invalid_json: 0,
             parse_error_class: None,
             exit_status: ExitStatus::Ok,
             failure_reason: None,

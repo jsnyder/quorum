@@ -235,7 +235,7 @@ pub fn classify_response(raw: &str, model: &str) -> SkillResponseOutcome {
         };
     }
 
-    // 3-5. Classify failure: valid JSON but wrong shape vs not JSON at all.
+    // 4-5. Classify failure: valid JSON but wrong shape vs not JSON at all.
     //
     // Check the extracted text first (likely the most JSON-like portion),
     // then fall back to the full payload.
