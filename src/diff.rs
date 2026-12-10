@@ -39,7 +39,10 @@ impl HunkHeader {
     pub fn parse(line: &str) -> Option<Self> {
         let rest = line.strip_prefix("@@ -")?;
         let (old, rest) = rest.split_once(" +")?;
-        let new = rest.split(' ').next()?;
+        let (new, tail) = rest.split_once(' ')?;
+        if !tail.starts_with("@@") {
+            return None;
+        }
         let count = |s: &str| -> Option<u32> {
             match s.split_once(',') {
                 Some((_, c)) => c.parse().ok(),
@@ -239,6 +242,14 @@ impl ParsedDiff {
                         lines: vec![line.to_string()],
                     });
                 }
+            } else if open && line.starts_with("@@") {
+                // Skipping it would skip its body with it, unannounced.
+                return Err(MalformedDiff {
+                    line: n,
+                    hunk_line: n,
+                    file: name,
+                    reason: "a hunk header that does not parse (`@@ -a,b +c,d @@`)".to_string(),
+                });
             } else if line.starts_with('\\')
                 && open
                 && let Some(last) = sections.last_mut().and_then(|s| s.hunks.last_mut())
@@ -305,6 +316,38 @@ mod tests {
         assert_eq!(HunkHeader::parse("@@ -10 +12 @@ fn x()"), h(1, 12, 1));
         assert_eq!(HunkHeader::parse("@@ -1,3 +5 @@"), h(3, 5, 1));
         assert_eq!(HunkHeader::parse("--- a/x"), None);
+    }
+
+    /// A header with no closing `@@` is not a header; inside a file's
+    /// section it is a malformed diff, not a line to skip with its body.
+    #[test]
+    fn an_unclosed_hunk_header_is_an_error() {
+        assert_eq!(HunkHeader::parse("@@ -1 +1"), None);
+        assert_eq!(HunkHeader::parse("@@ -1 +1 fn x() @@"), None);
+        let err = ParsedDiff::parse("--- a/x.rs\n+++ b/x.rs\n@@ -1 +1\n-a\n+b\n")
+            .expect_err("an unclosed header is malformed");
+        assert_eq!((err.line, err.file.as_str()), (3, "x.rs"), "{err}");
+    }
+
+    /// An empty line inside a hunk is a context line whose leading space a
+    /// mailer or editor stripped; `git apply` takes it as one, so it is
+    /// counted. After a complete hunk it is nothing: a diff ending in blank
+    /// lines is not malformed.
+    #[test]
+    fn blank_lines_are_context_inside_a_hunk_and_ignored_after_it() {
+        let inside = "--- a/x.rs\n+++ b/x.rs\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n";
+        assert_eq!(
+            parse(inside).ranges(),
+            vec![("x.rs".to_string(), vec![(1, 3)])]
+        );
+        let after = "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-b\n+c\n\n\n--- a/y.rs\n+++ b/y.rs\n@@ -2 +2 @@\n-d\n+e\n\n";
+        assert_eq!(
+            parse(after).ranges(),
+            vec![
+                ("x.rs".to_string(), vec![(1, 1)]),
+                ("y.rs".to_string(), vec![(2, 2)])
+            ]
+        );
     }
 
     fn paths(p: &ParsedDiff) -> Vec<(&str, usize)> {
