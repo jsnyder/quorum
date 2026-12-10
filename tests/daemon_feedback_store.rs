@@ -6,10 +6,11 @@
 
 mod support;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -67,7 +68,7 @@ fn start_daemon(home: &Path, quorum_home: &Path) -> (Daemon, u16) {
 }
 
 fn try_start_daemon(home: &Path, quorum_home: &Path, port: u16) -> Option<Daemon> {
-    let child = support::quorum_std(home)
+    let mut child = support::quorum_std(home)
         .env("QUORUM_HOME", quorum_home)
         .args([
             "daemon",
@@ -78,11 +79,38 @@ fn try_start_daemon(home: &Path, quorum_home: &Path, port: u16) -> Option<Daemon
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let stderr = child.stderr.take().unwrap();
     let mut daemon = Daemon(child);
+
+    // A health probe alone cannot tell this daemon from another quorum
+    // daemon (another test's) that took the released port first. This
+    // daemon prints "Listening on http://127.0.0.1:<port>" only after its
+    // own bind succeeded, so that line is the proof the port is ours.
+    // The reader thread keeps draining stderr so the daemon never blocks.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let listening = format!("Listening on http://127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line.contains(&listening) => break,
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            // stderr closed: the daemon exited (bind failed, port taken).
+            Err(RecvTimeoutError::Disconnected) => {
+                let status = daemon.0.wait().unwrap();
+                eprintln!("daemon exited before listening on {port} ({status}); retrying");
+                return None;
+            }
+        }
+        assert!(Instant::now() < deadline, "daemon never listened on {port}");
+    }
     while !is_quorum_daemon(port) {
         if let Some(status) = daemon.0.try_wait().unwrap() {
             eprintln!("daemon exited before listening on {port} ({status}); retrying");

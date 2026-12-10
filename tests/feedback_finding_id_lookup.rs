@@ -42,10 +42,16 @@ fn seeded_home() -> (TempDir, String) {
     (home, run_id)
 }
 
+/// Verdict rows in feedback.jsonl. No file is zero rows; any other read
+/// error fails the test, so "nothing recorded" cannot be faked by a file
+/// the test could not read.
 fn feedback_rows(home: &Path) -> usize {
-    std::fs::read_to_string(home.join("feedback.jsonl"))
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0)
+    let path = home.join("feedback.jsonl");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => s.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("cannot read {}: {e}", path.display()),
+    }
 }
 
 #[test]

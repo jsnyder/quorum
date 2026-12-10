@@ -33,43 +33,51 @@ pub struct RuleMetadata {
     pub skip_test_files: bool,
 }
 
-/// One YAML document of a rule file: its id and optional metadata block.
+/// One YAML document of a rule file: its language, id and optional metadata
+/// block.
 #[derive(serde::Deserialize)]
 struct YamlWithMetadata {
+    language: SupportLang,
     id: String,
     #[serde(default)]
     metadata: Option<RuleMetadata>,
 }
 
+/// Metadata per rule, keyed like the loader's dedupe: one id may name a rule
+/// in each language (#145), so an id alone is not a rule.
+pub type RulesMetadata = HashMap<(SupportLang, String), RuleMetadata>;
+
+impl YamlWithMetadata {
+    fn into_entry(self) -> ((SupportLang, String), RuleMetadata) {
+        ((self.language, self.id), self.metadata.unwrap_or_default())
+    }
+}
+
 /// The `metadata` block of every rule in an ast-grep YAML rule file, keyed
-/// by rule id. A file can hold several rules separated by `---`, as ast-grep
-/// reads it, and each document's metadata belongs to its own rule (Codex on
-/// #779). An absent block is `RuleMetadata::default()`.
+/// by language and rule id. A file can hold several rules separated by
+/// `---`, as ast-grep reads it, and each document's metadata belongs to its
+/// own rule (Codex on #779). An absent block is `RuleMetadata::default()`.
 ///
 /// # Errors
 ///
 /// The first document whose block is invalid (unknown precision or judge
 /// value, wrong type). User rules use this directly (#758: an invalid block
 /// must not silently drop the judge requirement it asked for).
-pub fn try_parse_rules_metadata(
-    yaml_str: &str,
-) -> Result<HashMap<String, RuleMetadata>, serde_yaml::Error> {
+pub fn try_parse_rules_metadata(yaml_str: &str) -> Result<RulesMetadata, serde_yaml::Error> {
     use serde::Deserialize;
     serde_yaml::Deserializer::from_str(yaml_str)
-        .map(|doc| {
-            YamlWithMetadata::deserialize(doc).map(|d| (d.id, d.metadata.unwrap_or_default()))
-        })
+        .map(|doc| YamlWithMetadata::deserialize(doc).map(YamlWithMetadata::into_entry))
         .collect()
 }
 
 /// [`try_parse_rules_metadata`], lenient, for bundled and project rules: a
 /// document whose block is invalid is left out, so its rule gets the
 /// defaults, with a `tracing::warn`.
-pub fn parse_rules_metadata(yaml_str: &str) -> HashMap<String, RuleMetadata> {
+pub fn parse_rules_metadata(yaml_str: &str) -> RulesMetadata {
     use serde::Deserialize;
     serde_yaml::Deserializer::from_str(yaml_str)
         .filter_map(|doc| match YamlWithMetadata::deserialize(doc) {
-            Ok(d) => Some((d.id, d.metadata.unwrap_or_default())),
+            Ok(d) => Some(d.into_entry()),
             Err(e) => {
                 tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
                 None
@@ -424,7 +432,10 @@ pub fn load_rules(
                             parse_rules_metadata(&yaml)
                         };
                         for rule in parsed {
-                            let meta = metas.get(&rule.id).cloned().unwrap_or_default();
+                            let meta = metas
+                                .get(&(rule.language, rule.id.clone()))
+                                .cloned()
+                                .unwrap_or_default();
                             // #145: dedupe by rule id across bundled+user trees.
                             // Bundled rules are scanned first (`[&bundled_dir, &user_dir]`),
                             // so a user rule colliding with a bundled id is dropped here
@@ -989,6 +1000,45 @@ rule:
         assert_eq!(plain.precision, PrecisionTier::High);
         let project_odd = &meta["ast-grep:typescript/project-odd"];
         assert_eq!(project_odd.judge, JudgeRequirement::Skip);
+    }
+
+    /// Codex on #779: one id may name a rule per language (#145 dedupes by
+    /// language and id), so metadata keyed by id alone let the last document
+    /// overwrite the first, and both rules got it. Each keeps its own, under
+    /// the lenient (project) and strict (user) parsers alike.
+    #[test]
+    fn same_id_rules_in_two_languages_keep_their_own_metadata() {
+        let file = |id: &str| {
+            format!(
+                "id: {id}\nlanguage: JavaScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\n\
+                 ---\n\
+                 id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+                 rule:\n  pattern: eval($$$A)\nmetadata:\n  skip_test_files: true\n"
+            )
+        };
+        let project = tempfile::tempdir().unwrap();
+        let project_js = project.path().join("rules").join("javascript");
+        std::fs::create_dir_all(&project_js).unwrap();
+        std::fs::write(project_js.join("both.yml"), file("shared-proj")).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let user_js = home.path().join("rules").join("javascript");
+        std::fs::create_dir_all(&user_js).unwrap();
+        std::fs::write(user_js.join("both.yml"), file("shared-user")).unwrap();
+
+        let Ok((_, meta)) = load_rules(project.path(), Some(&home.path().join("rules"))) else {
+            panic!("same-id rules in two languages must load");
+        };
+        for id in ["shared-proj", "shared-user"] {
+            assert!(
+                !meta[&format!("ast-grep:javascript/{id}")].skip_test_files,
+                "{id}: the JavaScript rule has no metadata and must not get TypeScript's"
+            );
+            assert!(
+                meta[&format!("ast-grep:typescript/{id}")].skip_test_files,
+                "{id}: the TypeScript rule keeps its own metadata"
+            );
+        }
     }
 
     /// Codex on #779: a rule file may hold several rules separated by `---`
@@ -2396,7 +2446,9 @@ metadata:
   precision: speculative
   judge: required
 "#;
-        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
+        let meta = parse_rules_metadata(yaml)
+            .remove(&(SupportLang::Python, "test-rule".to_owned()))
+            .unwrap();
         assert_eq!(meta.precision, PrecisionTier::Speculative);
         assert_eq!(meta.judge, JudgeRequirement::Required);
     }
@@ -2411,7 +2463,9 @@ message: "test"
 rule:
   pattern: "eval($X)"
 "#;
-        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
+        let meta = parse_rules_metadata(yaml)
+            .remove(&(SupportLang::Python, "test-rule".to_owned()))
+            .unwrap();
         assert_eq!(meta.precision, PrecisionTier::High);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }
@@ -2428,7 +2482,9 @@ rule:
 metadata:
   precision: medium
 "#;
-        let meta = parse_rules_metadata(yaml).remove("test-rule").unwrap();
+        let meta = parse_rules_metadata(yaml)
+            .remove(&(SupportLang::Python, "test-rule".to_owned()))
+            .unwrap();
         assert_eq!(meta.precision, PrecisionTier::Medium);
         assert_eq!(meta.judge, JudgeRequirement::Skip);
     }
