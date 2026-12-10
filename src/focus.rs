@@ -396,6 +396,9 @@ fn redacted_hunks(hunks: &[&crate::diff::Hunk], source: &str) -> Result<Vec<Vec<
         cursor = start;
         let mut from = Vec::with_capacity(hunk.lines.len());
         for line in hunk.lines.iter().skip(1) {
+            // An empty line is blank context with its space stripped, as
+            // `ParsedDiff::parse` counts it.
+            let line: &str = if line.is_empty() { " " } else { line };
             if let Some(rest) = line.strip_prefix(' ').or_else(|| line.strip_prefix('+')) {
                 if !new_raw.get(cursor).is_some_and(|l| same(l, rest)) {
                     return Err(format!(
@@ -436,12 +439,15 @@ fn redacted_hunks(hunks: &[&crate::diff::Hunk], source: &str) -> Result<Vec<Vec<
             for (line, f) in hunk.lines.iter().skip(1).zip(from) {
                 lines.push(match *f {
                     LineFrom::Both(n, o) => {
-                        // Redacted in either file, it is redacted.
-                        let old = pick(&old_red, o);
-                        if old == old_raw[o] {
-                            format!(" {}", pick(&new_red, n))
-                        } else {
+                        // Redacted in either file, it is redacted; redacted
+                        // differently in each, none of it goes.
+                        let (old, new) = (pick(&old_red, o), pick(&new_red, n));
+                        if old == old_raw[o] || old == new {
+                            format!(" {new}")
+                        } else if new == new_raw[n] {
                             format!(" {old}")
+                        } else {
+                            " [REDACTED]".to_string()
                         }
                     }
                     LineFrom::New(n) => format!("+{}", pick(&new_red, n)),
@@ -824,6 +830,37 @@ mod tests {
             h.contains("+let message =\n") && h.contains("-let password =\n"),
             "the change is shown"
         );
+    }
+
+    /// Codex round 7 on #787: a context line each file redacts differently
+    /// (the old file only its token; the new one, where the line is now a
+    /// password's value, all of it) must take both redactions.
+    #[test]
+    fn a_context_line_takes_both_files_redactions() {
+        let tok = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let source = format!(
+            "fn a() {{}}\nlet password =\n\n    \"zq-plain-value-77\"; // {tok}\nfn b() {{}}\n"
+        );
+        let diff = format!(
+            "--- a/c.rs\n+++ b/c.rs\n@@ -2 +2 @@\n-let message =\n+let password =\n@@ -3,2 +3,2 @@\n \n     \"zq-plain-value-77\"; // {tok}\n"
+        );
+        let h = shown(&diff, &source);
+        assert!(!h.contains(&tok), "token survived");
+        assert!(
+            !h.contains("zq-plain-value-77"),
+            "the new file's redaction was dropped"
+        );
+    }
+
+    /// Codex round 7: a blank context line whose leading space was stripped
+    /// is context, as the parser counts it, not a marker.
+    #[test]
+    fn a_blank_context_line_without_its_space_is_context() {
+        let source = "fn a() {}\n\nfn c() {}\n";
+        let diff =
+            "--- a/e.rs\n+++ b/e.rs\n@@ -1,3 +1,3 @@\n-fn b() {}\n+fn a() {}\n\n fn c() {}\n";
+        let h = shown(diff, source);
+        assert!(h.contains("+fn a() {}") && h.contains("fn c() {}"), "{h}");
     }
 
     /// Codex on #787: a zero-context hunk deleting one line inside a key.
