@@ -768,14 +768,20 @@ pub fn group_by_rule(
             ),
         };
         let lang = lang.or_else(|| {
-            // A `.js` file is scanned as javascript and typescript: prefer
-            // the language that declares the rule.
+            // A `.js` file is scanned as javascript and typescript: take the
+            // language that declares the rule. When both do, the row cannot
+            // say which fired, so it keeps the bare id rather than crediting
+            // the first language.
             let langs = crate::ast_grep::rule_languages_for_path(&entry.file_path);
-            langs
+            let mut declaring = langs
                 .iter()
                 .copied()
-                .find(|l| known_rule_ids.contains(&format!("{l}/{rule}")))
-                .or_else(|| langs.first().copied())
+                .filter(|l| known_rule_ids.contains(&format!("{l}/{rule}")));
+            match (declaring.next(), declaring.next()) {
+                (Some(l), None) => Some(l),
+                (Some(_), Some(_)) => None,
+                (None, _) => langs.first().copied(),
+            }
         });
         let key = lang.map_or_else(|| rule.to_string(), |l| format!("{l}/{rule}"));
         if let Some(pattern) = glob_filter
@@ -2298,6 +2304,19 @@ mod tests {
                 "typescript/as-any-cast"
             ]
         );
+    }
+
+    #[test]
+    fn a_rule_both_scanned_languages_declare_keeps_the_bare_id() {
+        let known: HashSet<String> = [
+            "javascript/shared-rule".into(),
+            "typescript/shared-rule".into(),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![fb_at(None, "shared-rule: x", "web/a.js", Verdict::Tp)];
+        let slices = group_by_rule(&entries, None, &known);
+        assert_eq!(keys(&slices), ["shared-rule"]);
     }
 
     /// A source-qualified `--rule` names the rule, not the rows recorded by
