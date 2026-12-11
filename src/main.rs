@@ -2353,8 +2353,9 @@ fn report_failed_skill_cells(
                 .join(", "),
         );
         // The label says which kind; the provider's message says what to do
-        // (raise the budget, fix the key, re-run). This is the only place a
-        // failed call's message is printed. Already redacted and capped by
+        // (raise the budget, fix the key, re-run); for an answer that did not
+        // parse, the detail is an excerpt of the answer (#865). This is the
+        // only place a failed call's message is printed. Already redacted and capped by
         // `redact::for_log` in the executor; kept out of the returned
         // labels, which reach `_meta.incomplete` and the PR body.
         for (label, cell) in &failed {

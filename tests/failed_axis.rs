@@ -262,3 +262,81 @@ fn provider_budget_cap_names_axis_kind_and_message() {
         "the JSON cell is labelled with the kind: {cells}"
     );
 }
+
+/// #865: an axis whose call succeeded but whose answer does not parse printed
+/// only its class (`not_json`), so nothing said what the model returned. The
+/// per-file report now carries a redacted, capped excerpt of the answer, as
+/// the judge does (#801). The cassette is synthetic: prose with a
+/// credential-shaped token in it, which must reach stderr redacted.
+#[test]
+fn unparseable_axis_answer_prints_a_redacted_excerpt() {
+    const SECRET: &str = "ghp_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let tmp = tempfile::tempdir().unwrap();
+    let subject = tmp.path().join("subject.rs");
+    std::fs::write(
+        &subject,
+        "fn changed(text: &str) -> i32 {\n    text.len() as i32\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "axis_prose_with_secret", |mut cmd| {
+        cmd.arg("review")
+            .arg("--json")
+            .arg("--skip-context7")
+            .arg("--axes")
+            .arg("correctness")
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    assert_eq!(sent.len(), 1, "one call, not retried");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+
+    let mut report = stderr
+        .lines()
+        .skip_while(|l| !l.contains("skill axes failed on"));
+    let header = report
+        .next()
+        .unwrap_or_else(|| panic!("no per-file failure report:\n{stderr}"));
+    assert!(
+        header.contains("correctness/") && header.contains("(not_json)"),
+        "the report names the axis and the class:\n{stderr}"
+    );
+    let detail = report.next().unwrap_or_default();
+    assert!(
+        detail.trim_start().starts_with("correctness/") && detail.contains("(not_json): "),
+        "a detail line labelled with the cell follows the report:\n{stderr}"
+    );
+    assert!(
+        detail.contains("I would rather describe the problem in prose"),
+        "the detail line quotes what the model returned:\n{stderr}"
+    );
+    assert!(
+        detail.contains("REDACTED"),
+        "the excerpt goes through redaction:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains(SECRET),
+        "a credential in the answer must not reach stderr:\n{stderr}"
+    );
+
+    // The excerpt is for a person reading stderr; the labels that reach
+    // `_meta.incomplete` and the PR body stay the bare class.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("rather describe"), "{stdout}");
+    let entries: serde_json::Value = serde_json::from_str(&stdout).expect("json output");
+    let cells = entries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|e| {
+            e.get("_meta")
+                .and_then(|m| m.get("incomplete"))
+                .and_then(|i| i.get("cells"))
+                .cloned()
+        })
+        .expect("_meta.incomplete.cells present");
+    let cell = cells[0].as_str().unwrap_or_default();
+    assert!(cell.ends_with("(not_json)"), "{cells}");
+}

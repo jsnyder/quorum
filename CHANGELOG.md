@@ -10,6 +10,10 @@
 
 - **The unjudged local-AST `non-null-assertion` check is deleted** (#854). It reported the same node as the speculative YAML `non-null-assertion` rule, so the tag withheld nothing; a file with a non-null assertion now shows nothing for it unless `--judge` confirms the YAML finding. `local-ast:typescript/any-type` stays: it reports `: any` annotations, a different pattern from the `as any` casts `as-any-cast` matches. A new test fails when any local-AST check fires on every line a bundled speculative rule matches in that rule's fixture. Evidence in `rules/README-removed-rules.md`.
 
+### Fixed
+
+- **An axis answer that does not parse prints what the model returned** (#865). A cell that failed with `not_json`, `wrong_schema` or another parse class printed only the class, so nothing on stderr said whether the model had sent prose, a refusal or a code fence. The per-file failure report now adds a `<axis>/<model> (<class>): <excerpt>` line, the answer redacted and then capped at 300 characters by `redact::for_log`, as the judge has done since #801. A fallback model's warning carries the same excerpt. The labels in `_meta.incomplete.cells` and the PR body are unchanged.
+
 ## [0.38.0] - 2026-12-10
 
 **Every review call under `--diff-file` now sees the PR's whole diff** (#806), not only the file it is reviewing. This is the recall gain the #763 spike measured and v0.37.0 did not ship. It costs more input tokens; `--no-whole-diff` turns it off. The release also continues v0.37.0's hardening: several more silent degradations now exit 3 with the reason. **Read "Behaviour changes" before upgrading scripts or CI.**
