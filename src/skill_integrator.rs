@@ -622,8 +622,9 @@ fn same_defect_on_same_lines(a: &Finding, b: &Finding) -> bool {
 ///
 /// The match is [`same_defect_on_same_lines`], the integrator's own
 /// clustering test with the lines always required, with the rule finding as
-/// the seed; an axis finding joins the first rule finding it matches, in
-/// `findings` order. On a match the rule finding is
+/// the seed, and the axis finding's range must lie within the rule
+/// finding's ([`axis_within`]); an axis finding joins the first rule
+/// finding it matches, in `findings` order. On a match the rule finding is
 /// kept, being deterministic and precisely anchored: its id, title, rule id,
 /// source, category and line range stay. From the axis it takes what the
 /// integrator takes when merging -- the higher severity, the noisy-or of the
@@ -648,6 +649,7 @@ pub fn fold_axes_into_rule_findings(
         let target = findings[..rule_count].iter().position(|f| {
             !matches!(f.source, crate::finding::Source::Llm(_))
                 && f.in_diff != Some(false)
+                && axis_within(&axis, f)
                 && same_defect_on_same_lines(f, &axis)
         });
         match target {
@@ -666,6 +668,22 @@ pub fn fold_axes_into_rule_findings(
         );
     }
     folded
+}
+
+/// Whether `axis`'s line range lies within `rule`'s (equal counts; no
+/// slack beyond it). The fold keeps the rule's anchor, so an axis range
+/// reaching past it -- such as the integrator's bounding range over two
+/// same-pattern instances -- would lose the lines outside.
+fn axis_within(axis: &Finding, rule: &Finding) -> bool {
+    let (a_lo, a_hi) = (
+        axis.line_start.min(axis.line_end),
+        axis.line_start.max(axis.line_end),
+    );
+    let (r_lo, r_hi) = (
+        rule.line_start.min(rule.line_end),
+        rule.line_start.max(rule.line_end),
+    );
+    r_lo <= a_lo && a_hi <= r_hi
 }
 
 /// Fold `axis` into `rule`; see [`fold_axes_into_rule_findings`].
@@ -2642,6 +2660,27 @@ mod tests {
         assert!(findings[1].description.contains("axis says"));
         assert_eq!(findings[2].line_start, 4, "the unflagged instance survives");
         assert!(findings[2].rule_id.is_none());
+    }
+
+    /// Two same-pattern axis findings on lines 3 and 4 leave the integrator
+    /// as one finding spanning 3-4. Folded into the line-3 rule finding, the
+    /// line-4 instance would be lost, so it stays a finding of its own. The
+    /// rule's range may be the larger one.
+    #[test]
+    fn fold_requires_the_axis_range_within_the_rule_range() {
+        let mut spanning = axis_finding(AXIS_TITLE, 3);
+        spanning.line_end = 4;
+        let mut findings = vec![rule_finding(RULE_TITLE, 3)];
+        let folded = fold_axes_into_rule_findings(&mut findings, vec![spanning]);
+        assert_eq!(folded, 0, "{findings:#?}");
+        assert_eq!(findings.len(), 2);
+        assert_eq!((findings[1].line_start, findings[1].line_end), (3, 4));
+
+        let mut wide_rule = rule_finding(RULE_TITLE, 2);
+        wide_rule.line_end = 5;
+        let mut findings = vec![wide_rule];
+        let folded = fold_axes_into_rule_findings(&mut findings, vec![axis_finding(AXIS_TITLE, 3)]);
+        assert_eq!(folded, 1, "{findings:#?}");
     }
 
     #[test]
