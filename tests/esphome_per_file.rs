@@ -122,3 +122,23 @@ fn an_esphome_device_config_still_gets_esphome_docs() {
         "no ESPHome hint for the device config: {searches:?}"
     );
 }
+
+/// Quorum on #866: the file decides both ways. A device config outside
+/// `esphome/` and the repository root (here `devices/`) is missed by
+/// repository-level detection, but its own `esphome:` key still gets it
+/// ESPHome docs.
+#[test]
+fn an_esphome_config_the_repository_scan_misses_still_gets_esphome_docs() {
+    let proj = tempfile::tempdir().unwrap();
+    let root = proj.path();
+    for d in [".git", "devices"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    let device = root.join("devices/device.yaml");
+    std::fs::write(&device, "esphome:\n  name: d\nesp32:\n  board: esp32dev\n").unwrap();
+    let searches = searches_for(root, &device);
+    assert!(
+        searches.iter().any(|s| mentions_esphome(s, "library")),
+        "no ESPHome hint for a device config outside esphome/: {searches:?}"
+    );
+}
