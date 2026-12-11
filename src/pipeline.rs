@@ -372,6 +372,15 @@ pub struct PipelineConfig {
     /// Checked here rather than at each caller so no path can forget it.
     #[allow(clippy::type_complexity)]
     pub judge_skip: Option<std::sync::Arc<dyn Fn(&Path, &str) -> bool + Send + Sync>>,
+    /// The framework versions the repository governing a file states
+    /// (#845: `.quorum/review.toml` `[project] framework_versions`, or a
+    /// `.HA_VERSION` beside it), by framework name. Sent to Context7 with
+    /// that framework's library hint. `None` (tests, the daemon and MCP
+    /// paths) states none.
+    #[allow(clippy::type_complexity)]
+    pub framework_versions: Option<
+        std::sync::Arc<dyn Fn(&Path) -> std::collections::BTreeMap<String, String> + Send + Sync>,
+    >,
     /// User ast-grep rules root (`<dir>/<language>/*.yml`). `None` loads no
     /// user rules. The CLI sets `<state dir>/rules`, honouring `QUORUM_HOME`
     /// (#716); tests set a temp dir or leave it `None`, so a unit test never
@@ -411,6 +420,7 @@ impl Default for PipelineConfig {
             judge_model: "gpt-4.1-mini".into(),
             judge_client: None,
             judge_skip: None,
+            framework_versions: None,
             user_rules_dir: None,
             judge_cache_path: None,
         }
@@ -1546,10 +1556,16 @@ pub async fn build_file_context(
                     )?)
                 }
             };
+        let framework_versions = pipeline_config
+            .framework_versions
+            .as_ref()
+            .map(|versions_for| versions_for(file_path))
+            .unwrap_or_default();
         let result = crate::context_enrichment::enrich_for_review_in_project(
             &project_root,
             import_targets,
             &domain.frameworks,
+            &framework_versions,
             &language,
             &redacted_code,
             &questions,

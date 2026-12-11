@@ -278,6 +278,10 @@ notes = [
   "Binary crate; the lib target has no out-of-tree consumers.",
   "fixtures/ holds deliberately broken inputs.",
 ]
+# The version of a detected framework, sent to Context7 so its docs match
+# (a Home Assistant config repository has no manifest to read one from).
+# Without it, a .HA_VERSION next to .quorum/ gives Home Assistant's.
+framework_versions = { home-assistant = "2026.12" }
 
 # Which axes run on which paths. The LAST matching scope wins (the rule
 # .gitignore and CODEOWNERS use): general scopes first, exceptions after.

@@ -1460,6 +1460,18 @@ impl RepoScopes {
         })
     }
 
+    /// The framework versions `file`'s repository states (#845), validated
+    /// with the rest of its config by [`Self::validate`]. Empty when no
+    /// config governs the file.
+    fn framework_versions_for(
+        &self,
+        file: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, String> {
+        self.config_for(file)
+            .map(|(_, c)| c.framework_versions())
+            .unwrap_or_default()
+    }
+
     /// True when a scope leaves `file` with nothing to ask the model: an
     /// empty axes list, or only test-only axes on a file that is not a test.
     /// Known before the pipeline runs so that nothing else (the judge) sends
@@ -3805,6 +3817,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         std::sync::Arc::new(move |file: &std::path::Path, source: &str| {
             scopes.asks_nothing(file, source)
         })
+    });
+    // #845: the framework versions each file's repository states, for
+    // Context7. Not a scope: applied whatever selected the axes.
+    pipeline_cfg.framework_versions = Some({
+        let scopes = repo_scopes.clone();
+        std::sync::Arc::new(move |file: &std::path::Path| scopes.framework_versions_for(file))
     });
     if let Err(e) = repo_scopes.validate(&opts.files) {
         eprintln!("error: {e}");

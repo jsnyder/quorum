@@ -620,10 +620,13 @@ fn import_matched_deps<'a>(
 /// import-matched dependencies the policy keeps (budget from the policy),
 /// at most [`MAX_LIBRARY_HINTS`]. A version is sent only for a single hint: with
 /// several, the API applies one version to all of them as a preference,
-/// which is wrong for dependencies at different versions.
+/// which is wrong for dependencies at different versions. A detected
+/// framework's version is the one the repository states
+/// (`framework_versions`, #845); a dependency's is its manifest's.
 fn plan_search(
     deps: &[crate::dep_manifest::Dependency],
     curated_frameworks: &[String],
+    framework_versions: &BTreeMap<String, String>,
     imports: &[String],
     policy: &crate::enrichment_policy::EnrichmentPolicy,
 ) -> SearchPlan {
@@ -653,7 +656,7 @@ fn plan_search(
         plan.hints.push(hint);
         plan.labels.push(label);
         plan.budget += FRAMEWORK_BUDGET;
-        versions.push(None);
+        versions.push(framework_versions.get(fw.as_str()).cloned());
         // A framework on the skip-list (express, next) never reached the
         // dependency loop's symbols; its hint still names what the file
         // imports from it.
@@ -742,11 +745,14 @@ fn is_version_like(v: &str) -> bool {
 /// search takes a permit from `semaphore` (the review's `--parallel`
 /// semaphore) while it runs. No library hint, no search: a question alone
 /// would let Context7 pick libraries the file does not use.
+/// `framework_versions` is what the repository states for its detected
+/// frameworks ([`plan_search`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn enrich_for_review_in_project(
     project_root: &std::path::Path,
     imports: &[String],
     curated_frameworks: &[String],
+    framework_versions: &BTreeMap<String, String>,
     language: &str,
     source: &str,
     questions: &[DocQuestion],
@@ -755,7 +761,13 @@ pub async fn enrich_for_review_in_project(
 ) -> EnrichmentResult {
     let deps = crate::dep_manifest::parse_dependencies(project_root);
     let policy = crate::enrichment_policy::EnrichmentPolicy;
-    let plan = plan_search(&deps, curated_frameworks, imports, &policy);
+    let plan = plan_search(
+        &deps,
+        curated_frameworks,
+        framework_versions,
+        imports,
+        &policy,
+    );
     let mut result = EnrichmentResult::default();
     result.metrics.skipped_popular = plan.skipped_popular;
     if plan.hints.is_empty() || questions.is_empty() {
@@ -1468,6 +1480,7 @@ primary = "Review it."
             project.path(),
             &imports,
             &[],
+            &BTreeMap::new(),
             "rust",
             "",
             &questions,
@@ -1525,6 +1538,7 @@ primary = "Review it."
             project.path(),
             &two,
             &[],
+            &BTreeMap::new(),
             "rust",
             "",
             &questions[..1],
@@ -1546,6 +1560,7 @@ primary = "Review it."
             project.path(),
             &["HashMap: use std::collections::HashMap;".to_string()],
             &[],
+            &BTreeMap::new(),
             "rust",
             "",
             &questions,
@@ -1573,6 +1588,7 @@ primary = "Review it."
             project.path(),
             &["Router: import { Router } from 'express'".to_string()],
             &["express".to_string()],
+            &BTreeMap::new(),
             "javascript",
             "",
             &builtin_questions(&["security"]),
@@ -1600,6 +1616,7 @@ primary = "Review it."
             project.path(),
             &["PgPool: use sqlx::PgPool;".to_string()],
             &[],
+            &BTreeMap::new(),
             "rust",
             "",
             &builtin_questions(&["security"]),
@@ -1695,12 +1712,45 @@ primary = "Review it."
             })
             .collect();
         let policy = crate::enrichment_policy::EnrichmentPolicy;
-        let plan = plan_search(&deps, &["home-assistant".to_string()], &imports, &policy);
+        let plan = plan_search(
+            &deps,
+            &["home-assistant".to_string()],
+            &BTreeMap::new(),
+            &imports,
+            &policy,
+        );
         assert_eq!(
             plan.hints,
             [HOME_ASSISTANT_LIBRARY_ID, "alpha", "beta", "gamma"],
             "the framework is hinted first; dependencies fill the rest"
         );
+    }
+
+    /// #845: the version a repository states for a detected framework goes
+    /// with that framework's hint, and only when it is the only hint.
+    #[test]
+    fn a_stated_framework_version_is_sent_only_with_that_framework_alone() {
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        let ha = ["home-assistant".to_string()];
+        let versions = BTreeMap::from([("home-assistant".to_string(), "2026.12".to_string())]);
+        let plan = plan_search(&[], &ha, &versions, &[], &policy);
+        assert_eq!(plan.hints, [HOME_ASSISTANT_LIBRARY_ID]);
+        assert_eq!(plan.version.as_deref(), Some("2026.12"));
+
+        // A version for another framework is not this one's.
+        let other = BTreeMap::from([("esphome".to_string(), "2026.11.0".to_string())]);
+        assert_eq!(plan_search(&[], &ha, &other, &[], &policy).version, None);
+
+        // With a second hint, one version cannot describe both.
+        let deps = [crate::dep_manifest::Dependency {
+            name: "alpha".into(),
+            language: "python".into(),
+            version: None,
+        }];
+        let imports = ["a: from alpha import a".to_string()];
+        let both = plan_search(&deps, &ha, &versions, &imports, &policy);
+        assert_eq!(both.hints.len(), 2, "{:?}", both.hints);
+        assert_eq!(both.version, None);
     }
 
     #[test]
@@ -1725,7 +1775,7 @@ primary = "Review it."
                 language: "python".into(),
                 version: Some(spec.into()),
             }];
-            let plan = plan_search(&deps, &[], &imports, &policy);
+            let plan = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
             assert_eq!(plan.version.as_deref(), sent, "manifest value {spec:?}");
         }
     }
@@ -1756,7 +1806,7 @@ primary = "Review it."
         ] {
             let frameworks = [framework.to_string()];
             let imports = [import.to_string()];
-            let plan = plan_search(&deps, &frameworks, &imports, &policy);
+            let plan = plan_search(&deps, &frameworks, &BTreeMap::new(), &imports, &policy);
             let q = render_question(
                 quorum::skill_manifest::GENERAL_CONTEXT7_QUESTION,
                 &plan.labels,

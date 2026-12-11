@@ -9,6 +9,24 @@ pub struct DomainInfo {
     pub languages: Vec<String>,
 }
 
+/// Every framework name [`detect_domain`] can report. A repository's
+/// `[project] framework_versions` (#845) may name only these: any other key
+/// is a typo that would otherwise be a silent no-op. A test below fails if
+/// `detect_domain` learns a name this list does not have.
+pub const DETECTED_FRAMEWORKS: &[&str] = &[
+    "django",
+    "esphome",
+    "express",
+    "fastapi",
+    "fastify",
+    "flask",
+    "home-assistant",
+    "nextjs",
+    "react",
+    "terraform",
+    "vue",
+];
+
 /// Detect frameworks and languages from project directory structure and config files.
 pub fn detect_domain(project_dir: &Path) -> DomainInfo {
     let mut languages: HashSet<String> = HashSet::new();
@@ -220,6 +238,24 @@ fn collect_dep_keys(pkg: &serde_json::Value) -> HashSet<String> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// `DETECTED_FRAMEWORKS` is the list `framework_versions` keys are
+    /// checked against (#845): it must be exactly the names `detect_domain`
+    /// inserts, read off this file's source so a new detection cannot be
+    /// forgotten.
+    #[test]
+    fn detected_frameworks_lists_every_name_detect_domain_inserts() {
+        let src = include_str!("domain.rs");
+        let body = &src[..src.find("#[cfg(test)]").unwrap()];
+        let mut inserted: Vec<&str> = body
+            .split("frameworks.insert(\"")
+            .skip(1)
+            .map(|rest| &rest[..rest.find('"').unwrap()])
+            .collect();
+        inserted.sort_unstable();
+        inserted.dedup();
+        assert_eq!(inserted, DETECTED_FRAMEWORKS);
+    }
 
     fn create_project(files: &[(&str, &str)]) -> TempDir {
         let dir = TempDir::new().unwrap();
