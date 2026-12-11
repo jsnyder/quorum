@@ -157,6 +157,7 @@ pub fn preorder(root: tree_sitter::Node<'_>) -> Preorder<'_> {
     Preorder {
         cursor: root.walk(),
         state: PreorderState::Start,
+        depth: 0,
     }
 }
 
@@ -164,6 +165,10 @@ pub fn preorder(root: tree_sitter::Node<'_>) -> Preorder<'_> {
 pub struct Preorder<'tree> {
     cursor: tree_sitter::TreeCursor<'tree>,
     state: PreorderState,
+    /// Levels below `root` of the node `next` returned last. Counted here
+    /// because `TreeCursor::depth` recounts the cursor's whole stack on every
+    /// call, which would make a per-node depth query O(depth) again (#860).
+    depth: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,6 +190,14 @@ impl Preorder<'_> {
             self.state = PreorderState::SkipChildren;
         }
     }
+
+    /// How many levels below `root` the node `next` returned last is (`root`
+    /// is 0), in O(1). A node is inside an earlier node `a` of the walk
+    /// exactly when every node returned since `a`, this one included, was
+    /// deeper than `a`: the first that is not has left `a`'s subtree.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
 }
 
 impl<'tree> Iterator for Preorder<'tree> {
@@ -198,6 +211,7 @@ impl<'tree> Iterator for Preorder<'tree> {
                 return Some(self.cursor.node());
             }
             PreorderState::Descend if self.cursor.goto_first_child() => {
+                self.depth += 1;
                 return Some(self.cursor.node());
             }
             PreorderState::Descend | PreorderState::SkipChildren => {}
@@ -213,6 +227,7 @@ impl<'tree> Iterator for Preorder<'tree> {
                 self.state = PreorderState::Done;
                 return None;
             }
+            self.depth -= 1;
         }
     }
 }
@@ -824,6 +839,32 @@ mod tests {
             !got.iter().any(|n| n.kind() == "if_expression"),
             "the pruned subtree is not"
         );
+    }
+
+    #[test]
+    fn preorder_depth_counts_levels_below_root() {
+        fn with_depth<'t>(
+            node: tree_sitter::Node<'t>,
+            depth: u32,
+            out: &mut Vec<(tree_sitter::Node<'t>, u32)>,
+        ) {
+            out.push((node, depth));
+            for i in 0..node.child_count() {
+                with_depth(node.child(i as u32).unwrap(), depth + 1, out);
+            }
+        }
+        let tree = parse(WALKED, Language::Rust).unwrap();
+        for root in [tree.root_node(), tree.root_node().child(0).unwrap()] {
+            let mut want = Vec::new();
+            with_depth(root, 0, &mut want);
+            let mut walk = preorder(root);
+            let mut got = Vec::new();
+            while let Some(node) = walk.next() {
+                got.push((node, walk.depth()));
+            }
+            assert!(want.iter().any(|&(_, d)| d > 3), "fixture too shallow");
+            assert_eq!(got, want);
+        }
     }
 
     /// Depth costs heap, not stack: a walk of a tree far deeper than a

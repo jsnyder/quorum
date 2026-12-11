@@ -205,7 +205,7 @@ fn scan_insecure_nodes(
     findings: &mut Vec<Finding>,
 ) {
     let scan: fn(&tree_sitter::Node, &str, &mut Vec<Finding>) = match lang {
-        Language::Rust => scan_insecure_rust,
+        Language::Rust => return scan_rust_tree(root, source, findings),
         Language::Python => scan_insecure_python,
         Language::TypeScript | Language::Tsx => scan_insecure_typescript,
         Language::Yaml => scan_insecure_yaml,
@@ -222,42 +222,81 @@ fn scan_insecure_nodes(
     }
 }
 
-/// Check if a node is inside a test context: #[cfg(test)] module or #[test] function.
-fn is_in_test_context(node: &tree_sitter::Node, source: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        // Check for #[cfg(test)] on mod items
-        if parent.kind() == "mod_item" && has_attribute(&parent, source, "cfg(test)") {
-            return true;
+/// Every node under `root` through [`scan_insecure_rust`], told whether
+/// the node is test code: inside a `#[cfg(test)]` module or a `#[test]`
+/// function.
+///
+/// #860: that used to be asked per call expression by climbing to the root,
+/// O(depth) parent steps per node, each of which tree-sitter answers by
+/// descending from the root, so a 40,000-level nested call took over 120 s.
+/// The walk carries it down instead. It remembers the depth of the outermost
+/// test item it has entered; a node deeper than that is inside it, and the
+/// first node at or above it has left it (see [`crate::parser::Preorder::depth`]).
+/// Which items are test items is decided at their parent, by one pass over
+/// its children, so no node looks back through its siblings either
+/// (`prev_sibling` also goes through the parent, and so costs O(depth)).
+fn scan_rust_tree(root: &tree_sitter::Node, source: &str, findings: &mut Vec<Finding>) {
+    let mut test_items = std::collections::HashSet::new();
+    let mut test_depth: Option<u32> = None;
+    let mut walk = crate::parser::preorder(*root);
+    while let Some(node) = walk.next() {
+        let depth = walk.depth();
+        if test_depth.is_some_and(|d| depth <= d) {
+            test_depth = None;
         }
-        // Check for #[test] on function items
-        if parent.kind() == "function_item" && has_attribute(&parent, source, "test") {
-            return true;
+        scan_insecure_rust(&node, source, test_depth.is_some(), findings);
+        if test_depth.is_none() && test_items.remove(&node.id()) {
+            test_depth = Some(depth);
         }
-        current = parent.parent();
+        // Inside a test item, every descendant is test code already.
+        if test_depth.is_none() {
+            mark_test_items(&node, source, &mut test_items);
+        }
     }
-    false
 }
 
-fn has_attribute(node: &tree_sitter::Node, source: &str, attr_name: &str) -> bool {
-    // Walk siblings before this node looking for attribute_item nodes
-    let mut sibling = node.prev_sibling();
-    while let Some(s) = sibling {
-        if s.kind() == "attribute_item" || s.kind() == "inner_attribute_item" {
-            let text = &source[s.byte_range()];
-            if text.contains(attr_name) {
-                return true;
+/// Add to `out` the id of each child of `parent` that makes its subtree test
+/// code: a `mod_item` with `cfg(test)` in the run of attributes directly
+/// before it, or a `function_item` with `test` in that run (so
+/// `#[tokio::test]` counts, and so does `#[cfg(not(test))]`). Any other
+/// sibling in between, a comment included, ends the run.
+fn mark_test_items(
+    parent: &tree_sitter::Node,
+    source: &str,
+    out: &mut std::collections::HashSet<usize>,
+) {
+    let mut cursor = parent.walk();
+    if !cursor.goto_first_child() {
+        return;
+    }
+    let (mut cfg_test, mut test) = (false, false);
+    loop {
+        let child = cursor.node();
+        match child.kind() {
+            "attribute_item" | "inner_attribute_item" => {
+                let text = &source[child.byte_range()];
+                cfg_test |= text.contains("cfg(test)");
+                test |= text.contains("test");
             }
-        } else {
-            // Stop looking once we hit a non-attribute node
+            kind => {
+                if (kind == "mod_item" && cfg_test) || (kind == "function_item" && test) {
+                    out.insert(child.id());
+                }
+                (cfg_test, test) = (false, false);
+            }
+        }
+        if !cursor.goto_next_sibling() {
             break;
         }
-        sibling = s.prev_sibling();
     }
-    false
 }
 
-fn scan_insecure_rust(node: &tree_sitter::Node, source: &str, findings: &mut Vec<Finding>) {
+fn scan_insecure_rust(
+    node: &tree_sitter::Node,
+    source: &str,
+    in_test: bool,
+    findings: &mut Vec<Finding>,
+) {
     // unsafe blocks
     if node.kind() == "unsafe_block" {
         findings.push(FindingBuilder::new()
@@ -273,7 +312,7 @@ fn scan_insecure_rust(node: &tree_sitter::Node, source: &str, findings: &mut Vec
     // .unwrap() calls — tree-sitter-rust: call_expression with function=field_expression
     // Skip unwrap in test code (#[cfg(test)] modules, #[test] functions)
     if node.kind() == "call_expression"
-        && !is_in_test_context(node, source)
+        && !in_test
         && let Some(func) = node.child_by_field_name("function")
         && func.kind() == "field_expression"
         && let Some(field) = func.child_by_field_name("field")
@@ -2796,6 +2835,123 @@ mod tests {
         let tree = parse(source, Language::Rust).unwrap();
         let findings = analyze_insecure_patterns(&tree, source, Language::Rust);
         assert!(findings.iter().any(|f| f.title.contains("unsafe")));
+    }
+
+    /// #860 pin: the Rust findings on a file mixing production code, test
+    /// modules, test functions, closures and nested items, recorded from the
+    /// per-node ancestor walk before the scan carried test context down the
+    /// tree instead. Every line is an unwrap or unsafe the old walk flagged
+    /// (or deliberately did not), including its quirks: any attribute text
+    /// containing `test` marks a function (`#[tokio::test]`, and also
+    /// `#[cfg(not(test))]`), a comment between the attribute and the item
+    /// breaks the attribute run, and an attribute on a `mod` counts only
+    /// when it says `cfg(test)`.
+    #[test]
+    fn rust_test_context_findings_are_pinned() {
+        let source = r#"
+use std::collections::HashMap;
+
+fn prod(map: &HashMap<u32, u32>) -> u32 {
+    let f = |k: u32| map.get(&k).copied().unwrap();
+    let g = || (0..3).map(|i| Some(i).unwrap()).sum::<u32>();
+    f(1) + g()
+}
+
+#[test]
+fn plain_test() {
+    let h = |x: Option<u32>| x.unwrap();
+    h(Some(1));
+    Some(2).unwrap();
+}
+
+#[tokio::test]
+async fn async_test() {
+    Some(3).unwrap();
+}
+
+#[cfg(not(test))]
+fn not_test_but_named_so() {
+    Some(4).unwrap();
+}
+
+#[test]
+// a comment breaks the attribute run
+fn commented_test() {
+    Some(5).unwrap();
+}
+
+#[test]
+mod test_attr_on_mod_does_not_count {
+    fn inner() {
+        Some(6).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper() -> u32 {
+        Some(7).unwrap()
+    }
+
+    mod nested {
+        fn deeper() {
+            let c = || Some(8).unwrap();
+            c();
+        }
+    }
+
+    #[test]
+    fn uses_unsafe() {
+        unsafe { std::ptr::null::<u32>().read() };
+        Some(9).unwrap();
+    }
+}
+
+#[derive(Debug)]
+#[allow(dead_code)]
+#[test]
+fn stacked_attributes() {
+    Some(10).unwrap();
+}
+
+impl Thing {
+    fn method(&self) -> u32 {
+        self.0.lock().unwrap().len() as u32
+    }
+
+    #[test]
+    fn method_test() {
+        Some(11).unwrap();
+    }
+}
+
+fn after_tests() {
+    let nested = Some(Some(12)).unwrap().unwrap();
+    unsafe { core::hint::unreachable_unchecked() }
+}
+"#;
+        let tree = parse(source, Language::Rust).unwrap();
+        let findings = analyze_insecure_patterns(&tree, source, Language::Rust);
+        let got: Vec<(u32, &str)> = findings
+            .iter()
+            .map(|f| (f.line_start, f.rule_id.as_deref().unwrap_or("")))
+            .collect();
+        const UNWRAP: &str = "local-ast:rust/unwrap-in-non-test";
+        const UNSAFE: &str = "local-ast:rust/unsafe-block";
+        let expected: Vec<(u32, &str)> = vec![
+            (5, UNWRAP),  // closure in production code
+            (6, UNWRAP),  // closure inside a closure argument
+            (30, UNWRAP), // comment between #[test] and the fn
+            (36, UNWRAP), // #[test] on a mod is not cfg(test)
+            (57, UNSAFE), // unsafe is flagged even in tests
+            (71, UNWRAP), // impl method in production code
+            (81, UNWRAP), // two unwraps on one line, after the test mod
+            (81, UNWRAP),
+            (82, UNSAFE),
+        ];
+        assert_eq!(got, expected);
     }
 
     // -- Python-specific patterns (complement ruff, don't duplicate) --
