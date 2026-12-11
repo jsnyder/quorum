@@ -32,6 +32,9 @@ pub const SANDBOX_TAGS: &[&str] = &[
     "review_context",
     // #800: every changed file's hunks, in every call under --diff-file.
     "whole_diff",
+    // #815: the PR's title and description, in every call when the run
+    // knows its PR.
+    "pr_description",
 ];
 
 /// Replace each closing tag for a known sandbox tag with a defanged form

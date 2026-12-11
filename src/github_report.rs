@@ -1273,6 +1273,39 @@ pub async fn has_push_access(
     ))
 }
 
+/// The PR's title and description (#815), for `review --github-pr`: sent
+/// to every model call. A PR with no description has a `null` body, which
+/// is an empty one; a response without a title string is an error.
+pub async fn fetch_pr_title_body(
+    client: &reqwest::Client,
+    owner: &str,
+    repo: &str,
+    pr_number: u64,
+    token: &str,
+    api_base_url: Option<&str>,
+) -> Result<(String, String), GitHubReportError> {
+    let base = api_base_url.unwrap_or(GITHUB_API_BASE);
+    let url = format!("{}/repos/{}/{}/pulls/{}", base, owner, repo, pr_number);
+    let headers = github_client_headers(token)?;
+    let resp = client.get(&url).headers(headers).send().await?;
+    if !resp.status().is_success() {
+        return Err(GitHubReportError::Api {
+            status: resp.status().as_u16(),
+            message: resp.text().await.unwrap_or_default(),
+        });
+    }
+    let body: serde_json::Value = resp.json().await?;
+    let title = body["title"]
+        .as_str()
+        .ok_or_else(|| GitHubReportError::Api {
+            status: 200,
+            message: "PR response missing title".into(),
+        })?
+        .to_owned();
+    let text = body["body"].as_str().unwrap_or_default().to_owned();
+    Ok((title, text))
+}
+
 pub async fn fetch_pr_head_sha(
     client: &reqwest::Client,
     owner: &str,

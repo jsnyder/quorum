@@ -664,6 +664,15 @@ pub struct ReviewOpts {
     #[arg(long, requires = "diff_file")]
     pub no_whole_diff: bool,
 
+    /// The pull request's title (first line) and description (the lines
+    /// after it), sent to every model call as the author's unverified
+    /// statement of intent, capped at 6000 characters (#815). For CI and
+    /// eval harnesses; `--github-pr` fetches it instead when this is not
+    /// given. An unreadable or empty file is exit 3. Not affected by
+    /// --no-whole-diff
+    #[arg(long, value_name = "PATH")]
+    pub pr_description_file: Option<PathBuf>,
+
     /// Report functions whose cyclomatic complexity is at or above N
     /// (0, the default, reports none: complexity is a number, not a defect,
     /// and its corpus precision is flat and low; values below 3 flag nearly
@@ -735,7 +744,10 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub judge_model: Option<String>,
 
-    /// Post findings as GitHub PR review comments
+    /// Post findings as GitHub PR review comments. With a model configured,
+    /// the PR's title and description are fetched first and sent to every
+    /// model call (#815; a failed fetch is exit 3), unless
+    /// --pr-description-file supplies them
     #[arg(long)]
     pub github_pr: Option<u64>,
 
