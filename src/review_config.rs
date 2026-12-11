@@ -167,9 +167,15 @@ pub fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
     }
     let read = std::fs::File::open(&path).and_then(|f| {
         use std::io::Read;
-        let mut buf = String::new();
-        f.take(HA_VERSION_MAX_BYTES).read_to_string(&mut buf)?;
-        Ok(buf)
+        let mut buf = Vec::new();
+        // One byte past the cap tells a full file from a longer one.
+        f.take(HA_VERSION_MAX_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > HA_VERSION_MAX_BYTES {
+            return Err(std::io::Error::other(format!(
+                "over {HA_VERSION_MAX_BYTES} bytes"
+            )));
+        }
+        String::from_utf8(buf).map_err(|_| std::io::Error::other("not UTF-8"))
     });
     match read {
         Ok(contents) => {

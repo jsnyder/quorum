@@ -267,3 +267,16 @@ fn a_ha_version_file_above_the_repository_is_not_read() {
         assert!(values(s, "version").is_empty(), "{s:?}");
     }
 }
+
+/// A file longer than the cap is refused, not truncated into a version: a
+/// valid version followed by padding past 64 bytes is not a version file.
+#[test]
+fn an_ha_version_file_over_the_cap_is_a_tool_error() {
+    let padded = format!("2026.12{}x\n", " ".repeat(70));
+    let (proj, file) = ha_repo("", Some(&padded));
+    let (out, searches) = review_with_context7(proj.path(), &file);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("over 64 bytes"), "{stderr}");
+    assert!(searches.is_empty(), "searched before failing");
+}
