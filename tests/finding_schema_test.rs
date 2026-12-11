@@ -36,6 +36,7 @@ fn finding_with_new_fields_roundtrips() {
         prompt_family: None,
         skill_run_id: None,
         clamped_from_severity: None,
+        folded: vec![],
     };
 
     let json = serde_json::to_string(&finding).unwrap();
@@ -101,6 +102,7 @@ fn new_fields_omitted_from_json_when_none() {
         prompt_family: None,
         skill_run_id: None,
         clamped_from_severity: None,
+        folded: vec![],
     };
 
     let json = serde_json::to_string(&finding).unwrap();
@@ -150,6 +152,7 @@ fn category_serializes_as_kebab_case_in_finding() {
         prompt_family: None,
         skill_run_id: None,
         clamped_from_severity: None,
+        folded: vec![],
     };
 
     let json = serde_json::to_string(&finding).unwrap();

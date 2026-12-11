@@ -52,6 +52,7 @@ fn lib_exports_are_reachable_from_integration_tests() {
         prompt_family: None,
         skill_run_id: None,
         clamped_from_severity: None,
+        folded: vec![],
     };
 
     // calibrate(...) must be callable with no precedents — exercises the

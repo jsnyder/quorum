@@ -9,9 +9,12 @@ mod support;
 fn model_reported_confidence_is_merged_and_emitted() {
     let tmp = tempfile::tempdir().unwrap();
     let subject = tmp.path().join("subject.rs");
+    // `expect` with a real message on the cited line, not `.unwrap()`: since
+    // #829 an axis finding on a line the local-AST unwrap rule flags is
+    // folded into the rule finding, and this test is about the axis merge.
     std::fs::write(
         &subject,
-        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n",
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();

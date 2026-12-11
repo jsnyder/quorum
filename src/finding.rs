@@ -215,6 +215,12 @@ pub struct Finding {
     pub skill_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clamped_from_severity: Option<Severity>,
+    /// Axis findings folded into this rule finding because they describe
+    /// the same defect on its lines (#829), as they were before the fold.
+    /// Kept whole so their producer stays structured: the review record
+    /// writes each one's attribution, so a verdict still reaches the axis.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folded: Vec<Finding>,
 }
 
 impl Finding {
@@ -360,6 +366,7 @@ impl FindingBuilder {
                 prompt_family: None,
                 skill_run_id: None,
                 clamped_from_severity: None,
+                folded: vec![],
             },
         }
     }
@@ -674,6 +681,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         let json = serde_json::to_value(&f).unwrap();
         assert_eq!(json["title"], "Unvalidated input");
@@ -722,6 +730,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         let json_str = serde_json::to_string(&original).unwrap();
         let deserialized: Finding = serde_json::from_str(&json_str).unwrap();
@@ -763,6 +772,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         let json = serde_json::to_value(&f).unwrap();
         assert!(json["calibrator_action"].is_null());
@@ -806,6 +816,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         assert!(f.is_valid());
     }
@@ -845,6 +856,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         assert!(f.is_valid());
     }
@@ -884,6 +896,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         assert!(!f.is_valid());
     }
@@ -923,6 +936,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         assert!(!f.is_valid());
     }
@@ -1766,6 +1780,7 @@ impl LlmFinding {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         }
     }
 }

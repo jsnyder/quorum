@@ -632,13 +632,16 @@ fn same_defect_on_same_lines(a: &Finding, b: &Finding) -> bool {
 /// a description trailer naming the axis, the trailer carrying the axis's
 /// description, and the axis's suggested fix when the rule has none.
 ///
-/// A rule finding stamped outside the diff (`in_diff == Some(false)`) is
-/// never a target: settling may keep an axis finding there (a model finding
-/// inside a changed function is shown) but always hides a rule finding, so
-/// folding one into the other could hide what would have been shown.
+/// The folded axis finding is kept whole in the rule finding's `folded`,
+/// so its producer stays structured for the review record.
 ///
-/// Run before the file is settled, so suppression and out-of-diff hiding
-/// see the merged finding. Both inputs were calibrated on their own paths.
+/// Called at the end of `settle_file_findings`, after each finding has been
+/// hidden outside the diff and suppressed on its own terms: a suppression
+/// naming only the rule or only the axis must not reach the other. A rule
+/// finding stamped outside the diff (`in_diff == Some(false)`, still shown
+/// under `--show-out-of-diff`) is never a target, consistent with hiding,
+/// which rescues a model finding in a changed function but never a rule
+/// finding. Both inputs were calibrated on their own paths.
 pub fn fold_axes_into_rule_findings(
     findings: &mut Vec<Finding>,
     axis_findings: Vec<Finding>,
@@ -706,9 +709,9 @@ fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
         rule.confidence = Some(noisy_or(&known) as f32);
     }
 
-    for ev in axis.evidence {
-        if !rule.evidence.contains(&ev) {
-            rule.evidence.push(ev);
+    for ev in &axis.evidence {
+        if !rule.evidence.contains(ev) {
+            rule.evidence.push(ev.clone());
         }
     }
     let agreement = sanitize_output(&format!("Also flagged by the {axis_name} axis"));
@@ -730,8 +733,11 @@ fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
     rule.description.push_str(&sanitize_output(&trailer));
 
     if rule.suggested_fix.is_none() {
-        rule.suggested_fix = axis.suggested_fix;
+        rule.suggested_fix.clone_from(&axis.suggested_fix);
     }
+
+    // The axis finding itself, whole: its producer stays structured.
+    rule.folded.push(axis);
 }
 
 // ---------------------------------------------------------------------------
