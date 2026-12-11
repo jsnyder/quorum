@@ -177,6 +177,58 @@ pub struct FileReviewResult {
     pub enrichment_metrics: crate::context_enrichment::EnrichmentMetrics,
     /// Per-file judge telemetry counters. Aggregated into TelemetryEntry by main.rs.
     pub judge_metrics: JudgeMetrics,
+    /// #809: one `path: model M failed (kind)` per single-prompt model call
+    /// that failed or did not parse. Non-empty only on the partial result
+    /// of a [`ModelCallsFailed`], recovered with [`keep_partial`]; the CLI
+    /// records these in `_meta.incomplete.files_failed` and exits 3.
+    pub failed_model_calls: Vec<String>,
+}
+
+/// #809: a single-prompt or ensemble model call failed or its answer did
+/// not parse. Returned as the error of [`review_file`], so a caller that
+/// does nothing special (the daemon's `/review`, the MCP tool) fails the
+/// review with the reason, and only a caller that reports the failure can
+/// use the completed part ([`keep_partial`]). A warning that let the review
+/// return `Ok` is how a run whose model calls all failed exited 0.
+pub struct ModelCallsFailed {
+    /// The file's review without the failed calls: the AST findings and
+    /// every model that answered. `failed_model_calls` names the others.
+    pub partial: Box<FileReviewResult>,
+    /// `model (kind): provider message`, redacted and capped, per failure.
+    details: Vec<String>,
+    attempted: usize,
+}
+
+impl std::fmt::Display for ModelCallsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} of {} model call(s) failed on {}: {}",
+            self.details.len(),
+            self.attempted,
+            redact::for_log(&self.partial.file_path, 1024),
+            self.details.join("; ")
+        )
+    }
+}
+
+impl std::fmt::Debug for ModelCallsFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelCallsFailed")
+            .field("file", &self.partial.file_path)
+            .field("details", &self.details)
+            .field("attempted", &self.attempted)
+            .finish()
+    }
+}
+
+impl std::error::Error for ModelCallsFailed {}
+
+/// The completed part of a review whose model calls failed (#809), with the
+/// failures in `failed_model_calls`; any other error passes through. For a
+/// caller that reports those failures and exits 3, as the CLI does.
+pub fn keep_partial(review: anyhow::Result<FileReviewResult>) -> anyhow::Result<FileReviewResult> {
+    review.or_else(|e| e.downcast::<ModelCallsFailed>().map(|f| *f.partial))
 }
 
 /// Per-file judge result counters, propagated from pipeline to TelemetryEntry.
@@ -770,6 +822,9 @@ pub async fn review_file(
     // Populated inside the LLM branch when a context_injector is wired.
     // Declared here so the final FileReviewResult construction can see it.
     let mut context_telemetry: Option<crate::review_log::ContextTelemetry> = None;
+    // #809: model calls that failed or did not parse, and how many were made.
+    let mut failed_calls: Vec<FailedModelCall> = Vec::new();
+    let mut attempted_calls = 0usize;
 
     // Use pre-built shared index if available (parallel mode), otherwise build locally
     let shared_index = pipeline_config.feedback_index.clone();
@@ -1071,16 +1126,23 @@ pub async fn review_file(
                             }
                             Err(e) => {
                                 tracing::warn!(phase = "llm_call", model = %model, error = %e, "failed to parse response");
-                                eprintln!("Warning: Failed to parse {} response: {}", model, e);
+                                failed_calls.push(model_call_failed(
+                                    &file_str,
+                                    model,
+                                    "unparseable".to_owned(),
+                                    redact::for_log(&format!("{e:#}"), 300),
+                                ));
                             }
                         }
                     }
                     Err(e) => {
                         tracing::warn!(phase = "llm_call", model = %model, duration_ms = t0.elapsed().as_millis() as u64, error = %e, "review call failed");
-                        eprintln!("Warning: {} review failed: {}", model, e);
+                        let (kind, detail) = quorum::skill_executor::describe_call_failure(&e);
+                        failed_calls.push(model_call_failed(&file_str, model, kind, detail));
                     }
                 }
             }
+            attempted_calls = pipeline_config.models.len();
         } // end if models not empty
     }
 
@@ -1136,7 +1198,7 @@ pub async fn review_file(
         f.compute_confidence();
     }
 
-    Ok(FileReviewResult {
+    let result = FileReviewResult {
         file_path: file_str,
         findings: final_findings,
         usage: total_usage,
@@ -1145,7 +1207,39 @@ pub async fn review_file(
         context_telemetry,
         enrichment_metrics,
         judge_metrics,
-    })
+        failed_model_calls: failed_calls.iter().map(|c| c.label.clone()).collect(),
+    };
+    if failed_calls.is_empty() {
+        Ok(result)
+    } else {
+        Err(ModelCallsFailed {
+            partial: Box::new(result),
+            details: failed_calls.into_iter().map(|c| c.detail).collect(),
+            attempted: attempted_calls,
+        }
+        .into())
+    }
+}
+
+/// One failed single-prompt model call (#809).
+struct FailedModelCall {
+    /// `path: model M failed (kind)`, for `_meta.incomplete` and the PR
+    /// review. Carries no provider message, as a failed cell's label does not.
+    label: String,
+    /// `model (kind): provider message`, for an error reply.
+    detail: String,
+}
+
+/// Record a failed model call and print its one stderr line (#761's
+/// contract for a cell): the kind, and the provider's message, already
+/// redacted and capped by `redact::for_log`.
+fn model_call_failed(file: &str, model: &str, kind: String, detail: String) -> FailedModelCall {
+    let file = redact::for_log(file, 1024);
+    eprintln!("Error: {model} review failed on {file} ({kind}): {detail}");
+    FailedModelCall {
+        label: format!("{file}: model {model} failed ({kind})"),
+        detail: format!("{model} ({kind}): {detail}"),
+    }
 }
 
 /// Feedback calibration for one file's findings: pipeline findings in
@@ -2881,23 +2975,52 @@ mod tests {
         assert!(result.findings.is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn pipeline_llm_failure_degrades_gracefully() {
+    /// The review with `llm` as its one model, as `review_file` returns it.
+    async fn review_with(llm: &dyn LlmReviewer) -> anyhow::Result<FileReviewResult> {
         let source = "fn safe() -> i32 { 42 }";
-        let llm = FakeReviewer::failing("network error");
-        let result =
-            parse_and_review(source, Language::Rust, Some(&llm), vec!["gpt-5.4".into()]).await;
-        // LLM failure should not crash; local results still work
-        assert!(result.findings.is_empty());
+        let tree = parser::parse(source, Language::Rust).unwrap();
+        let config = PipelineConfig {
+            models: vec!["gpt-5.4".into()],
+            ..Default::default()
+        };
+        let ast_ctx = AstContext {
+            tree: &tree,
+            language: Language::Rust,
+        };
+        review_file(
+            Path::new("test.rs"),
+            source,
+            Some(ast_ctx),
+            Some(llm),
+            &config,
+        )
+        .await
+    }
+
+    /// #809: a failed model call used to "degrade gracefully" to an `Ok`
+    /// review with fewer findings, so the run could exit 0. It fails the
+    /// review now, naming the kind; the local part is still recoverable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn pipeline_llm_failure_fails_the_review() {
+        let err = review_with(&FakeReviewer::failing("network error"))
+            .await
+            .err()
+            .expect("a failed call is an error");
+        assert!(err.is::<ModelCallsFailed>(), "{err}");
+        let partial = keep_partial(Err(err)).unwrap();
+        assert_eq!(
+            partial.failed_model_calls,
+            vec!["test.rs: model gpt-5.4 failed (other)".to_owned()]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn pipeline_llm_malformed_response_degrades_gracefully() {
-        let source = "fn safe() -> i32 { 42 }";
-        let llm = FakeReviewer::always("not valid json");
-        let result =
-            parse_and_review(source, Language::Rust, Some(&llm), vec!["gpt-5.4".into()]).await;
-        assert!(result.findings.is_empty());
+    async fn pipeline_llm_malformed_response_fails_the_review() {
+        let err = review_with(&FakeReviewer::always("not valid json"))
+            .await
+            .err()
+            .expect("an unparseable answer is an error");
+        assert!(err.to_string().contains("gpt-5.4 (unparseable)"), "{err}");
     }
 
     // -- Multi-model ensemble --
@@ -2927,6 +3050,65 @@ mod tests {
             1,
             "Duplicate findings should be merged"
         );
+    }
+
+    /// #809: one ensemble model fails, the other answers. The review is an
+    /// error naming the failed model, and `keep_partial` recovers the
+    /// answering model's finding with the failure recorded on the result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_failed_ensemble_model_fails_the_review_but_keeps_the_rest() {
+        struct HalfFailing;
+        impl LlmReviewer for HalfFailing {
+            fn review(
+                &self,
+                _: &str,
+                model: &str,
+                _: &str,
+            ) -> anyhow::Result<crate::llm_client::LlmResponse> {
+                if model == "bad" {
+                    anyhow::bail!("connection reset");
+                }
+                Ok(crate::llm_client::LlmResponse {
+                    content: r#"[{"title":"Style issue","description":"Consider naming","severity":"info","category":"style","line_start":1,"line_end":1}]"#.into(),
+                    usage: None,
+                })
+            }
+        }
+        let source = "fn x() -> i32 { 42 }";
+        let tree = parser::parse(source, Language::Rust).unwrap();
+        let config = PipelineConfig {
+            models: vec!["good".into(), "bad".into()],
+            ..Default::default()
+        };
+        let ast_ctx = AstContext {
+            tree: &tree,
+            language: Language::Rust,
+        };
+        let err = review_file(
+            Path::new("test.rs"),
+            source,
+            Some(ast_ctx),
+            Some(&HalfFailing),
+            &config,
+        )
+        .await
+        .err()
+        .expect("a failed model call fails the review");
+        let shown = err.to_string();
+        assert!(shown.contains("1 of 2 model call(s) failed"), "{shown}");
+        assert!(shown.contains("bad (other): connection reset"), "{shown}");
+
+        let partial = keep_partial(Err(err)).expect("the completed part is kept");
+        assert_eq!(
+            partial.failed_model_calls,
+            vec!["test.rs: model bad failed (other)".to_owned()]
+        );
+        assert!(
+            partial.findings.iter().any(|f| f.title == "Style issue"),
+            "the answering model's finding is kept"
+        );
+        // Any other error passes through untouched.
+        assert!(keep_partial(Err(anyhow::anyhow!("disk full"))).is_err());
     }
 
     // -- Secret redaction --

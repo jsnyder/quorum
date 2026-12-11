@@ -47,7 +47,7 @@ pub enum RuleFileError {
     /// A document is not a valid ast-grep rule.
     Rule(String),
     /// A document's `metadata` block is invalid (unknown precision or judge
-    /// value, wrong type). Only reported when metadata is strict.
+    /// value, wrong type). Always an error, whatever the root (#820).
     Metadata(serde_yaml::Error),
 }
 
@@ -68,19 +68,20 @@ pub enum RuleFileError {
 /// read from the same document through a second document stream over the
 /// same text, advanced in lockstep, so pairing is by position, never by key.
 ///
-/// An absent metadata block is `RuleMetadata::default()`. With `strict`
-/// (the user rules root, #758) an invalid block is an error; otherwise that
-/// rule gets the defaults, with a `tracing::warn`.
+/// An absent metadata block, or an absent key in it, is the default. An
+/// invalid block (an unknown `precision` or `judge` value, a non-bool
+/// `skip_test_files`) is an error in every root (#820): defaulting it ran
+/// the rule without the judge requirement or tier it asked for, and before
+/// #820 that hid `judge: suppress_if_matched` in a bundled rule.
 ///
 /// # Errors
 ///
 /// [`RuleFileError::Rule`] for the first document that is not a valid rule
 /// (the whole file is rejected, as `from_yaml_string` does), and
-/// [`RuleFileError::Metadata`] for an invalid block when `strict`.
+/// [`RuleFileError::Metadata`] for the first invalid metadata block.
 pub fn parse_rule_documents(
     yaml: &str,
     globals: &GlobalRules,
-    strict: bool,
 ) -> Result<Vec<(RuleConfig<SupportLang>, RuleMetadata)>, RuleFileError> {
     use serde::Deserialize;
     let rule_err = |e: &dyn std::fmt::Display| RuleFileError::Rule(e.to_string());
@@ -89,14 +90,10 @@ pub fn parse_rule_documents(
     let metadata_docs = serde_yaml::Deserializer::from_str(yaml);
     for (rule_doc, metadata_doc) in rule_docs.zip(metadata_docs) {
         let rule = RuleConfig::deserialize(rule_doc, globals).map_err(|e| rule_err(&e))?;
-        let metadata = match MetadataBlock::deserialize(metadata_doc) {
-            Ok(block) => block.metadata.unwrap_or_default(),
-            Err(e) if strict => return Err(RuleFileError::Metadata(e)),
-            Err(e) => {
-                tracing::warn!(error = %e, "ast-grep: failed to parse rule metadata block");
-                RuleMetadata::default()
-            }
-        };
+        let metadata = MetadataBlock::deserialize(metadata_doc)
+            .map_err(RuleFileError::Metadata)?
+            .metadata
+            .unwrap_or_default();
         out.push((rule, metadata));
     }
     Ok(out)
@@ -185,6 +182,7 @@ pub fn ext_to_language(ext: &str) -> Option<SupportLang> {
         "yaml" | "yml" => Some(SupportLang::Yaml),
         "sh" | "bash" | "zsh" => Some(SupportLang::Bash),
         "tf" => Some(SupportLang::Hcl),
+        "go" => Some(SupportLang::Go),
         _ => None,
     }
 }
@@ -268,7 +266,7 @@ impl RuleAccumulator {
         // on #779): under the user root an invalid metadata block is an
         // error; defaulting it loaded the rule without the judge requirement
         // it asked for.
-        match parse_rule_documents(yaml, &self.globals, is_user_root) {
+        match parse_rule_documents(yaml, &self.globals) {
             Ok(parsed) => {
                 for (rule, meta) in parsed {
                     // #145: dedupe by rule id across bundled+user trees.
@@ -346,6 +344,10 @@ impl RuleAccumulator {
 /// stderr).
 ///
 /// # Errors
+///
+/// In every root, a rule whose metadata block is invalid (an unknown
+/// `precision` or `judge` value, a non-bool `skip_test_files`) is an error
+/// naming the file and the value (#820).
 ///
 /// The user rules root is strict (#758): it is the user's configuration, so
 /// anything under it that would be skipped is an error naming the path. That
@@ -566,6 +568,7 @@ fn compatible_languages(ext: &str) -> Vec<SupportLang> {
         "yaml" | "yml" => vec![SupportLang::Yaml],
         "sh" | "bash" | "zsh" => vec![SupportLang::Bash],
         "tf" => vec![SupportLang::Hcl],
+        "go" => vec![SupportLang::Go],
         _ => vec![],
     }
 }
@@ -581,6 +584,7 @@ fn lang_name(lang: &SupportLang) -> &'static str {
         SupportLang::Bash => "bash",
         SupportLang::Yaml => "yaml",
         SupportLang::Hcl => "hcl",
+        SupportLang::Go => "go",
         _ => "unknown",
     }
 }
@@ -704,7 +708,7 @@ mod tests {
 
     /// The metadata of the single rule in `yaml`, parsed strictly.
     fn metadata_of(yaml: &str) -> RuleMetadata {
-        let Ok(mut docs) = parse_rule_documents(yaml, &GlobalRules::default(), true) else {
+        let Ok(mut docs) = parse_rule_documents(yaml, &GlobalRules::default()) else {
             panic!("the rule and its metadata must parse");
         };
         assert_eq!(docs.len(), 1);
@@ -906,9 +910,17 @@ rule:
         assert_eq!(ext_to_language("tf"), Some(SupportLang::Hcl));
     }
 
+    /// #694: `.go` had no mapping, so all 18 bundled Go rules loaded and never
+    /// ran.
+    #[test]
+    fn ext_to_language_go() {
+        assert_eq!(ext_to_language("go"), Some(SupportLang::Go));
+        assert_eq!(compatible_languages("go"), vec![SupportLang::Go]);
+        assert_eq!(lang_name(&SupportLang::Go), "go");
+    }
+
     #[test]
     fn ext_to_language_unsupported() {
-        assert_eq!(ext_to_language("go"), None);
         assert_eq!(ext_to_language("c"), None);
         assert_eq!(ext_to_language(""), None);
     }
@@ -942,7 +954,7 @@ rule:
                 // Lenient, as the loader reads bundled rules: one bundled rule
                 // (`unwrap-after-infallible`, `judge: suppress_if_matched`)
                 // has a metadata block that only parses leniently.
-                let Ok(docs) = parse_rule_documents(&yaml, &GlobalRules::default(), false) else {
+                let Ok(docs) = parse_rule_documents(&yaml, &GlobalRules::default()) else {
                     panic!("bundled rule {} must parse", file.display());
                 };
                 for (rule, _) in docs {
@@ -1113,18 +1125,99 @@ rule:
         );
     }
 
-    /// Valid user metadata is applied; absent metadata keeps the defaults;
-    /// outside the user root an invalid block still defaults, as before.
+    /// #820: outside the user root an invalid metadata block used to be
+    /// defaulted (judge skip), which hid `judge: suppress_if_matched` in a
+    /// bundled rule. A project rule with an unknown `judge` or `precision`
+    /// value is now a load error naming the file and the value.
     #[test]
-    fn rule_metadata_is_applied_defaulted_or_lenient_by_root() {
+    fn load_rules_refuses_project_rule_with_unknown_metadata_value() {
+        for (file, block, value) in [
+            (
+                "odd-judge.yml",
+                "metadata:\n  judge: suppress_if_matched\n",
+                "suppress_if_matched",
+            ),
+            (
+                "odd-tier.yml",
+                "metadata:\n  precision: sometimes\n",
+                "sometimes",
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let project_ts = project.path().join("rules").join("typescript");
+            std::fs::create_dir_all(&project_ts).unwrap();
+            std::fs::write(project_ts.join(file), ts_rule("project-odd", block)).unwrap();
+            let Err(e) = load_rules(project.path(), None) else {
+                panic!("{file}: an unknown metadata value must fail the load");
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(file), "must name the file: {msg}");
+            assert!(msg.contains(value), "must name the value: {msg}");
+        }
+    }
+
+    /// #820: every bundled rule's metadata parses strictly, and every key in
+    /// it is one `RuleMetadata` reads, so nothing a bundled rule declares is
+    /// silently defaulted (serde ignores an unknown key).
+    #[test]
+    fn every_bundled_rule_metadata_parses_with_no_defaulting() {
+        use serde::Deserialize;
+        const KNOWN: &[&str] = &["precision", "judge", "skip_test_files"];
+        let rules_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rules");
+        let mut with_metadata = 0;
+        for lang in std::fs::read_dir(&rules_dir).unwrap() {
+            let lang = lang.unwrap().path();
+            if !lang.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&lang).unwrap() {
+                let path = entry.unwrap().path();
+                if !matches!(
+                    path.extension().and_then(|e| e.to_str()),
+                    Some("yml" | "yaml")
+                ) {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                if let Err(RuleFileError::Metadata(e)) =
+                    parse_rule_documents(&text, &GlobalRules::default())
+                {
+                    panic!("{}: invalid metadata: {e}", path.display());
+                }
+                for doc in serde_yaml::Deserializer::from_str(&text) {
+                    let v = serde_yaml::Value::deserialize(doc).unwrap();
+                    let Some(meta) = v.get("metadata") else {
+                        continue;
+                    };
+                    with_metadata += 1;
+                    // Independent of the loader: the block itself deserializes.
+                    if let Err(e) = serde_yaml::from_value::<RuleMetadata>(meta.clone()) {
+                        panic!("{}: invalid metadata: {e}", path.display());
+                    }
+                    let Some(map) = meta.as_mapping() else {
+                        panic!("{}: metadata is not a mapping", path.display());
+                    };
+                    for key in map.keys() {
+                        let key = key.as_str().unwrap_or_default();
+                        assert!(
+                            KNOWN.contains(&key),
+                            "{}: metadata key `{key}` is not read by RuleMetadata",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            with_metadata >= 16,
+            "only {with_metadata} bundled rules carry metadata"
+        );
+    }
+
+    /// Valid user metadata is applied; absent metadata keeps the defaults.
+    #[test]
+    fn rule_metadata_is_applied_or_defaulted_when_absent() {
         let project = tempfile::tempdir().unwrap();
-        let project_ts = project.path().join("rules").join("typescript");
-        std::fs::create_dir_all(&project_ts).unwrap();
-        std::fs::write(
-            project_ts.join("lenient.yml"),
-            ts_rule("project-odd", "metadata:\n  judge: sometimes\n"),
-        )
-        .unwrap();
         let home = tempfile::tempdir().unwrap();
         let user_ts = home.path().join("rules").join("typescript");
         std::fs::create_dir_all(&user_ts).unwrap();
@@ -1147,8 +1240,6 @@ rule:
         let plain = &meta["ast-grep:typescript/user-plain"];
         assert_eq!(plain.judge, JudgeRequirement::Skip);
         assert_eq!(plain.precision, PrecisionTier::High);
-        let project_odd = &meta["ast-grep:typescript/project-odd"];
-        assert_eq!(project_odd.judge, JudgeRequirement::Skip);
     }
 
     /// Codex on #779: rules are built by ast-grep's own deserializer, so its
@@ -1702,11 +1793,10 @@ rule:
             if !lang_dir.is_dir() {
                 continue;
             }
-            let test_dir = lang_dir.join("tests");
-            if !test_dir.is_dir() {
-                continue;
-            }
             let lang_name = lang_dir.file_name().unwrap().to_str().unwrap();
+            // #694: an unknown directory used to `continue`, which skipped all
+            // of Go's fixtures while its rules never ran. A new language must
+            // be mapped here (and in `ext_to_language`) to pass.
             let ext = match lang_name {
                 "typescript" => "ts",
                 "javascript" => "js",
@@ -1715,8 +1805,16 @@ rule:
                 "yaml" => "yaml",
                 "bash" => "sh",
                 "hcl" => "tf",
-                _ => continue,
+                "go" => "go",
+                other => panic!(
+                    "rules/{other} has no file extension mapped in this test, so its \
+                     fixtures would never run; add it here and in ext_to_language"
+                ),
             };
+            let test_dir = lang_dir.join("tests");
+            if !test_dir.is_dir() {
+                continue;
+            }
 
             for fixture in std::fs::read_dir(&test_dir).unwrap() {
                 let fixture_path = fixture.unwrap().path();
@@ -1756,6 +1854,32 @@ rule:
             }
         }
         assert!(tested > 0, "should have tested at least one fixture");
+    }
+
+    /// #694 from the other side: a bundled rule whose language no reviewed
+    /// extension maps to loads and never runs. Every language with a bundled
+    /// rule must be in `compatible_languages` for some extension.
+    #[test]
+    fn every_bundled_rule_language_is_reachable_from_an_extension() {
+        const EXTS: &[&str] = &[
+            "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "yaml", "yml", "sh", "bash", "zsh",
+            "tf", "go",
+        ];
+        let empty_project = tempfile::tempdir().unwrap();
+        let (rules, _) = load_rules(empty_project.path(), None).unwrap();
+        let unreachable: Vec<String> = rules
+            .iter()
+            .filter(|r| {
+                !EXTS
+                    .iter()
+                    .any(|e| compatible_languages(e).contains(&r.language))
+            })
+            .map(|r| format!("{:?}/{}", r.language, r.id))
+            .collect();
+        assert!(
+            unreachable.is_empty(),
+            "bundled rules no extension reaches: {unreachable:?}"
+        );
     }
 
     /// The parity test above only proves a fixture fires its rule *somewhere*,
