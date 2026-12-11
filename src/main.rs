@@ -2071,25 +2071,22 @@ fn record_failed_model_calls(
     }
 }
 
-/// Bare findings as a file result, for `settle_file_findings`: a deep
-/// review's (`agent_loop` returns no usage and, until #639, no `in_diff`
-/// stamp) and a daemon review's (#786, stamped by the daemon).
+/// Already finished findings as a file result, for `settle_file_findings`:
+/// a deep review's (grounded, `in_diff`-stamped and calibrated by
+/// `pipeline::finish_integrated_findings`, #838; `agent_loop` returns no
+/// usage) and a daemon review's (#786, stamped by the daemon). `suppressed`
+/// is what calibration removed.
 fn file_result_from_findings(
     findings: Vec<finding::Finding>,
-    file_path: &std::path::Path,
     file_display: &str,
-    diff_ranges: Option<&hydration::DiffRanges>,
+    suppressed: usize,
 ) -> pipeline::FileReviewResult {
-    let mut findings = findings;
-    if let Some(dr) = diff_ranges {
-        pipeline::classify_findings_for_file(&mut findings, file_path, dr);
-    }
     pipeline::FileReviewResult {
         file_path: file_display.to_owned(),
         findings,
         // No usage to record: `agent_loop` does not return any.
         usage: Default::default(),
-        suppressed: 0,
+        suppressed,
         hidden_out_of_diff: Vec::new(),
         context_telemetry: None,
         enrichment_metrics: Default::default(),
@@ -4035,17 +4032,18 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     &agent_cfg,
                 ) {
                     Ok(findings) => {
-                        // #693: the agent's findings are grounded like the
-                        // single-prompt review's. It builds no hydration
-                        // context, so only the file itself counts.
-                        let findings =
-                            pipeline::ground_findings(findings, &source, None, &pipeline_cfg);
-                        let mut result = file_result_from_findings(
+                        // #693, #838: the agent's findings are grounded,
+                        // stamped and calibrated like the axes'. It builds no
+                        // hydration context, so only the file itself counts.
+                        let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
                             findings,
-                            file_path,
+                            &source,
+                            None,
+                            &pipeline_cfg,
                             &file_display,
-                            pipeline_cfg.diff_ranges.as_ref(),
                         );
+                        let mut result =
+                            file_result_from_findings(findings, &file_display, cal_suppressed);
                         let suppressed = settle_file_findings(
                             &mut result,
                             file_path,
@@ -4445,14 +4443,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         &agent_cfg,
                     ) {
                         Ok(findings) => {
-                            let findings =
-                                pipeline::ground_findings(findings, &source, None, &pipeline_cfg);
-                            let mut result = file_result_from_findings(
-                                findings,
-                                &file_path,
-                                &file_display,
-                                pipeline_cfg.diff_ranges.as_ref(),
-                            );
+                            // #693, #838: as on the sequential path.
+                            let (findings, cal_suppressed) =
+                                pipeline::finish_integrated_findings(
+                                    findings,
+                                    &source,
+                                    None,
+                                    &pipeline_cfg,
+                                    &file_display,
+                                );
+                            let mut result =
+                                file_result_from_findings(findings, &file_display, cal_suppressed);
                             let suppressed = settle_file_findings(
                                 &mut result,
                                 &file_path,
@@ -5867,8 +5868,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         // change are hidden here, and the repository's
                         // suppressions applied, in the one settle step.
                         let file_str = file_path.to_string_lossy();
-                        let mut settled =
-                            file_result_from_findings(review.findings, file_path, &file_str, None);
+                        let mut settled = file_result_from_findings(review.findings, &file_str, 0);
                         settle_file_findings(
                             &mut settled,
                             file_path,
