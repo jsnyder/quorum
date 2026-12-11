@@ -321,6 +321,9 @@ pub struct FileHunks {
     /// `--- /dev/null`). Not inferred from `@@ -0,0` hunks: with `-U0`, a
     /// line prepended to an existing file has that header too.
     pub creates_file: bool,
+    /// `Some((shown, dropped))` when the cap cut the hunks: `shown` lines
+    /// kept, `dropped` more not shown (the marker in `text` says so too).
+    pub cut: Option<(usize, usize)>,
 }
 
 /// The hunk lines (`@@` headers and `-`/`+`/` ` body lines) of every
@@ -510,6 +513,7 @@ fn cap_hunks(hunks: &[Vec<String>], creates_file: bool) -> Option<FileHunks> {
     Some(FileHunks {
         text: out,
         creates_file,
+        cut: truncated.then_some((emitted, dropped_lines)),
     })
 }
 
@@ -955,6 +959,7 @@ mod tests {
         FileHunks {
             text: text.to_string(),
             creates_file: false,
+            cut: None,
         }
     }
 
@@ -962,6 +967,7 @@ mod tests {
         FileHunks {
             text: text.to_string(),
             creates_file: true,
+            cut: None,
         }
     }
 
