@@ -2062,7 +2062,8 @@ fn whole_diff_rank(path: &str) -> u8 {
 }
 
 /// The files the whole diff covers (#800): every changed path once, then
-/// every deleted one the diff does not also change, in [`whole_diff_rank`]
+/// every deleted one, and every one changed with no text hunks (a rename,
+/// a mode change, a binary or empty file), the diff does not also change, in [`whole_diff_rank`]
 /// order, path order within a rank. The daemon's note and [`whole_diff`]
 /// both decide from this list, so they cannot disagree.
 pub fn whole_diff_paths(diff: &crate::diff::ParsedDiff) -> Vec<&str> {
@@ -2072,6 +2073,7 @@ pub fn whole_diff_paths(diff: &crate::diff::ParsedDiff) -> Vec<&str> {
     let mut deleted: Vec<&str> = diff
         .deleted
         .iter()
+        .chain(&diff.without_text)
         .map(String::as_str)
         .filter(|d| !paths.contains(d))
         .collect();
@@ -2133,7 +2135,12 @@ pub fn whole_diff(
     let mut not_shown: Vec<(String, String)> = Vec::new();
     for path in whole_diff_paths(diff) {
         if !diff.sections.iter().any(|s| s.path == path) {
-            not_shown.push((path.to_owned(), "deleted in this change".to_owned()));
+            let why = if diff.deleted.iter().any(|d| d == path) {
+                "deleted in this change"
+            } else {
+                "no text hunks (a rename, mode change, binary or empty file)"
+            };
+            not_shown.push((path.to_owned(), why.to_owned()));
             continue;
         }
         let hunks = match whole_diff_hunks(diff, path, &root, exclude) {
@@ -2498,6 +2505,21 @@ mod tests {
             "a deleted file's lines are not sent: {s}"
         );
         assert!(w.not_shown.iter().any(|(p, _)| p == "z.rs"));
+    }
+
+    /// codex on #806: a rename with no edit has no `+++` line, so it was in
+    /// no list, and a text edit plus a rename sent no section at all.
+    #[test]
+    fn whole_diff_names_changes_with_no_text_hunks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "new_a\n").unwrap();
+        let diff = format!(
+            "{}diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs\n",
+            one_line_section("a.rs", "old_a", "new_a")
+        );
+        let w = whole_diff_of(dir.path(), &diff).expect("two files: a.rs and the renamed new.rs");
+        let s = w.section.unwrap();
+        assert!(s.contains("new.rs: no text hunks"), "{s}");
     }
 
     /// CodeRabbit on #806: the cap counted only the hunks; one shown file
