@@ -5,7 +5,11 @@ message: "`.unwrap()` on a value known to be `Some`/`Ok` at construction site. T
 note: "Suppression rule: presence indicates nearby unwrap() findings are likely FP. Issue #382."
 metadata:
   precision: high
-  judge: suppress_if_matched
+  # Was `suppress_if_matched`, not a judge value, which the loader defaulted
+  # to `skip` until #820. `skip` is that same behaviour: a hint-severity
+  # pattern the judge has nothing to decide on. No judge mode suppresses
+  # other findings; nothing consumes this rule as a suppression signal.
+  judge: skip
 rule:
   kind: call_expression
   has:
