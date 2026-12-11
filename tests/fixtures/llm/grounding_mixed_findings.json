@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-grounding",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"findings\": [{\"title\": \"`other` receives an unvalidated value\", \"description\": \"Synthetic: cites a function that is not near the cited line, only in the hydration context.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 1, \"line_end\": 1, \"confidence\": 0.9}, {\"title\": \"`parse_config` drops malformed entries\", \"description\": \"Synthetic: cites a function that does not exist in the file.\", \"severity\": \"medium\", \"category\": \"correctness\", \"line_start\": 5, \"line_end\": 5, \"confidence\": 0.9}, {\"title\": \"`other` adds one without an overflow check\", \"description\": \"Synthetic: cites a function that exists, at its line.\", \"severity\": \"medium\", \"category\": \"correctness\", \"line_start\": 10, \"line_end\": 10, \"confidence\": 0.9}, {\"title\": \"Integer overflow in the accumulator\", \"description\": \"Synthetic: cites lines past the end of the file.\", \"severity\": \"medium\", \"category\": \"correctness\", \"line_start\": 40, \"line_end\": 41, \"confidence\": 0.9}]}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 412,
+    "completion_tokens": 87,
+    "total_tokens": 499
+  }
+}
