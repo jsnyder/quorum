@@ -160,8 +160,9 @@ pub struct SkillExecutorConfig {
     pub max_tokens_per_review: u64,
     pub max_calls_per_review: u64,
     pub audit_writer: Option<Arc<AuditWriter<SkillInvocationRecord>>>,
-    /// The run's whole-diff section (#800), the same for every cell of the
-    /// run; `None` without one.
+    /// The run's section (`pipeline::run_section`: the PR description,
+    /// #815, and the whole diff, #800), the same for every cell of the run;
+    /// `None` without one.
     pub whole_diff: Option<Arc<str>>,
 }
 
@@ -281,8 +282,9 @@ pub struct CellSpec {
     pub focus: Option<FocusMeta>,
     /// Rendered context sections shared by every axis for this file.
     pub context: Option<String>,
-    /// The run's whole-diff section (#800), shown before the context and
-    /// the code: the same bytes in every cell of the run.
+    /// The run's section (the PR description, #815, and the whole diff,
+    /// #800), shown before the context and the code: the same bytes in
+    /// every cell of the run.
     pub whole_diff: Option<Arc<str>>,
 }
 

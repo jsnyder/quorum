@@ -24,6 +24,13 @@ jobs:
       # (PR #804, run 48615168551).
       - name: Generate PR diff
         run: git diff --no-ext-diff --src-prefix=a/ --dst-prefix=b/ ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} > pr.diff
+      # #815: the PR's title (first line) and description, which every model
+      # call gets as the author's unverified statement of intent. Read from
+      # the event payload by jq, never through a `github.event.pull_request`
+      # expression in a script, which would paste contributor-written text
+      # into the shell.
+      - name: Write the PR title and description
+        run: jq -r '.pull_request.title, (.pull_request.body // "")' "$GITHUB_EVENT_PATH" > pr-description.txt
       - name: Run review
         # Generate findings.json for the companion "report" workflow to post as PR
         # comments. This job must SUCCEED regardless of what the review finds:
@@ -52,7 +59,7 @@ jobs:
           # report job an empty file.
           rc=0
           # shellcheck disable=SC2086 # $files is a list of paths, split on purpose
-          quorum review --json --diff-file pr.diff $files > findings.json 2> quorum.err || rc=$?
+          quorum review --json --diff-file pr.diff --pr-description-file pr-description.txt $files > findings.json 2> quorum.err || rc=$?
           cat quorum.err >&2
           if ! jq -e . findings.json > /dev/null 2>&1; then
             echo "::error::quorum review exited $rc without findings JSON: $(tail -n 3 quorum.err | tr '\n' ' ')"

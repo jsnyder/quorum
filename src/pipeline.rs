@@ -293,9 +293,11 @@ pub struct PipelineConfig {
     /// for the hunk text every prompt shows through [`change_view`] (#767).
     /// `None` with `diff_ranges` set (tests) still names the changed lines.
     pub parsed_diff: Option<std::sync::Arc<crate::diff::ParsedDiff>>,
-    /// The run's whole-diff section (#800, [`whole_diff`]): every changed
-    /// file's hunks, built once so every model call carries the same bytes.
-    /// `None` without a diff of two or more files, or with `--no-whole-diff`.
+    /// The run's per-run section ([`run_section`]): the PR's title and
+    /// description when the run knows its PR (#815), then the whole diff
+    /// (#800, [`whole_diff`]): every changed file's hunks. Built once so
+    /// every model call carries the same bytes. `None` with neither: no PR
+    /// known, and no diff of two or more files or `--no-whole-diff`.
     pub whole_diff: Option<std::sync::Arc<str>>,
     /// Maximum number of lines to send to the LLM for review
     pub max_review_lines: usize,
@@ -2234,7 +2236,54 @@ pub fn diff_root(review_path: &Path) -> std::path::PathBuf {
     find_project_root(review_path)
 }
 
-/// `system` followed by the run's whole diff (#800), for the single-prompt
+/// The pull request a run reviews (#815): its title and description, as
+/// the author wrote them, from `--pr-description-file` or fetched by
+/// `--github-pr`. Untrusted; rendered only by [`run_section`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrDescription {
+    pub title: String,
+    pub body: String,
+}
+
+impl PrDescription {
+    /// `--pr-description-file`'s format: the title on the first line, the
+    /// description on the lines after it (what `jq -r '.pull_request.title,
+    /// .pull_request.body'` writes). `None` when there is no text at all,
+    /// which the caller reports as an error naming the file.
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim_start_matches('\u{feff}');
+        if text.trim().is_empty() {
+            return None;
+        }
+        let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+        Some(Self {
+            title: title.trim().to_owned(),
+            body: body.trim().to_owned(),
+        })
+    }
+}
+
+/// The run's per-run section (#800, #815), stored in
+/// [`PipelineConfig::whole_diff`] and carried byte-identical by every model
+/// call of the run: the PR's title and description, then the whole diff.
+/// Either may be absent; with neither there is no section, and the prompt
+/// is what it was before both.
+pub fn run_section(
+    description: Option<&PrDescription>,
+    whole: Option<&str>,
+) -> Option<std::sync::Arc<str>> {
+    let description =
+        description.map(|d| quorum::skill_prompt_defense::wrap_pr_description(&d.title, &d.body));
+    match (description, whole) {
+        (Some(d), Some(w)) => Some(std::sync::Arc::from(format!("{d}\n{w}"))),
+        (Some(d), None) => Some(std::sync::Arc::from(d)),
+        (None, Some(w)) => Some(std::sync::Arc::from(w)),
+        (None, None) => None,
+    }
+}
+
+/// `system` followed by the run's section (#800, #815: the PR description
+/// and the whole diff), for the single-prompt
 /// path, whose system message is its fixed instructions. The axes put it
 /// after the base prompt themselves (`skill_executor::execute_cell`), and
 /// `--deep`, whose system prompt names the file, puts it first.
@@ -2633,6 +2682,36 @@ mod tests {
     fn with_whole_diff_appends_after_the_system_prompt() {
         assert_eq!(with_whole_diff("sys", None), "sys");
         assert_eq!(with_whole_diff("sys", Some("<w>")), "sys\n\n<w>");
+    }
+
+    /// #815: the title is the first line, the description the rest; a file
+    /// with no text is `None` (the caller's exit 3).
+    #[test]
+    fn pr_description_parses_title_then_body() {
+        let d = PrDescription::parse("\u{feff}Fix the parser  \nline one\n\nline two\n").unwrap();
+        assert_eq!(d.title, "Fix the parser");
+        assert_eq!(d.body, "line one\n\nline two");
+        let t = PrDescription::parse("Only a title\n").unwrap();
+        assert_eq!((t.title.as_str(), t.body.as_str()), ("Only a title", ""));
+        assert_eq!(PrDescription::parse(""), None);
+        assert_eq!(PrDescription::parse(" \n\t\n"), None);
+    }
+
+    /// #815: the description goes before the whole diff in one section;
+    /// with neither there is none.
+    #[test]
+    fn run_section_puts_the_description_before_the_whole_diff() {
+        let d = PrDescription {
+            title: "T".into(),
+            body: "B".into(),
+        };
+        assert_eq!(run_section(None, None), None);
+        assert_eq!(run_section(None, Some("<w>")).as_deref(), Some("<w>"));
+        let only = run_section(Some(&d), None).unwrap();
+        assert!(only.starts_with("<pr_description>\n"), "{only}");
+        assert!(only.ends_with("</pr_description>"), "{only}");
+        let both = run_section(Some(&d), Some("<w>")).unwrap();
+        assert_eq!(&*both, format!("{only}\n<w>"));
     }
 
     // ---------------------------------------------------------------------

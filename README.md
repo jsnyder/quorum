@@ -62,6 +62,10 @@ quorum review src/auth.py --deep
 
 # Change-scoped review
 quorum review src/auth.py --diff-file changes.patch
+
+# ...with the PR's title (first line) and description, sent to the model as
+# the author's unverified intent (capped at 6,000 characters)
+quorum review src/auth.py --diff-file changes.patch --pr-description-file pr.txt
 ```
 
 ## Modes
