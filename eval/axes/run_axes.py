@@ -214,8 +214,16 @@ def run_quorum(quorum: str, file: Path, axis: str, model: str | None, home: Path
     # Only the axis's own findings are the prompt's doing. AST and ast-grep
     # rule findings ride along in the same review; count them, score them
     # separately, and keep them out of the axis's recall and precision.
-    axis_findings = [f for f in findings if f.get("originating_skill") == axis]
-    meta["rule_findings"] = len(findings) - len(axis_findings)
+    # An axis finding that named a rule finding's defect is folded into it
+    # (#829): it comes back as the rule finding, with the axis recorded in its
+    # evidence. It is still the axis's catch, and a rule finding too.
+    agreed = f"Also flagged by the {axis} axis"
+    axis_findings = [
+        f for f in findings
+        if f.get("originating_skill") == axis or agreed in (f.get("evidence") or [])
+    ]
+    meta["rule_findings"] = sum(1 for f in findings if not f.get("originating_skill"))
+    meta["folded_into_rules"] = sum(1 for f in findings if agreed in (f.get("evidence") or []))
     return axis_findings, meta
 
 

@@ -562,32 +562,147 @@ fn form_line_clusters(group: &[TaggedFinding]) -> Vec<Vec<&TaggedFinding>> {
 /// sufficient. Findings that share a `rule_id` are the same rule by
 /// definition; LLM findings additionally have to describe the same topic.
 fn should_merge_into_cluster(tf: &TaggedFinding, seed: &TaggedFinding) -> bool {
+    same_defect(&tf.finding, &seed.finding)
+}
+
+/// Whether two findings in one file describe the same defect: the test the
+/// integrator clusters by, and the one [`fold_axes_into_rule_findings`]
+/// reuses so the two stages cannot disagree about what a duplicate is.
+///
+/// An identical `canonical_pattern` is enough on its own. Otherwise the
+/// line ranges must overlap ([`ranges_overlap_enough`]) and either both
+/// findings carry the same rule id (inside the integrator the primary key
+/// guarantees that for any rule finding) or their titles share a topic
+/// ([`findings_share_topic`]).
+fn same_defect(a: &Finding, b: &Finding) -> bool {
     // Short-circuit: identical canonical_pattern.
-    if let (Some(np), Some(ep)) = (
-        tf.finding.canonical_pattern.as_deref(),
-        seed.finding.canonical_pattern.as_deref(),
-    ) && !np.is_empty()
-        && np == ep
+    if let (Some(ap), Some(bp)) = (
+        a.canonical_pattern.as_deref(),
+        b.canonical_pattern.as_deref(),
+    ) && !ap.is_empty()
+        && ap == bp
     {
         return true;
     }
 
     // Line-range overlap check.
-    let new_range = (tf.finding.line_start, tf.finding.line_end);
-    let seed_range = (seed.finding.line_start, seed.finding.line_end);
-    if !ranges_overlap_enough(new_range, seed_range) {
+    let a_range = (a.line_start, a.line_end);
+    let b_range = (b.line_start, b.line_end);
+    if !ranges_overlap_enough(a_range, b_range) {
         return false;
     }
 
-    // Same rule_id (guaranteed by the primary key) needs nothing more.
-    let has_rule_id = tf.finding.rule_id.as_deref().is_some_and(|r| !r.is_empty());
-    has_rule_id
-        || findings_share_topic(
-            &tf.finding.title,
-            new_range,
-            &seed.finding.title,
-            seed_range,
+    let same_rule = a
+        .rule_id
+        .as_deref()
+        .is_some_and(|r| !r.is_empty() && b.rule_id.as_deref() == Some(r));
+    same_rule || findings_share_topic(&a.title, a_range, &b.title, b_range)
+}
+
+// ---------------------------------------------------------------------------
+// Axis findings against the file's rule and AST findings (#829)
+// ---------------------------------------------------------------------------
+
+/// Append one file's integrated axis findings to its rule and local-AST
+/// findings, folding each axis finding that describes the same defect as a
+/// rule finding into that rule finding. Returns how many were folded.
+///
+/// Before #829 the axes route appended with `extend`, so a rule and an axis
+/// flagging one defect on one line both reached the output and the PR.
+///
+/// The match is [`same_defect`], the integrator's own clustering test, with
+/// the rule finding as the seed; an axis finding joins the first rule
+/// finding it matches, in `findings` order. On a match the rule finding is
+/// kept, being deterministic and precisely anchored: its id, title, rule id,
+/// source, category and line range stay. From the axis it takes what the
+/// integrator takes when merging -- the higher severity, the noisy-or of the
+/// two confidences, the union of the evidence -- plus an evidence entry and
+/// a description trailer naming the axis, the trailer carrying the axis's
+/// description, and the axis's suggested fix when the rule has none.
+///
+/// A rule finding stamped outside the diff (`in_diff == Some(false)`) is
+/// never a target: settling may keep an axis finding there (a model finding
+/// inside a changed function is shown) but always hides a rule finding, so
+/// folding one into the other could hide what would have been shown.
+///
+/// Run before the file is settled, so suppression and out-of-diff hiding
+/// see the merged finding. Both inputs were calibrated on their own paths.
+pub fn fold_axes_into_rule_findings(
+    findings: &mut Vec<Finding>,
+    axis_findings: Vec<Finding>,
+) -> usize {
+    let rule_count = findings.len();
+    let mut folded = 0;
+    for axis in axis_findings {
+        let target = findings[..rule_count].iter().position(|f| {
+            !matches!(f.source, crate::finding::Source::Llm(_))
+                && f.in_diff != Some(false)
+                && same_defect(f, &axis)
+        });
+        match target {
+            Some(i) => {
+                absorb_axis_finding(&mut findings[i], axis);
+                folded += 1;
+            }
+            None => findings.push(axis),
+        }
+    }
+    if folded > 0 {
+        tracing::info!(
+            target: "quorum::skill_integrator",
+            folded,
+            "axis findings folded into rule findings"
+        );
+    }
+    folded
+}
+
+/// Fold `axis` into `rule`; see [`fold_axes_into_rule_findings`].
+fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
+    let axis_name = axis
+        .originating_skill
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| axis.source.provider_name().to_owned());
+
+    if axis.severity > rule.severity {
+        rule.severity = axis.severity.clone();
+    }
+    let known: Vec<(f64, f64)> = [confidence_of(rule), confidence_of(&axis)]
+        .into_iter()
+        .flatten()
+        .map(|c| (c, 1.0))
+        .collect();
+    if !known.is_empty() {
+        rule.confidence = Some(noisy_or(&known) as f32);
+    }
+
+    for ev in axis.evidence {
+        if !rule.evidence.contains(&ev) {
+            rule.evidence.push(ev);
+        }
+    }
+    let agreement = sanitize_output(&format!("Also flagged by the {axis_name} axis"));
+    if !rule.evidence.contains(&agreement) {
+        rule.evidence.push(agreement);
+    }
+
+    // The integrator's trailer, with the axis's own account when the rule's
+    // description does not already say it.
+    let axis_text = axis.description.trim();
+    let trailer = if axis_text.is_empty() || rule.description.contains(axis_text) {
+        format!("\n\nAlso flagged by: {axis_name}")
+    } else {
+        format!(
+            "\n\nAlso flagged by: {axis_name} ({}): {axis_text}",
+            axis.title.trim()
         )
+    };
+    rule.description.push_str(&sanitize_output(&trailer));
+
+    if rule.suggested_fix.is_none() {
+        rule.suggested_fix = axis.suggested_fix;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,5 +2508,108 @@ mod tests {
         assert_eq!(output.findings.len(), 1);
         assert_eq!(output.findings[0].line_start, 10);
         assert_eq!(output.findings[0].line_end, 25);
+    }
+
+    // =========================================================================
+    // Folding axis findings into rule findings (#829)
+    // =========================================================================
+
+    fn rule_finding(title: &str, line: u32) -> Finding {
+        FindingBuilder::new()
+            .title(title)
+            .description("rule says")
+            .severity(Severity::Medium)
+            .source(Source::Linter("ast-grep".into()))
+            .lines(line, line)
+            .rule_id("ast-grep:rust/ignored-io-result")
+            .build()
+    }
+
+    fn axis_finding(title: &str, line: u32) -> Finding {
+        FindingBuilder::new()
+            .title(title)
+            .description("axis says")
+            .severity(Severity::High)
+            .source(Source::Llm("m".into()))
+            .lines(line, line)
+            .confidence(0.5)
+            .originating_skill("correctness")
+            .build()
+    }
+
+    const RULE_TITLE: &str = "ignored-io-result: I/O Result discarded as a statement";
+    const AXIS_TITLE: &str = "Result of fs::write is discarded";
+
+    #[test]
+    fn fold_merges_same_defect_into_the_rule_finding() {
+        let rule = rule_finding(RULE_TITLE, 2);
+        let rule_id = rule.id.clone();
+        let mut findings = vec![rule];
+        let folded = fold_axes_into_rule_findings(&mut findings, vec![axis_finding(AXIS_TITLE, 2)]);
+        assert_eq!(folded, 1);
+        assert_eq!(findings.len(), 1);
+        let f = &findings[0];
+        assert_eq!(f.id, rule_id);
+        assert_eq!(f.title, RULE_TITLE);
+        assert_eq!(f.severity, Severity::High);
+        assert_eq!(f.confidence, Some(0.5));
+        assert!(
+            f.evidence
+                .contains(&"Also flagged by the correctness axis".to_owned())
+        );
+        assert!(f.description.starts_with("rule says"), "{}", f.description);
+        assert!(f.description.contains("axis says"), "{}", f.description);
+    }
+
+    #[test]
+    fn fold_keeps_both_on_another_line_or_topic() {
+        let mut findings = vec![rule_finding(RULE_TITLE, 2)];
+        let folded = fold_axes_into_rule_findings(
+            &mut findings,
+            vec![
+                axis_finding(AXIS_TITLE, 9),
+                axis_finding("Integer overflow in the counter", 2),
+            ],
+        );
+        assert_eq!(folded, 0);
+        assert_eq!(findings.len(), 3);
+    }
+
+    /// Settling can rescue the axis finding (a model finding in a changed
+    /// function) but never the rule finding, so an out-of-diff rule finding
+    /// must not absorb it.
+    #[test]
+    fn fold_skips_a_rule_finding_outside_the_diff() {
+        let mut rule = rule_finding(RULE_TITLE, 2);
+        rule.in_diff = Some(false);
+        let mut findings = vec![rule];
+        let folded = fold_axes_into_rule_findings(&mut findings, vec![axis_finding(AXIS_TITLE, 2)]);
+        assert_eq!(folded, 0);
+        assert_eq!(findings.len(), 2);
+    }
+
+    /// Only rule and local-AST findings are targets: an axis finding never
+    /// folds into a model finding, including one appended in the same call.
+    #[test]
+    fn fold_never_targets_a_model_finding() {
+        let mut findings = vec![axis_finding(AXIS_TITLE, 2)];
+        let folded = fold_axes_into_rule_findings(
+            &mut findings,
+            vec![axis_finding(AXIS_TITLE, 2), axis_finding(AXIS_TITLE, 2)],
+        );
+        assert_eq!(folded, 0);
+        assert_eq!(findings.len(), 3);
+    }
+
+    /// The integrator's test, kept by its extraction into `same_defect`:
+    /// two findings with one rule id on overlapping lines are one defect
+    /// whatever their titles; different rule ids need a shared topic.
+    #[test]
+    fn same_defect_rule_id_needs_both_sides() {
+        let a = rule_finding("alpha beta", 2);
+        let mut b = rule_finding("gamma delta", 2);
+        assert!(same_defect(&a, &b));
+        b.rule_id = Some("ast-grep:rust/other".into());
+        assert!(!same_defect(&a, &b));
     }
 }

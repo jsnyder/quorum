@@ -1,0 +1,21 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-axis-agrees-with-rule",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"findings\": [{\"title\": \"Result of fs::write is discarded, so a failed write goes unnoticed\", \"description\": \"Synthetic: the axis names the defect the ignored-io-result rule also matches, on the same line. The caller is told the save succeeded when the disk is full.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9, \"suggested_fix\": \"std::fs::write(path, data)?;\"}, {\"title\": \"Multiplication can overflow on large inputs\", \"description\": \"Synthetic: a defect no rule matches, on another line.\", \"severity\": \"medium\", \"category\": \"correctness\", \"line_start\": 4, \"line_end\": 4, \"confidence\": 0.9}]}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 380,
+    "completion_tokens": 120,
+    "total_tokens": 500
+  }
+}

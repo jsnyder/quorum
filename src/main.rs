@@ -4020,7 +4020,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &pipeline_cfg,
                             &file_str,
                         );
-                        result.findings.extend(int_findings);
+                        // #829: one finding per defect, folded before settling.
+                        quorum::skill_integrator::fold_axes_into_rule_findings(
+                            &mut result.findings,
+                            int_findings,
+                        );
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
 
@@ -4366,7 +4370,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                         &pipeline_cfg,
                                         &file_str,
                                     );
-                                result.findings.extend(int_findings);
+                                // #829: one finding per defect, folded before settling.
+                                quorum::skill_integrator::fold_axes_into_rule_findings(
+                                    &mut result.findings,
+                                    int_findings,
+                                );
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
 
