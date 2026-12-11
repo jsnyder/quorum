@@ -30,6 +30,8 @@ pub const SANDBOX_TAGS: &[&str] = &[
     // precedents, all derived from the reviewed file or from indexed
     // sources, so a forged closer must be neutralised at the source.
     "review_context",
+    // #800: every changed file's hunks, in every call under --diff-file.
+    "whole_diff",
 ];
 
 /// Replace each closing tag for a known sandbox tag with a defanged form

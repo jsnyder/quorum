@@ -200,6 +200,15 @@ impl std::error::Error for MalformedDiff {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedDiff {
     pub sections: Vec<DiffSection>,
+    /// The `--- a/` path of every section whose new side is `/dev/null`
+    /// (a deleted file), in diff order. Its hunks are not kept; the names
+    /// are, so the whole diff (#800) can say what the change removed.
+    pub deleted: Vec<String>,
+    /// The path of every `diff --git` change with no `---`/`+++` lines
+    /// that is not a deletion: a rename with no edit, a mode change, a
+    /// binary change, an empty new file. Named so the whole diff (#800)
+    /// can say it does not show them (codex on #806).
+    pub without_text: Vec<String>,
 }
 
 /// Where the parser is relative to hunks.
@@ -249,6 +258,8 @@ impl ParsedDiff {
     pub fn parse(diff: &str) -> Result<Self, MalformedDiff> {
         let lines: Vec<&str> = diff.lines().collect();
         let mut sections: Vec<DiffSection> = Vec::new();
+        let mut deleted: Vec<String> = Vec::new();
+        let mut without_text: Vec<String> = Vec::new();
         // Hunks go to the last section only while it is open.
         let mut open = false;
         // Inside a file's section (from its `--- `/`+++ ` header to the next
@@ -263,6 +274,15 @@ impl ParsedDiff {
         let mut old_name = String::new();
         let mut name = String::from("(no file header)");
         let mut state = HunkState::Header;
+        // The current `diff --git` change (its path, and whether it is a
+        // deletion) until a `--- ` header settles it: a change with no text
+        // hunks (an empty or binary file, a pure rename) has none.
+        let mut pending: Option<(String, bool)> = None;
+        let mut settle = |p: Option<(String, bool)>, deleted: &mut Vec<String>| match p {
+            Some((path, true)) => deleted.push(path),
+            Some((path, false)) => without_text.push(path),
+            None => {}
+        };
         for (i, &line) in lines.iter().enumerate() {
             let n = i + 1;
             let first = line.as_bytes().first().copied();
@@ -329,14 +349,27 @@ impl ParsedDiff {
                 continue;
             }
             // Between hunks: headers, boundaries and the allowed tolerances.
-            if line.starts_with("diff --git ") {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                settle(pending.take(), &mut deleted);
+                pending = git_header_path(rest).map(|p| (p, false));
                 open = false;
                 in_file = false;
                 section_creates = false;
                 state = HunkState::Header;
             } else if line.starts_with("new file mode ") {
                 section_creates = true;
+            } else if !in_file && line.starts_with("deleted file mode ") {
+                if let Some(p) = pending.as_mut() {
+                    p.1 = true;
+                }
+            } else if !in_file
+                && let Some(to) = line
+                    .strip_prefix("rename to ")
+                    .or_else(|| line.strip_prefix("copy to "))
+            {
+                pending = header_path(to).map(|p| (p, false));
             } else if let Some(header) = line.strip_prefix("--- ") {
+                pending = None;
                 let Some(path) = header_path(header) else {
                     return Err(fail(MalformedKind::BadQuotedPath, state, &name));
                 };
@@ -359,6 +392,9 @@ impl ParsedDiff {
                 };
                 if path != "/dev/null" && !path.starts_with("b/") {
                     return Err(fail(MalformedKind::UnprefixedNewPath, state, &name));
+                }
+                if path == "/dev/null" && !old_name.is_empty() && old_name != "/dev/null" {
+                    deleted.push(old_name.clone());
                 }
                 if let Some(path) = path.strip_prefix("b/") {
                     sections.push(DiffSection {
@@ -413,7 +449,12 @@ impl ParsedDiff {
                 },
             });
         }
-        Ok(Self { sections })
+        settle(pending, &mut deleted);
+        Ok(Self {
+            sections,
+            deleted,
+            without_text,
+        })
     }
 
     /// The changed line ranges per file, one entry per section in diff
@@ -433,6 +474,31 @@ impl ParsedDiff {
 /// unquoted, and `None` when the quoting is broken. Otherwise `diff -u`
 /// appends `\t<timestamp>` (git appends a bare `\t` to a path with a
 /// space), and a CRLF patch can leave a `\r`; both go.
+/// The path of a `diff --git` line whose two sides name the same file (a
+/// deletion's always do), quoted or not; `None` otherwise. Both sides have
+/// the same length, so the split is in the middle.
+fn git_header_path(rest: &str) -> Option<String> {
+    let rest = rest.trim_end_matches('\r');
+    let half = rest.len() / 2;
+    let (old, new) = (rest.get(..half)?, rest.get(half + 1..)?);
+    if rest.len().is_multiple_of(2) || rest.as_bytes()[half] != b' ' {
+        return None;
+    }
+    let (old, new, quoted) = match (old.strip_prefix('"'), new.strip_prefix('"')) {
+        (Some(o), Some(n)) => (o, n, true),
+        _ => (old, new, false),
+    };
+    let body = old.strip_prefix("a/")?;
+    if new.strip_prefix("b/")? != body {
+        return None;
+    }
+    if quoted {
+        unquote_c(body)
+    } else {
+        Some(body.to_owned())
+    }
+}
+
 fn header_path(header: &str) -> Option<String> {
     let header = header.trim_end_matches('\r');
     if let Some(quoted) = header.strip_prefix('"') {
@@ -526,6 +592,56 @@ mod tests {
         assert!(err.to_string().contains("--dst-prefix=b/"), "{err}");
         let deletion = parse("--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n");
         assert!(deletion.ranges().is_empty());
+    }
+
+    /// #800: a deleted file keeps no section, but its name is kept, so the
+    /// whole diff can say the change removed it.
+    #[test]
+    fn a_deleted_file_is_named() {
+        let d = parse(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/z.rs b/z.rs\ndeleted file mode 100644\n--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n",
+        );
+        assert_eq!(d.deleted, vec!["z.rs".to_owned()]);
+        assert_eq!(d.sections.len(), 1);
+        // quorum on #806: an empty or binary file's deletion has no `---`
+        // / `+++` lines; its name comes from `diff --git`.
+        let d = parse(
+            "diff --git a/e.txt b/e.txt\ndeleted file mode 100644\nindex e69de29..0000000\ndiff --git a/b.png b/b.png\ndeleted file mode 100644\nindex 1111111..0000000\nBinary files a/b.png and /dev/null differ\n",
+        );
+        assert_eq!(d.deleted, vec!["e.txt".to_owned(), "b.png".to_owned()]);
+        // quorum on #806: git quotes a name with a tab or non-ASCII bytes.
+        let d = parse(
+            "diff --git \"a/caf\\303\\251 x\" \"b/caf\\303\\251 x\"\ndeleted file mode 100644\nindex e69de29..0000000\n",
+        );
+        assert_eq!(d.deleted, vec!["caf\u{e9} x".to_owned()]);
+    }
+
+    /// codex on #806: a rename with no edit, a binary change and an empty
+    /// new file have no `---`/`+++` lines either; they are named, so the
+    /// whole diff can say it does not show them.
+    #[test]
+    fn a_change_with_no_text_hunks_is_named() {
+        let d = parse(concat!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/old.rs b/new.rs\nsimilarity index 100%\nrename from old.rs\nrename to new.rs\n",
+            "diff --git a/i.png b/i.png\nindex 1111111..2222222 100644\nBinary files a/i.png and b/i.png differ\n",
+            "diff --git a/empty.txt b/empty.txt\nnew file mode 100644\nindex 0000000..e69de29\n",
+        ));
+        assert_eq!(d.sections.len(), 1);
+        assert!(d.deleted.is_empty());
+        assert_eq!(
+            d.without_text,
+            vec![
+                "new.rs".to_owned(),
+                "i.png".to_owned(),
+                "empty.txt".to_owned()
+            ]
+        );
+        assert!(
+            parse("--- /dev/null\n+++ b/n.rs\n@@ -0,0 +1 @@\n+n\n")
+                .deleted
+                .is_empty()
+        );
     }
 
     /// A header with no closing `@@` is not a header; inside a file's

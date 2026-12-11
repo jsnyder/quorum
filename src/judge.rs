@@ -1360,6 +1360,7 @@ mod tests {
             &quorum::focus::FileHunks {
                 text: "@@ -2,1 +2,1 @@\n-    old();\n+    probe();\n".into(),
                 creates_file: false,
+                cut: None,
             },
             None,
         );

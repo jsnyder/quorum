@@ -58,6 +58,14 @@ fn prompt_of(req: &serde_json::Value) -> String {
         .join("\n")
 }
 
+/// `prompt` without its whole-diff section (#800), if it has one.
+fn without_whole_diff(prompt: &str) -> String {
+    match (prompt.find("<whole_diff>"), prompt.find("</whole_diff>")) {
+        (Some(a), Some(b)) => format!("{}{}", &prompt[..a], &prompt[b + "</whole_diff>".len()..]),
+        _ => prompt.to_owned(),
+    }
+}
+
 fn review(
     home: &Path,
     cassette: &str,
@@ -214,6 +222,9 @@ fn deep_parallel_prompts_carry_each_files_diff() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(prompts.len(), 2, "one deep call per file:\n{stderr}");
+    // #800: both requests carry the whole diff, which names both files and
+    // holds both files' hunks; what is asked here is the per-file part.
+    let prompts: Vec<String> = prompts.iter().map(|p| without_whole_diff(p)).collect();
     let subject_prompt = prompts
         .iter()
         .find(|p| p.contains("subject.rs"))

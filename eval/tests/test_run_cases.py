@@ -80,3 +80,11 @@ def test_summary_names_errored_cases_and_scores_only_completed_ones():
     assert "1 errored case" in text, text
     assert "o/r#2@def" in text, text
     assert "skill axes failed" in text, text
+
+
+def test_a_forwarded_argument_is_not_read_as_a_runner_option():
+    """quorum on #806: `--quorum-arg --jobs` made the runner read `--jobs`."""
+    opts = run_cases.parse_args(["cases.json", "--quorum-arg", "--jobs", "--quorum-arg", "7",
+                                 "--model", "m", "--jobs", "2", "--quorum-arg", "--model"])
+    assert opts == {"cases": "cases.json", "model": "m", "quorum": "quorum", "jobs": 2,
+                    "extra": ["--jobs", "7", "--model"]}

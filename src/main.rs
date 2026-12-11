@@ -1470,6 +1470,19 @@ impl RepoScopes {
         })
     }
 
+    /// Whether the whole diff (#800) leaves `file` out: a scope keeps it
+    /// from the model ([`Self::asks_nothing`]), or its config cannot be
+    /// loaded. Fails closed: a config that does not load is never read as
+    /// "no exclusions" (startup validation reports it as exit 3 first).
+    fn whole_diff_excludes(&self, file: &std::path::Path, source: &str) -> bool {
+        if let Some(root) = review_config::find_config_root(file)
+            && self.load_cached(&root).is_err()
+        {
+            return true;
+        }
+        self.asks_nothing(file, source)
+    }
+
     /// The suppression rules for `file`: its config's `[[suppress]]` table,
     /// then the run's `.quorum/suppress.toml` rules.
     fn suppress_rules_for(
@@ -1719,6 +1732,59 @@ fn load_diff_file(opts: &cli::ReviewOpts) -> Result<Option<LoadedDiff>, ()> {
         parsed,
         ranges: Some(ranges),
     }))
+}
+
+/// The run's whole-diff section (#800), the one place it is built: with
+/// its paths resolved against the first reviewed file's repository root
+/// (the diff's paths are relative to it), the files `exclude` keeps from
+/// the model left out, announced on stderr: what it adds to every call,
+/// and every file it leaves out, cuts or names as deleted, with the reason.
+/// Files under different roots are announced too: only the first one's
+/// changed files can be read.
+///
+/// `Ok(None)` without files or when the diff names fewer than two files.
+/// `Err` (the run is exit 3) when the root cannot be resolved.
+fn whole_diff_for_run(
+    diff: &quorum::diff::ParsedDiff,
+    files: &[std::path::PathBuf],
+    exclude: &dyn Fn(&std::path::Path, &str) -> bool,
+) -> anyhow::Result<Option<std::sync::Arc<str>>> {
+    let Some(first) = files.first() else {
+        return Ok(None);
+    };
+    let root = pipeline::diff_root(first);
+    if files.iter().any(|f| pipeline::diff_root(f) != root) {
+        eprintln!(
+            "Note: the reviewed files are in more than one repository; the whole diff reads the changed files under {} only",
+            redact::for_log(&root.display().to_string(), 1024)
+        );
+    }
+    let Some(whole) = pipeline::whole_diff(diff, &root, files, exclude)? else {
+        return Ok(None);
+    };
+    if whole.section.is_some() {
+        eprintln!(
+            "Whole diff: every model call also gets {} changed file(s) shown and {} listed as not shown, {} bytes (--no-whole-diff turns it off)",
+            whole.shown,
+            whole.not_shown.len(),
+            whole.bytes
+        );
+    } else {
+        eprintln!("Note: no whole diff is sent: none of the changed files could be shown");
+    }
+    if !whole.not_shown.is_empty() {
+        let list: Vec<String> = whole
+            .not_shown
+            .iter()
+            .map(|(p, why)| format!("{} ({why})", redact::for_log(p, 512)))
+            .collect();
+        eprintln!(
+            "Note: the whole diff does not show {} file(s) in full: {}",
+            list.len(),
+            list.join(", ")
+        );
+    }
+    Ok(whole.section)
 }
 
 /// `pipeline::check_diff_matches` on every file under review (#787): false
@@ -2934,6 +3000,7 @@ mod skill_integration_tests {
             max_tokens_per_review: 100_000,
             max_calls_per_review: 10,
             audit_writer: None,
+            whole_diff: None,
         };
         let files = vec![quorum::skill_executor::ReviewFile::whole(
             "test.rs".into(),
@@ -3586,6 +3653,42 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         eprintln!("error: {e}");
         return 3;
     }
+    // #800: the whole diff, built once so every model call of the run
+    // carries the same bytes; after the scopes are known, so a file a
+    // repository keeps from the model is kept out of it too.
+    if !opts.no_whole_diff
+        && let Some(diff) = pipeline_cfg.parsed_diff.clone()
+    {
+        // CodeRabbit on #806: the whole diff reads every changed file, not
+        // only the reviewed ones, so every config it can consult is checked
+        // first, with the reviewed files' rule (exit 3 naming the file). A
+        // broken config must not fail open and send that file's hunks.
+        if pipeline::whole_diff_applies(&diff, &opts.files)
+            && let Some(first) = opts.files.first()
+        {
+            let root = pipeline::diff_root(first);
+            let changed: Vec<std::path::PathBuf> = pipeline::whole_diff_paths(&diff)
+                .into_iter()
+                .map(|p| root.join(p))
+                .collect();
+            if let Err(e) = repo_scopes.validate(&changed) {
+                eprintln!(
+                    "error: {e} (it governs a file the whole diff would show; fix it, or pass --no-whole-diff)"
+                );
+                return 3;
+            }
+        }
+        let scopes = repo_scopes.clone();
+        let exclude =
+            move |file: &std::path::Path, source: &str| scopes.whole_diff_excludes(file, source);
+        match whole_diff_for_run(&diff, &opts.files, &exclude) {
+            Ok(section) => pipeline_cfg.whole_diff = section,
+            Err(e) => {
+                eprintln!("Error: whole diff: {e}. Pass --no-whole-diff to review without it.");
+                return 3;
+            }
+        }
+    }
 
     // Arc-wrap shared config for parallel access
     let mut pipeline_cfg = std::sync::Arc::new(pipeline_cfg);
@@ -3733,7 +3836,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             {
                 let project_root = deep_tool_root(file_path);
                 let tool_reg = tools::ToolRegistry::new(&project_root);
-                let agent_cfg = agent::AgentConfig::default();
+                let agent_cfg = agent::AgentConfig {
+                    whole_diff: pipeline_cfg.whole_diff.clone(),
+                    ..agent::AgentConfig::default()
+                };
                 let model = deep_model(&pipeline_cfg.models);
                 // #767: the agent gets the same diff view the axes do.
                 let view =
@@ -3892,6 +3998,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             max_tokens_per_review: 500_000,
                             max_calls_per_review: 50,
                             audit_writer: skill_audit_writer.clone(),
+                            whole_diff: pipeline_cfg.whole_diff.clone(),
                         };
                         let axes_fc = if file_skills.is_empty() {
                             None
@@ -4133,7 +4240,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 if deep && let Some(ref client) = llm_client {
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
-                    let agent_cfg = agent::AgentConfig::default();
+                    let agent_cfg = agent::AgentConfig {
+                    whole_diff: pipeline_cfg.whole_diff.clone(),
+                    ..agent::AgentConfig::default()
+                };
                     let model = deep_model(&pipeline_cfg.models);
                     // #767: the agent gets the same diff view the axes do.
                     let view = match review_view_for(
@@ -4264,6 +4374,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     max_tokens_per_review: 500_000,
                                     max_calls_per_review: 50,
                                     audit_writer: skill_audit_writer.clone(),
+                                    whole_diff: pipeline_cfg.whole_diff.clone(),
                                 };
                                 let axes_fc = if file_skills.is_empty() {
  None
@@ -5189,6 +5300,9 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         complexity_threshold: _,
         diff_file: _,
         show_out_of_diff: _,
+        // The daemon never sends the whole diff (#800; stderr says so), so
+        // turning it off is honoured as it stands.
+        no_whole_diff: _,
         // Refused: the daemon path does not read them.
         ensemble,
         reasoning_effort,
@@ -5298,6 +5412,18 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     };
     if !diff_matches_every_file(&opts.files, &diff_cfg) {
         return 3;
+    }
+    // #800: the daemon builds each file's prompt from the file and the diff
+    // text alone, so it cannot send the whole diff. Said, not hidden.
+    if !opts.no_whole_diff
+        && diff_cfg
+            .parsed_diff
+            .as_deref()
+            .is_some_and(|d| pipeline::whole_diff_applies(d, &opts.files))
+    {
+        eprintln!(
+            "Note: --daemon does not send the whole diff (#800): each file is reviewed with its own hunks only. Drop --daemon to include it."
+        );
     }
     // #793: the repository's suppression rules, applied here when the
     // daemon's findings are settled, as on the local path. Loaded client
