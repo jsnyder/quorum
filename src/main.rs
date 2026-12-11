@@ -1354,11 +1354,16 @@ struct RepoScopes {
     /// Files a scope left with nothing to ask the model, for the summary
     /// line, the JSON `_meta` and the PR review body.
     excluded: std::sync::Mutex<Vec<String>>,
+    /// Read `.HA_VERSION` files (#845), by the directory that holds one.
+    ha_versions: std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, Result<Option<String>, String>>,
+    >,
 }
 
 impl RepoScopes {
     fn new(available: Vec<crate::skill_manifest::LoadedSkill>, apply: bool) -> Self {
         Self {
+            ha_versions: Default::default(),
             configs: Default::default(),
             available,
             apply,
@@ -1403,6 +1408,12 @@ impl RepoScopes {
     fn validate(&self, files: &[std::path::PathBuf]) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         for file in files {
+            // #845: a `.HA_VERSION` is configured input whether or not a
+            // review.toml sits beside it; one that is not a version stops
+            // the run rather than sending unversioned searches.
+            if let Some(root) = review_config::find_ha_version_root(file) {
+                self.ha_version_cached(&root)?;
+            }
             let Some(root) = review_config::find_config_root(file) else {
                 continue;
             };
@@ -1460,16 +1471,37 @@ impl RepoScopes {
         })
     }
 
-    /// The framework versions `file`'s repository states (#845), validated
-    /// with the rest of its config by [`Self::validate`]. Empty when no
-    /// config governs the file.
+    /// The framework versions `file`'s repository states (#845): its
+    /// config's `framework_versions`, else, for Home Assistant, the nearest
+    /// `.HA_VERSION` in its repository, found on its own (a plain HA config
+    /// repository has no `.quorum/`). The key wins: `.HA_VERSION` may be a
+    /// live instance's, not the one the repository targets. Both were
+    /// checked by [`Self::validate`].
     fn framework_versions_for(
         &self,
         file: &std::path::Path,
     ) -> std::collections::BTreeMap<String, String> {
-        self.config_for(file)
-            .map(|(_, c)| c.framework_versions())
-            .unwrap_or_default()
+        let mut versions = self
+            .config_for(file)
+            .map(|(_, c)| c.project.framework_versions.clone())
+            .unwrap_or_default();
+        if !versions.contains_key("home-assistant")
+            && let Some(root) = review_config::find_ha_version_root(file)
+            && let Ok(Some(v)) = self.ha_version_cached(&root)
+        {
+            versions.insert("home-assistant".to_owned(), v);
+        }
+        versions
+    }
+
+    /// One read per `.HA_VERSION`, error included, as [`Self::load_cached`].
+    fn ha_version_cached(&self, root: &std::path::Path) -> Result<Option<String>, String> {
+        self.ha_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(root.to_path_buf())
+            .or_insert_with(|| review_config::read_ha_version(root))
+            .clone()
     }
 
     /// True when a scope leaves `file` with nothing to ask the model: an

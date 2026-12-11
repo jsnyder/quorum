@@ -280,7 +280,7 @@ notes = [
 ]
 # The version of a detected framework, sent to Context7 so its docs match
 # (a Home Assistant config repository has no manifest to read one from).
-# Without it, a .HA_VERSION next to .quorum/ gives Home Assistant's.
+# Without it, the nearest .HA_VERSION in the repository gives Home Assistant's.
 framework_versions = { home-assistant = "2026.12" }
 
 # Which axes run on which paths. The LAST matching scope wins (the rule

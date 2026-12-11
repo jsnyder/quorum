@@ -54,10 +54,6 @@ pub struct ReviewConfig {
     pub scopes: Vec<Scope>,
     #[serde(default)]
     pub suppress: Vec<SuppressionRule>,
-    /// The trimmed contents of a `.HA_VERSION` beside `.quorum/`, read by
-    /// [`load`]: the Home Assistant version when the key does not give one.
-    #[serde(skip)]
-    pub ha_version_file: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -136,17 +132,16 @@ pub fn parse(toml_str: &str) -> anyhow::Result<ReviewConfig> {
 /// Load `<root>/.quorum/review.toml`. A missing file is an empty config;
 /// one that cannot be read or parsed, has a glob that is not one, or a
 /// `framework_versions` entry that is not a detected framework and a
-/// version, is an error naming it. A `<root>/.HA_VERSION` is read too, and
-/// is an error naming it when it does not hold a version.
+/// version, is an error naming it. (`.HA_VERSION` is found on its own:
+/// [`find_ha_version_root`].)
 pub fn load(root: &Path) -> Result<ReviewConfig, String> {
     let path = root.join(".quorum/review.toml");
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
-            let mut cfg = parse(&contents).map_err(|e| format!("{}: {e}", path.display()))?;
+            let cfg = parse(&contents).map_err(|e| format!("{}: {e}", path.display()))?;
             cfg.validate_globs()?;
             cfg.validate_framework_versions()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            cfg.ha_version_file = read_ha_version(root)?;
             Ok(cfg)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReviewConfig::default()),
@@ -157,7 +152,7 @@ pub fn load(root: &Path) -> Result<ReviewConfig, String> {
 /// `<root>/.HA_VERSION`, trimmed: `None` when there is none. A file that
 /// cannot be read or does not hold a version is an error naming it, not a
 /// review against unversioned docs.
-fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
+pub fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
     let path = root.join(HA_VERSION_FILE);
     // The repository's contents are untrusted (a fork PR): refuse anything
     // but a regular file, so a symlink to /dev/zero cannot be read, and read
@@ -192,6 +187,26 @@ fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// The nearest ancestor of `file` holding a `.HA_VERSION`, within the
+/// file's git repository, bounded as [`find_config_root`] is: never above
+/// the repository root, and nothing for a file in no repository. Found on
+/// its own, not beside a `.quorum/review.toml`: a plain Home Assistant
+/// config repository has none (Codex on #859). An entry that is not a
+/// regular file is found here and refused by [`read_ha_version`].
+pub fn find_ha_version_root(file: &Path) -> Option<PathBuf> {
+    let abs = std::fs::canonicalize(file).ok()?;
+    let mut found = None;
+    for dir in abs.ancestors().skip(1) {
+        if found.is_none() && std::fs::symlink_metadata(dir.join(HA_VERSION_FILE)).is_ok() {
+            found = Some(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            return found;
+        }
+    }
+    None
 }
 
 /// The nearest ancestor of `file` holding a `.quorum/review.toml`, within
@@ -249,20 +264,6 @@ impl ReviewConfig {
             }
         }
         Ok(())
-    }
-
-    /// The version of each framework this repository states: the
-    /// `framework_versions` key, else, for Home Assistant, a `.HA_VERSION`
-    /// beside `.quorum/`. The key wins: `.HA_VERSION` may be a live
-    /// instance's, not the one the repository targets.
-    pub fn framework_versions(&self) -> std::collections::BTreeMap<String, String> {
-        let mut versions = self.project.framework_versions.clone();
-        if let Some(v) = &self.ha_version_file {
-            versions
-                .entry("home-assistant".to_owned())
-                .or_insert_with(|| v.clone());
-        }
-        versions
     }
 
     /// Every glob must be a glob. Checked at load so a typo is an error

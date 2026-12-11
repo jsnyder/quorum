@@ -227,3 +227,43 @@ fn an_ha_version_symlink_is_refused_without_being_read() {
     assert!(stderr.contains("not a regular file"), "{stderr}");
     assert!(searches.is_empty(), "searched before failing");
 }
+
+/// Codex on #859: a plain HA config repository has a `.HA_VERSION` and no
+/// `.quorum/` at all. Its version is found on its own, not only beside a
+/// `review.toml`.
+#[test]
+fn a_ha_version_file_is_sent_without_any_review_config() {
+    let (proj, file) = ha_repo("", Some("2026.12.1\n"));
+    std::fs::remove_dir_all(proj.path().join(".quorum")).unwrap();
+    let (out, searches) = review_with_context7(proj.path(), &file);
+    ha_searches(&out, &searches);
+    for s in &searches {
+        assert_eq!(values(s, "version"), ["2026.12.1"], "{s:?}");
+    }
+}
+
+/// The walk for `.HA_VERSION` stops at the file's repository: one in a
+/// directory above the checkout is not this repository's.
+#[test]
+fn a_ha_version_file_above_the_repository_is_not_read() {
+    let outer = tempfile::tempdir().unwrap();
+    std::fs::write(outer.path().join(".HA_VERSION"), "2026.12.1\n").unwrap();
+    let repo = outer.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join("configuration.yaml"),
+        "homeassistant:\n  name: Home\n",
+    )
+    .unwrap();
+    let file = repo.join("automations.yaml");
+    std::fs::write(
+        &file,
+        "- alias: Porch light\n  trigger:\n    - platform: sun\n",
+    )
+    .unwrap();
+    let (out, searches) = review_with_context7(&repo, &file);
+    ha_searches(&out, &searches);
+    for s in &searches {
+        assert!(values(s, "version").is_empty(), "{s:?}");
+    }
+}
