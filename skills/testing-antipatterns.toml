@@ -246,3 +246,10 @@ For each anti-pattern found, construct a finding with:
 
 Respond with a JSON array of findings. Empty array [] if no issues or not a test file.
 """
+
+# What this axis asks Context7 about the libraries a file imports (#843).
+# Context7 reranks documentation with an LLM against it, so it is a
+# reviewer's question, not keywords. Placeholders: {libraries}, {symbols},
+# {language}.
+[context7]
+question = "How should {language} code that uses {symbols} from {libraries} be tested?"

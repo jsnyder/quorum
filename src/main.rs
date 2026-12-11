@@ -1639,13 +1639,27 @@ fn expand_axis_selections(axes: &[String]) -> Vec<String> {
 /// lines when a diff is given), framework docs, injected context and
 /// historical verdicts. Before this the axes saw none of it; the machinery
 /// was wired only into the single-prompt path they replace.
+///
+/// Each axis that gets a cell for the file asks Context7 its own question
+/// (#843); a `test_files_only` axis on a file with no tests asks nothing.
 async fn axes_context_for_file(
     file_path: &std::path::Path,
     source: &str,
     lang: Option<parser::Language>,
     parse_cache: &cache::ParseCache,
     pipeline_cfg: &PipelineConfig,
+    skills: &[quorum::skill_manifest::LoadedSkill],
 ) -> Option<pipeline::FileContext> {
+    let is_test =
+        quorum::skill_executor::ReviewFile::is_test_source(&file_path.to_string_lossy(), source);
+    let questions: Vec<context_enrichment::DocQuestion> = skills
+        .iter()
+        .filter(|s| is_test || !s.manifest.test_files_only)
+        .map(|s| context_enrichment::DocQuestion {
+            key: s.manifest.name.clone(),
+            template: s.manifest.context7_question().to_owned(),
+        })
+        .collect();
     let tree = lang.and_then(|l| parse_cache.get_or_parse(source, l).ok());
     let ast = match (&tree, lang) {
         (Some(t), Some(l)) => Some(pipeline::AstContext {
@@ -1654,7 +1668,15 @@ async fn axes_context_for_file(
         }),
         _ => None,
     };
-    match pipeline::build_file_context(file_path, source, ast.as_ref(), pipeline_cfg).await {
+    match pipeline::build_file_context(
+        file_path,
+        source,
+        ast.as_ref(),
+        pipeline_cfg,
+        pipeline::DocsFor::Axes(&questions),
+    )
+    .await
+    {
         Ok(fc) => Some(fc),
         Err(e) => {
             // The legacy path fails the review here (Context7 unreachable
@@ -2121,11 +2143,13 @@ fn build_review_file(
     source: &str,
     view: Option<quorum::focus::FocusedView>,
     context: Option<String>,
+    axis_docs: std::collections::BTreeMap<String, String>,
 ) -> quorum::skill_executor::ReviewFile {
     use quorum::skill_executor::{FocusMeta, ReviewFile};
     let Some(view) = view else {
         let mut f = ReviewFile::whole(file_str.to_owned(), file_sha, source.to_owned());
         f.context = context;
+        f.axis_docs = axis_docs;
         return f;
     };
     tracing::info!(
@@ -2139,14 +2163,16 @@ fn build_review_file(
         line_range: (view.first_line, view.last_line),
         view: (&view).into(),
     };
-    ReviewFile::focused(
+    let mut f = ReviewFile::focused(
         file_str.to_owned(),
         file_sha,
         view.text,
         meta,
         context,
         source,
-    )
+    );
+    f.axis_docs = axis_docs;
+    f
 }
 
 /// A reviewed file's view under `--diff-file`, for a prompt that reviews
@@ -2517,6 +2543,7 @@ mod axes_tests {
                 },
                 checklist: vec![],
                 ast_rules: vec![],
+                context7: None,
             },
             source_path: std::path::PathBuf::from(format!("skills/{}.toml", name)),
             manifest_sha256: "abc123".to_string(),
@@ -3028,6 +3055,7 @@ mod skill_integration_tests {
                 },
                 checklist: vec![],
                 ast_rules: vec![],
+                context7: None,
             },
             trust_tier: skill_manifest::TrustTier::Bundled,
             origin: skill_manifest::SkillOrigin::Embedded,
@@ -3524,23 +3552,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         );
     }
 
-    // Build a single Context7 cache for the whole review so positive AND
-    // negative resolves (with 24h TTL) are reused across every file in
-    // multi-file reviews. Without this, each per-file enrich call would
-    // build a fresh cache and re-hammer Context7 for the same deps.
-    //
-    // Box::leak is bounded to one allocation per process: `run_review` is
-    // only ever called from the one-shot CLI dispatcher (`main()` calls
-    // `std::process::exit` immediately after). The long-lived `daemon`
-    // and `serve` paths use their own pipelines (run_daemon /
-    // run_mcp_server) and never enter this function, so the leaked
-    // memory is reclaimed when the CLI process exits. A future caller
-    // that drives `run_review` in a long-lived loop should switch to
-    // `OnceLock<&'static dyn ContextFetcher>` to make the once-per-process
-    // guarantee explicit.
+    // One Context7 fetcher (one HTTP client) for the whole review (#843).
     // CR8: distinguish "not yet built" from "init failed". A None fetcher
-    // alone would fall through to the per-file ad-hoc path in pipeline.rs,
-    // which would re-fail Context7HttpFetcher::new() once per file and
+    // alone would fall through to the per-file path in pipeline.rs, which
+    // would re-fail `Context7HttpFetcher::from_env()` once per file and
     // abort each review. Carrying the failure forward as a sticky flag
     // lets the pipeline skip enrichment cleanly.
     let (context7_fetcher, context7_disabled): (
@@ -3549,19 +3564,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     ) = if opts.skip_context7 {
         (None, false)
     } else {
-        match crate::context_enrichment::Context7HttpFetcher::new() {
-            Ok(http) => {
-                let leaked: &'static dyn crate::context_enrichment::ContextFetcher =
-                    Box::leak(Box::new(http));
-                let cached = crate::context_enrichment::CachedContextFetcher::new(leaked, 32);
-                (
-                    Some(std::sync::Arc::new(cached)
-                        as std::sync::Arc<
-                            dyn crate::context_enrichment::ContextFetcher,
-                        >),
-                    false,
-                )
-            }
+        match crate::context_enrichment::Context7HttpFetcher::from_env(
+            crate::context_enrichment::CONTEXT7_BASE_URL,
+        ) {
+            Ok(http) => (
+                Some(std::sync::Arc::new(http)
+                    as std::sync::Arc<
+                        dyn crate::context_enrichment::ContextFetcher,
+                    >),
+                false,
+            ),
             Err(e) => {
                 tracing::warn!(error = %e, "Context7 HTTP fetcher init failed; disabling Context7 enrichment for this review");
                 (None, true)
@@ -4124,7 +4136,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             whole_diff: pipeline_cfg.whole_diff.clone(),
                             warmup: cache_warmup.clone(),
                         };
-                        let axes_fc = if file_skills.is_empty() {
+                        let mut axes_fc = if file_skills.is_empty() {
                             None
                         } else {
                             axes_context_for_file(
@@ -4133,6 +4145,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 lang,
                                 &parse_cache,
                                 &pipeline_cfg,
+                                file_skills,
                             )
                             .await
                         };
@@ -4142,6 +4155,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // Grounding accepts a symbol the model was shown here (#693).
                         let axes_hydration =
                             axes_fc.as_ref().and_then(|fc| fc.hydration_context.clone());
+                        let axis_docs = axes_fc
+                            .as_mut()
+                            .map(|fc| std::mem::take(&mut fc.axis_docs))
+                            .unwrap_or_default();
                         if let Some(fc) = axes_fc {
                             // The axes path runs review_file AST-only, so these
                             // counters would otherwise read zero for every
@@ -4170,6 +4187,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 }
                             },
                             axes_context,
+                            axis_docs,
                         )];
                         let cell_results = quorum::skill_executor::execute_matrix(
                             file_skills,
@@ -4499,7 +4517,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     whole_diff: pipeline_cfg.whole_diff.clone(),
                                     warmup: cache_warmup.clone(),
                                 };
-                                let axes_fc = if file_skills.is_empty() {
+                                let mut axes_fc = if file_skills.is_empty() {
  None
  } else {
  handle.block_on(axes_context_for_file(
@@ -4508,6 +4526,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     lang,
                                     &parse_cache,
                                     &pipeline_cfg,
+                                    file_skills,
                                 ))
  };
                                 let axes_context =
@@ -4515,6 +4534,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 let axes_context = repo_scopes.with_notes(&file_path, axes_context);
                                 let axes_hydration =
                                     axes_fc.as_ref().and_then(|fc| fc.hydration_context.clone());
+                        let axis_docs = axes_fc
+                            .as_mut()
+                            .map(|fc| std::mem::take(&mut fc.axis_docs))
+                            .unwrap_or_default();
                                 if let Some(fc) = axes_fc {
                                     result.enrichment_metrics = fc.enrichment_metrics;
                                     result.context_telemetry = fc.context_telemetry;
@@ -4534,6 +4557,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 Err(e) => return (idx, Err(e)),
                             },
                             axes_context,
+                            axis_docs,
                         )];
                                 let cell_results = quorum::skill_executor::execute_matrix(
                                     file_skills, &files_input, &adapter, &exec_cfg,
@@ -4897,21 +4921,25 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             tokens_out: total_tokens_out,
             duration_ms: review_duration.as_millis() as u64,
             suppressed: file_results.iter().map(|r| r.suppressed).sum(),
+            // #843: the v1 names are kept for stored rows; each counter took
+            // over the closest v1 meaning: resolved -> searches that put docs
+            // in the prompt, resolve_failed -> searches with no docs (404 or
+            // nothing within budget), query_failed -> failed searches.
             context7_resolved: file_results
                 .iter()
-                .map(|r| r.enrichment_metrics.context7_resolved)
+                .map(|r| r.enrichment_metrics.searches_with_docs)
                 .sum(),
             context7_resolve_failed: file_results
                 .iter()
-                .map(|r| r.enrichment_metrics.context7_resolve_failed)
+                .map(|r| r.enrichment_metrics.searches_without_docs)
                 .sum(),
             context7_query_failed: file_results
                 .iter()
-                .map(|r| r.enrichment_metrics.context7_query_failed)
+                .map(|r| r.enrichment_metrics.searches_failed)
                 .sum(),
             context7_skipped_popular: file_results
                 .iter()
-                .map(|r| r.enrichment_metrics.context7_skipped_popular)
+                .map(|r| r.enrichment_metrics.skipped_popular)
                 .sum(),
             // #123 Layer 1 (Task 10): adoption telemetry for the FpKind
             // taxonomy. Computed over the loaded feedback store (same one

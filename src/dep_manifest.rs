@@ -6,6 +6,11 @@ use std::path::Path;
 pub struct Dependency {
     pub name: String,
     pub language: String,
+    /// The version requirement as the manifest writes it (`0.8`, `^1.2.3`,
+    /// `v1.9.1`), sent to Context7 as a hint (#843). `None` when the
+    /// manifest gives none this parser reads (Python specifiers, workspace
+    /// or path dependencies).
+    pub version: Option<String>,
 }
 
 fn parse_cargo(path: &Path) -> Vec<Dependency> {
@@ -25,12 +30,17 @@ fn parse_cargo(path: &Path) -> Vec<Dependency> {
     let push_table = |table: &toml::value::Table,
                       out: &mut Vec<Dependency>,
                       seen: &mut std::collections::HashSet<String>| {
-        for name in table.keys() {
+        for (name, spec) in table {
             let normalized = name.replace('-', "_");
             if seen.insert(normalized.clone()) {
+                let version = spec
+                    .as_str()
+                    .or_else(|| spec.get("version").and_then(|v| v.as_str()))
+                    .map(str::to_owned);
                 out.push(Dependency {
                     name: normalized,
                     language: "rust".into(),
+                    version,
                 });
             }
         }
@@ -85,11 +95,12 @@ fn parse_package_json(path: &Path, has_tsconfig: bool) -> Vec<Dependency> {
         "optionalDependencies",
     ] {
         if let Some(obj) = parsed.get(*key).and_then(|v| v.as_object()) {
-            for name in obj.keys() {
+            for (name, spec) in obj {
                 if seen.insert(name.clone()) {
                     out.push(Dependency {
                         name: name.clone(),
                         language: lang.into(),
+                        version: spec.as_str().map(str::to_owned),
                     });
                 }
             }
@@ -158,6 +169,7 @@ fn parse_pyproject(path: &Path) -> Option<Vec<Dependency>> {
                     out.push(Dependency {
                         name,
                         language: "python".into(),
+                        version: None,
                     });
                 }
             }
@@ -242,6 +254,7 @@ fn parse_pyproject(path: &Path) -> Option<Vec<Dependency>> {
                 out.push(Dependency {
                     name: name.clone(),
                     language: "python".into(),
+                    version: None,
                 });
             }
         }
@@ -340,6 +353,7 @@ fn parse_requirements_txt(path: &Path) -> Vec<Dependency> {
                     out.push(Dependency {
                         name,
                         language: "python".into(),
+                        version: None,
                     });
                 }
                 continue;
@@ -369,6 +383,7 @@ fn parse_requirements_txt(path: &Path) -> Vec<Dependency> {
             out.push(Dependency {
                 name,
                 language: "python".into(),
+                version: None,
             });
         }
     }
@@ -426,6 +441,7 @@ fn parse_go_require_line(line: &str) -> Option<Dependency> {
         Some(Dependency {
             name: module_path.to_string(),
             language: "go".into(),
+            version: parts.get(1).map(|v| (*v).to_owned()),
         })
     } else {
         None

@@ -641,7 +641,8 @@ fn format_counter_blocks(c: &TelemetryCounters, style: &Style) -> String {
             reset = style.reset
         ));
         out.push_str(&format!(
-            "  Resolved: {}  Resolve failed: {}  Query failed: {}\n",
+            // #843: v3 searches under the v1 counter names (see main.rs).
+            "  Searches with docs: {}  No docs: {}  Failed: {}\n",
             c.context7_resolved, c.context7_resolve_failed, c.context7_query_failed,
         ));
         out.push_str(&format!(
@@ -1715,7 +1716,7 @@ mod tests {
 
     #[test]
     fn context7_failures_are_surfaced() {
-        // The bug in #491: a review where every dep resolution failed reads
+        // The bug in #491: a review where every Context7 search failed reads
         // identically to one where all succeeded.
         let mut a = tentry();
         a.context7_resolved = 4;
@@ -1733,13 +1734,10 @@ mod tests {
         let out = format_human(&report, &Style::plain());
         assert!(out.contains("Context7"), "expected Context7 block: {out}");
         assert!(
-            out.contains("Resolve failed: 3"),
-            "expected resolve failures: {out}"
+            out.contains("No docs: 3"),
+            "expected searches without docs: {out}"
         );
-        assert!(
-            out.contains("Query failed: 1"),
-            "expected query failures: {out}"
-        );
+        assert!(out.contains("Failed: 1"), "expected failed searches: {out}");
     }
 
     #[test]

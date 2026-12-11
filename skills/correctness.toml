@@ -225,3 +225,10 @@ For each defect found, construct a finding with:
 
 Respond with a JSON array of findings. If no correctness issues are found, respond with an empty array [].
 """
+
+# What this axis asks Context7 about the libraries a file imports (#843).
+# Context7 reranks documentation with an LLM against it, so it is a
+# reviewer's question, not keywords. Placeholders: {libraries}, {symbols},
+# {language}.
+[context7]
+question = "How do {symbols} in {libraries} behave on errors, edge cases and lifecycle?"
