@@ -169,3 +169,72 @@ fn a_deeply_nested_file_is_hydrated_on_the_model_path() {
         );
     }
 }
+
+/// #860: nested calls at this depth took over 120 s before the Rust check
+/// for test code stopped climbing every call's ancestors.
+const CALL_DEPTH: usize = 40_000;
+
+/// Generous for a debug build under a loaded test run: the review takes
+/// about 8 s at this depth (most of it ast-grep rules matching a regex
+/// against each call's text), against over 120 s with the ancestor walk.
+const CALL_BOUND: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// #860: `unwrap-in-non-test` asked, for every call expression, whether an
+/// ancestor was a `#[cfg(test)]` module or a `#[test]` function, by climbing
+/// to the root. Nested calls made that O(depth) parent steps per call, each
+/// of which tree-sitter answers by descending from the root, so a generated
+/// or hostile file stalled the review. The review is killed at the bound,
+/// so a regression fails here instead of hanging the suite.
+#[test]
+fn deeply_nested_rust_calls_are_reviewed_in_linear_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body = format!(
+        "fn main() {{\n    let x = {}1{}.unwrap();\n}}\n",
+        "f(".repeat(CALL_DEPTH),
+        ")".repeat(CALL_DEPTH)
+    );
+    let path = tmp.path().join("calls.rs");
+    std::fs::write(&path, body).unwrap();
+    // Files, not pipes: a pipe nobody reads while we poll could fill and
+    // stall the child, which would look like the slowness under test.
+    let out_path = tmp.path().join("stdout");
+    let err_path = tmp.path().join("stderr");
+    let mut child = support::quorum_std(tmp.path())
+        .arg("review")
+        .arg("--json")
+        .arg(&path)
+        .stdout(std::fs::File::create(&out_path).unwrap())
+        .stderr(std::fs::File::create(&err_path).unwrap())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > CALL_BOUND {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!(
+                "a {CALL_DEPTH}-level nested-call file was still under review after {CALL_BOUND:?}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    eprintln!(
+        "{CALL_DEPTH}-level nested calls reviewed in {:?}",
+        start.elapsed()
+    );
+    let output = Output {
+        status,
+        stdout: std::fs::read(&out_path).unwrap(),
+        stderr: std::fs::read(&err_path).unwrap(),
+    };
+    assert_reviewed(&output, "AST-only review of deeply nested calls");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("local-ast:rust/unwrap-in-non-test"),
+        "the outer .unwrap() is production code and must still be flagged:\n{}",
+        stdout.chars().take(2000).collect::<String>()
+    );
+}
