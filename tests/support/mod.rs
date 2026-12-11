@@ -390,6 +390,69 @@ pub fn with_cassette_judge_status<T>(
     })
 }
 
+/// [`with_cassette`] that answers every `POST /chat/completions` after
+/// `delay` and returns each request with the time it arrived, measured from
+/// when the mock started, in arrival order (#847). The response leaves the
+/// mock at arrival + `delay`, so a test can tell whether one request had
+/// completed before another started, and whether two were in flight at once.
+pub fn with_cassette_timed<T>(
+    home: &Path,
+    cassette: &str,
+    delay: std::time::Duration,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<(std::time::Duration, serde_json::Value)>) {
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    struct Timed {
+        start: Instant,
+        delay: std::time::Duration,
+        body: serde_json::Value,
+        log: Arc<Mutex<Vec<(std::time::Duration, serde_json::Value)>>>,
+    }
+    impl Respond for Timed {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let sent = serde_json::from_slice(&req.body)
+                .unwrap_or_else(|e| panic!("request body the binary sent is not JSON: {e}"));
+            self.log.lock().unwrap().push((self.start.elapsed(), sent));
+            ResponseTemplate::new(200)
+                .set_body_json(self.body.clone())
+                .set_delay(self.delay)
+        }
+    }
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the cassette server");
+    let server = rt.block_on(async {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(Timed {
+                start: Instant::now(),
+                delay,
+                body: load_cassette(cassette),
+                log: log.clone(),
+            })
+            .mount(&server)
+            .await;
+        server
+    });
+
+    let mut cmd = quorum(home);
+    cmd.env("QUORUM_BASE_URL", server.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-cassette-not-a-real-key");
+    let out = f(cmd);
+
+    drop(server);
+    drop(rt);
+    let mut sent = std::mem::take(&mut *log.lock().unwrap());
+    sent.sort_by_key(|(at, _)| *at);
+    (out, sent)
+}
+
 fn load_cassette(cassette: &str) -> serde_json::Value {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/llm")

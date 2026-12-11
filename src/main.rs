@@ -3034,6 +3034,7 @@ mod skill_integration_tests {
             max_calls_per_review: 10,
             audit_writer: None,
             whole_diff: None,
+            warmup: std::sync::Arc::default(),
         };
         let files = vec![quorum::skill_executor::ReviewFile::whole(
             "test.rs".into(),
@@ -3314,6 +3315,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // Build skill executor infrastructure when axes are resolved AND LLM is available.
     let skill_adapter: Option<SkillLlmAdapter> =
         llm_client.as_ref().map(|c| SkillLlmAdapter(c.clone()));
+    // One per run, shared by every file's `execute_matrix` on both paths:
+    // the run's first axis call goes alone, the rest wait for it (#847).
+    let cache_warmup = std::sync::Arc::new(quorum::skill_executor::CacheWarmup::default());
     let skill_audit_writer: Option<
         std::sync::Arc<skill_audit::AuditWriter<skill_audit::SkillInvocationRecord>>,
     > = resolved_axes.as_ref().map(|_| {
@@ -4032,6 +4036,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             max_calls_per_review: 50,
                             audit_writer: skill_audit_writer.clone(),
                             whole_diff: pipeline_cfg.whole_diff.clone(),
+                            warmup: cache_warmup.clone(),
                         };
                         let axes_fc = if file_skills.is_empty() {
                             None
@@ -4241,6 +4246,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let deep_llm_ran = deep_llm_ran.clone();
             let model_calls_failed = model_calls_failed.clone();
             let repo_scopes = repo_scopes.clone();
+            let cache_warmup = cache_warmup.clone();
 
             let handle = rt.spawn_blocking(move || {
                 if !file_path.exists() {
@@ -4405,6 +4411,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     max_calls_per_review: 50,
                                     audit_writer: skill_audit_writer.clone(),
                                     whole_diff: pipeline_cfg.whole_diff.clone(),
+                                    warmup: cache_warmup.clone(),
                                 };
                                 let axes_fc = if file_skills.is_empty() {
  None

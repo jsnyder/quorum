@@ -163,6 +163,45 @@ pub struct SkillExecutorConfig {
     /// The run's whole-diff section (#800), the same for every cell of the
     /// run; `None` without one.
     pub whole_diff: Option<Arc<str>>,
+    /// Shared by every `execute_matrix` call of one run, so the run's first
+    /// cell goes alone (#847). A fresh one per call warms nothing.
+    pub warmup: Arc<CacheWarmup>,
+}
+
+/// Sends a run's first model call alone and holds every other until it has
+/// completed (#847).
+///
+/// Every cell of a run starts with the same prompt prefix (base prompt,
+/// whole diff, repository notes), but the provider writes a cache entry
+/// only when a request finishes. When every file's first call went out at
+/// once, none could read the prefix another was writing: measured, those
+/// first calls were 1.73M of ~2.0M uncached input tokens. One call's
+/// latency buys the rest a cache hit. With one cell, or one file reviewed
+/// sequentially, nothing ever waits.
+#[derive(Debug)]
+pub struct CacheWarmup(std::sync::Once);
+
+impl Default for CacheWarmup {
+    fn default() -> Self {
+        Self(std::sync::Once::new())
+    }
+}
+
+impl CacheWarmup {
+    /// Run `call`, alone if it is the run's first; otherwise once the first
+    /// has returned. A first call that panics releases the gate to the next
+    /// caller rather than poisoning the run.
+    pub fn run<T>(&self, call: impl FnOnce() -> T) -> T {
+        let mut call = Some(call);
+        let mut first = None;
+        self.0.call_once_force(|_| first = call.take().map(|f| f()));
+        match first {
+            Some(out) => out,
+            None => (call
+                .take()
+                .expect("call is consumed only by the first caller"))(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +757,9 @@ pub fn execute_matrix(
             continue;
         }
 
-        let result = execute_cell_with_fallback(cell, reviewer, &budget);
+        let result = config
+            .warmup
+            .run(|| execute_cell_with_fallback(cell, reviewer, &budget));
 
         if let Some(ref writer) = config.audit_writer {
             let record = build_invocation_record(cell, &result, config);
@@ -1409,6 +1450,7 @@ mod tests {
             max_calls_per_review: 0,
             audit_writer: None,
             whole_diff: None,
+            warmup: Arc::default(),
         }
     }
 
