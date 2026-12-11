@@ -452,9 +452,13 @@ async fn main() -> anyhow::Result<()> {
                                 std::process::exit(3);
                             }
                         };
+                        // `ast-grep:python/x` -> `python/x` (#852: the
+                        // language is part of the rule's key).
                         meta.keys()
-                            .filter_map(|k| k.rsplit('/').next())
-                            .map(String::from)
+                            .map(|k| match dimensions::split_rule_id(k) {
+                                (Some(lang), rule) => format!("{lang}/{rule}"),
+                                (None, rule) => rule.to_string(),
+                            })
                             .collect()
                     };
                     let s =

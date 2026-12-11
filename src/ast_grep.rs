@@ -573,6 +573,20 @@ fn compatible_languages(ext: &str) -> Vec<SupportLang> {
     }
 }
 
+/// The language names a file at `path` is scanned as, in scan order: the
+/// `<lang>` of the `ast-grep:<lang>/<rule>` ids its findings carry. Empty
+/// when ast-grep does not scan the extension. `stats --by-rule` uses it to
+/// give a rule row without a recorded id the language a scan would have
+/// recorded (#852).
+pub fn rule_languages_for_path(path: &str) -> Vec<&'static str> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    compatible_languages(&ext).iter().map(lang_name).collect()
+}
+
 /// Map `SupportLang` to a stable lowercase string for rule_id construction.
 fn lang_name(lang: &SupportLang) -> &'static str {
     match lang {
