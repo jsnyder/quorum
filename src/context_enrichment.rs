@@ -314,12 +314,7 @@ pub fn render_question(
     } else {
         join_natural(libraries)
     };
-    let symbols: Vec<String> = symbols
-        .iter()
-        .filter(|s| is_plain_symbol(s))
-        .take(MAX_QUESTION_SYMBOLS)
-        .cloned()
-        .collect();
+    let symbols: Vec<String> = symbols.iter().take(MAX_QUESTION_SYMBOLS).cloned().collect();
     let symbols_text = if !symbols.is_empty() {
         join_natural(&symbols)
     } else if libraries.len() == 1 {
@@ -333,6 +328,96 @@ pub fn render_question(
         .replace("{symbols}", &symbols_text)
         .replace("{language}", language_text);
     rendered.chars().take(MAX_QUESTION_CHARS).collect()
+}
+
+/// What the question's `{symbols}` names (#843): the names the file
+/// imports from its hinted libraries; for a file that imports nothing from
+/// them, the constructs of a detected framework found in the file.
+pub fn question_symbols(
+    import_symbols: &[String],
+    curated_frameworks: &[String],
+    source: &str,
+) -> Vec<String> {
+    if !import_symbols.is_empty() {
+        return import_symbols.to_vec();
+    }
+    if curated_frameworks.iter().any(|f| f == "home-assistant") {
+        let found = home_assistant_constructs(source);
+        if found.is_empty() {
+            return vec![HOME_ASSISTANT_TOPIC.to_owned()];
+        }
+        return found;
+    }
+    Vec::new()
+}
+
+/// What an HA question names when the file uses none of the constructs
+/// below: the v1 curated topic, as a phrase.
+const HOME_ASSISTANT_TOPIC: &str = "automations, templates, triggers and conditions";
+
+/// How many constructs an HA question names.
+const MAX_HA_CONSTRUCTS: usize = 6;
+
+/// The Home Assistant constructs present in a file, in order of first
+/// appearance: trigger platforms, templates and template functions,
+/// conditions, blueprints and `input_*` helpers. A scan of the raw text: a
+/// YAML file imports nothing, so this is what the question can name.
+fn home_assistant_constructs(source: &str) -> Vec<String> {
+    static PATTERNS: std::sync::LazyLock<Vec<(regex::Regex, &'static str)>> =
+        std::sync::LazyLock::new(|| {
+            [
+                // `- trigger: state` (2024.10+) names the platform itself.
+                (r"(?m)^[ \t-]*trigger:[ \t]*([a-z_]+)[ \t]*$", "{} trigger"),
+                (r"\bvalue_template\b", "value_template"),
+                (r"(?m)^[ \t-]*template:", "template entities"),
+                (r"\bstates\(", "states()"),
+                (r"\bstate_attr\(", "state_attr()"),
+                (r"\bas_timestamp\(", "as_timestamp()"),
+                (r"(?m)^[ \t-]*condition:", "conditions"),
+                (r"\bblueprint\b", "blueprints"),
+                (
+                    r"\b(input_(?:boolean|number|select|text|datetime|button))\b",
+                    "{}",
+                ),
+            ]
+            .into_iter()
+            .map(|(re, label)| (regex::Regex::new(re).expect("static pattern"), label))
+            .collect()
+        });
+    let mut found: Vec<(usize, String)> = Vec::new();
+    for (re, label) in PATTERNS.iter() {
+        if let Some(c) = re.captures(source) {
+            let at = c.get(0).map_or(0, |m| m.start());
+            let name = c.get(1).map_or(String::new(), |m| m.as_str().to_owned());
+            found.push((at, label.replace("{}", &name)));
+        }
+    }
+    // A `platform:` under a `trigger:` key (the older syntax) is a trigger
+    // platform; elsewhere it names an integration, not a trigger.
+    if let Some(trigger_at) = source.find("trigger:") {
+        static PLATFORM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?m)^[ \t-]*platform:[ \t]*([a-z_]+)").expect("static pattern")
+        });
+        if let Some(c) = PLATFORM
+            .captures_iter(&source[trigger_at..])
+            .next()
+            .and_then(|c| {
+                c.get(1)
+                    .map(|m| (trigger_at + m.start(), m.as_str().to_owned()))
+            })
+        {
+            found.push((c.0, format!("{} trigger", c.1)));
+        }
+    }
+    found.sort_by_key(|(at, _)| *at);
+    let mut out: Vec<String> = Vec::new();
+    for (_, label) in found {
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    out.truncate(MAX_HA_CONSTRUCTS);
+    out
 }
 
 /// `a`, `a and b`, `a, b and c`.
@@ -545,6 +630,7 @@ fn plan_search(
                 || match_go_import_to_dep(imp, deps).is_some_and(|d| d.name == dep.name);
             if from_dep
                 && let Some(symbol) = imported_symbol(imp)
+                && is_plain_symbol(&symbol)
                 && !plan.symbols.contains(&symbol)
             {
                 plan.symbols.push(symbol);
@@ -595,11 +681,13 @@ fn is_version_like(v: &str) -> bool {
 /// search takes a permit from `semaphore` (the review's `--parallel`
 /// semaphore) while it runs. No library hint, no search: a question alone
 /// would let Context7 pick libraries the file does not use.
+#[allow(clippy::too_many_arguments)]
 pub async fn enrich_for_review_in_project(
     project_root: &std::path::Path,
     imports: &[String],
     curated_frameworks: &[String],
     language: &str,
+    source: &str,
     questions: &[DocQuestion],
     fetcher: Arc<dyn ContextFetcher>,
     semaphore: Option<Arc<tokio::sync::Semaphore>>,
@@ -613,10 +701,11 @@ pub async fn enrich_for_review_in_project(
         return result;
     }
 
+    let symbols = question_symbols(&plan.symbols, curated_frameworks, source);
     let mut searches = tokio::task::JoinSet::new();
     for q in questions {
         let req = SearchRequest {
-            query: render_question(&q.template, &plan.labels, &plan.symbols, language),
+            query: render_question(&q.template, &plan.labels, &symbols, language),
             libraries: plan.hints.clone(),
             version: plan.version.clone(),
             language: display_language(language),
@@ -1319,6 +1408,7 @@ primary = "Review it."
             &imports,
             &[],
             "rust",
+            "",
             &questions,
             stub_fetcher(&server),
             None,
@@ -1375,6 +1465,7 @@ primary = "Review it."
             &two,
             &[],
             "rust",
+            "",
             &questions[..1],
             stub_fetcher(&server),
             None,
@@ -1395,6 +1486,7 @@ primary = "Review it."
             &["HashMap: use std::collections::HashMap;".to_string()],
             &[],
             "rust",
+            "",
             &questions,
             stub_fetcher(&server),
             None,
@@ -1418,6 +1510,7 @@ primary = "Review it."
             &["PgPool: use sqlx::PgPool;".to_string()],
             &[],
             "rust",
+            "",
             &builtin_questions(&["security"]),
             stub_fetcher(&server),
             None,
@@ -1432,6 +1525,49 @@ primary = "Review it."
                 searches_without_docs: 1,
                 ..Default::default()
             }
+        );
+    }
+
+    #[test]
+    fn a_home_assistant_file_names_its_own_constructs_or_the_topic() {
+        let ha = ["home-assistant".to_string()];
+        let label = ["Home Assistant".to_string()];
+        let automation = "automation:\n  - alias: Late\n    trigger:\n      - platform: state\n        entity_id: binary_sensor.door\n    condition:\n      - condition: template\n        value_template: \"{{ as_timestamp(now()) - as_timestamp(states.binary_sensor.door.last_changed) > 60 }}\"\n";
+        let symbols = question_symbols(&[], &ha, automation);
+        let q = render_question(
+            quorum::skill_manifest::GENERAL_CONTEXT7_QUESTION,
+            &label,
+            &symbols,
+            "yaml",
+        );
+        for construct in ["state trigger", "value_template", "as_timestamp()"] {
+            assert!(q.contains(construct), "{construct} not named: {q}");
+        }
+
+        let plain = "light:\n  - platform: group\n    name: Kitchen\n";
+        let none = "sensor:\n  - name: Kitchen\n";
+        assert_eq!(
+            question_symbols(&[], &ha, none),
+            ["automations, templates, triggers and conditions"]
+        );
+        for template in ["How do {symbols} in {libraries} behave?", "{symbols}"] {
+            for source in [plain, none] {
+                let q = render_question(
+                    template,
+                    &label,
+                    &question_symbols(&[], &ha, source),
+                    "yaml",
+                );
+                assert!(
+                    !q.contains("{symbols}") && !q.starts_with(' ') && !q.contains("  "),
+                    "symbols slot left empty: {q:?}"
+                );
+            }
+        }
+        assert_eq!(
+            question_symbols(&["PgPool".into()], &ha, automation),
+            ["PgPool"],
+            "import-derived symbols win"
         );
     }
 

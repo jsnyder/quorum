@@ -1527,6 +1527,7 @@ pub async fn build_file_context(
             import_targets,
             &domain.frameworks,
             &language,
+            &redacted_code,
             &questions,
             fetcher,
             pipeline_config.semaphore.clone(),
