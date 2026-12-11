@@ -450,8 +450,9 @@ category = "security"
 
     #[test]
     fn load_suppressions_returns_empty_for_missing_file() {
-        let path = std::path::Path::new("/tmp/nonexistent_quorum_suppress.toml");
-        let rules = load_project_suppressions(path).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suppress.toml");
+        let rules = load_project_suppressions(&path).unwrap();
         assert!(rules.is_empty());
     }
 
