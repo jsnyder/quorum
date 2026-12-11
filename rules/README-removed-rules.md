@@ -147,3 +147,36 @@ Same change: `as-any-cast` (0/29 on eval/real, 25 in test files) became
 `console-log-non-test` gained the missing `judge: required` and
 `skip_test_files: true`; and `local-ast:rust/unwrap-in-non-test` (0 tp / 35 fp,
 every fp in `tests/*.rs`) no longer reports in test-path files.
+
+## A local-AST TypeScript check that duplicated a speculative YAML rule (removed 2026-12-11, #854)
+
+| check | duplicated | verdicts (`feedback.jsonl`, by title) |
+|---|---|---|
+| `local-ast:typescript/non-null-assertion` | `typescript/non-null-assertion` | 1 tp / 5 fp / 11 partial / 3 wontfix (2026-04 to 05; 8 of the 20 in test files, 13 recorded by an agent) |
+
+**Why it went.** The #846 entry above names it: same shape as the two it
+deleted. A local-AST check is never judged, so whatever it reports is shown
+even when the speculative YAML rule for the same thing is withheld. It
+matched exactly the node the YAML rule matches (`non_null_expression`), so
+the speculative tag (720 findings on eval/real, style rather than defect)
+withheld nothing.
+
+**Not removed: `local-ast:typescript/any-type`** (1 tp / 2 partial / 0 fp).
+The #846 entry above and #854 listed it as a duplicate of `as-any-cast`, but
+it reports `: any` annotations and `as-any-cast` matches `as any` casts, so it
+is a different pattern with no precision case against it.
+
+**Coverage lost:** `.tsx` files (the bundled TypeScript rules do not run on
+them) no longer get a non-null assertion finding.
+
+**Guard.** `ast_grep::tests::no_local_ast_check_duplicates_a_speculative_rule`
+enumerates every bundled `precision: speculative` rule, requires its fixture
+`rules/<lang>/tests/<id>.*`, runs the local-AST checks over that fixture, and
+fails when one fires on every line the rule matches. It decides by running
+the code rather than by name, so a new speculative rule or a new local check
+is covered without editing the test. It caught `non-null-assertion` and
+passes with `any-type` in place. It also flagged
+`local-ast:yaml/states-no-availability-check` against `ha-template-none-fallback`
+only because every case in that fixture read `states()`; the fixture now has a
+`state_attr()` case the broader local check does not report, and the two
+claims (no availability check; a unit suffix that renders `None K`) differ.

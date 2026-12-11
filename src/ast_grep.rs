@@ -2389,6 +2389,13 @@ rule:
                 "console-log-non-test",
                 3,
             ),
+            // #854: casts to `any`; not to `unknown` or a named type.
+            (
+                "rules/typescript/tests/as-any-cast.ts",
+                "ts",
+                "as-any-cast",
+                2,
+            ),
             // #846: member and bare calls in async functions and methods; not
             // a sync callback inside one, nor a sync function.
             (
@@ -2908,6 +2915,101 @@ metadata:
             assert_eq!(meta.judge, JudgeRequirement::Required, "{key}");
             assert_eq!(meta.skip_test_files, skips_tests, "{key} skip_test_files");
         }
+    }
+
+    /// #854: a local-AST check is never judged, so one that reports what a
+    /// `precision: speculative` rule reports shows the finding the tag was
+    /// meant to withhold (#853 deleted two such duplicates, #854 two more).
+    ///
+    /// "The same pattern" is decided by running the code, not by a table of
+    /// names: every bundled speculative rule is enumerated from the loaded
+    /// metadata, its fixture `rules/<lang>/tests/<id>.*` is required, and the
+    /// local-AST checks run over that fixture. A local check that fires on
+    /// every line the rule matches there duplicates it. A new speculative
+    /// rule is covered as soon as it exists (a missing fixture is a failure),
+    /// and so is a new local check, on every fixture.
+    #[test]
+    fn no_local_ast_check_duplicates_a_speculative_rule() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fake_home = tempfile::tempdir().unwrap();
+        let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
+
+        let mut speculative: Vec<&String> = metadata
+            .iter()
+            .filter(|(_, m)| m.precision == PrecisionTier::Speculative)
+            .map(|(key, _)| key)
+            .collect();
+        speculative.sort();
+        assert!(
+            speculative
+                .iter()
+                .any(|k| *k == "ast-grep:typescript/non-null-assertion"),
+            "positive control: the speculative set must load: {speculative:?}"
+        );
+
+        let mut failures = Vec::new();
+        for key in speculative {
+            let (lang, id) = key
+                .strip_prefix("ast-grep:")
+                .and_then(|rest| rest.split_once('/'))
+                .unwrap_or_else(|| panic!("unexpected metadata key {key}"));
+            let tests_dir = project_dir.join("rules").join(lang).join("tests");
+            let fixture = std::fs::read_dir(&tests_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id));
+            let Some(fixture) = fixture else {
+                failures.push(format!("{key}: no fixture rules/{lang}/tests/{id}.*"));
+                continue;
+            };
+            let ext = fixture.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let source = std::fs::read_to_string(&fixture).unwrap();
+            let rule_lines: HashSet<u32> =
+                scan_file(&source, ext, &rules, &metadata, &format!("src/lib.{ext}"))
+                    .iter()
+                    .filter(|f| f.rule_id.as_deref() == Some(key.as_str()))
+                    .map(|f| f.line_start)
+                    .collect();
+            if rule_lines.is_empty() {
+                failures.push(format!("{key}: matched nothing in {}", fixture.display()));
+                continue;
+            }
+            let language = crate::parser::Language::from_extension(ext)
+                .unwrap_or_else(|| panic!("no parser for {}", fixture.display()));
+            let tree = crate::parser::parse(&source, language).unwrap();
+            let local = crate::analysis::analyze_insecure_patterns_at(
+                &tree,
+                &source,
+                language,
+                &format!("src/lib.{ext}"),
+            );
+            let mut local_lines: HashMap<String, HashSet<u32>> = HashMap::new();
+            for f in &local {
+                if let Some(id) = &f.rule_id {
+                    local_lines
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(f.line_start);
+                }
+            }
+            for (local_id, lines) in local_lines {
+                if rule_lines.is_subset(&lines) {
+                    failures.push(format!(
+                        "{local_id} fires on every line {key} matches in {} (lines {:?}): \
+                         an unjudged duplicate of a speculative rule",
+                        fixture.display(),
+                        {
+                            let mut v: Vec<_> = rule_lines.iter().collect();
+                            v.sort();
+                            v
+                        }
+                    ));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Rust rules with low corpus precision (2026-09-14: 1/49 and 2/44;
