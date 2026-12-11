@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- **ESPHome Context7 docs are decided per file** (#863). A repository with an ESPHome device config anywhere (an `esphome/` directory, or one at the root) sent the ESPHome library hint and "esphome" in the Context7 question for every file it reviewed, so on a Home Assistant config repository about a quarter of the docs on HA package files were ESPHome. Now a file gets them only when its own content has a top-level `esphome:`, `esp32:`, `esp8266:` or `rp2040:` key, including a device config the repository scan misses (e.g. `devices/x.yaml`); `--framework esphome` still adds them to any file. ESPHome files with none of those keys (a `packages:` fragment such as `wifi.yaml`) no longer get ESPHome docs.
 - **An axis answer that does not parse prints what the model returned** (#865). A cell that failed with `not_json`, `wrong_schema` or another parse class printed only the class, so nothing on stderr said whether the model had sent prose, a refusal or a code fence. The per-file failure report now adds a `<axis>/<model> (<class>): <excerpt>` line, the answer redacted and then capped at 300 characters by `redact::for_log`, as the judge has done since #801. A fallback model's warning carries the same excerpt. The labels in `_meta.incomplete.cells` and the PR body are unchanged.
 
 ## [0.38.0] - 2026-12-10

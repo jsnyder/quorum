@@ -1534,6 +1534,14 @@ pub async fn build_file_context(
     } else {
         let project_root = find_project_root(file_path);
         let mut domain = crate::domain::detect_domain(&project_root);
+        // ESPHome is detected per repository but documented per file
+        // (#863): an HA package beside an esphome/ dir is not ESPHome, and a
+        // device config the repository scan misses (devices/x.yaml) is. An
+        // explicit --framework esphome below still adds it to any file.
+        domain.frameworks.retain(|fw| fw != "esphome");
+        if crate::domain::is_esphome_config(&redacted_code) {
+            domain.frameworks.push("esphome".to_owned());
+        }
         for fw in &pipeline_config.framework_overrides {
             if !domain.frameworks.contains(fw) {
                 domain.frameworks.push(fw.clone());
