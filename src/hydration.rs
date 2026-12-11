@@ -196,9 +196,13 @@ fn import_kinds(lang: Language) -> Vec<&'static str> {
     }
 }
 
+// Every walk below visits the tree with `crate::parser::preorder`, never by
+// recursing per nesting level: a deeply nested file overflowed the stack and
+// aborted the review (#784).
+
 #[allow(clippy::too_many_arguments)]
 fn collect_definitions(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     func_kinds: &[&str],
     type_kinds: &[&str],
@@ -208,53 +212,39 @@ fn collect_definitions(
     types: &mut Vec<(String, String)>,
     imports: &mut Vec<(String, String)>,
 ) {
-    let kind = node.kind();
-    let line1 = node.start_position().row as u32 + 1;
-    let line2 = node.end_position().row as u32 + 1;
+    for node in crate::parser::preorder(*root) {
+        let kind = node.kind();
+        let line1 = node.start_position().row as u32 + 1;
+        let line2 = node.end_position().row as u32 + 1;
 
-    // Language-aware name resolution: C/C++ function_definition has no `name`
-    // field, so reading the field directly collected nothing and left
-    // callee_signatures permanently empty for C++.
-    if func_kinds.contains(&kind)
-        && let Some(name_node) = crate::parser::function_name_node(*node, lang)
-    {
-        let name = source[name_node.byte_range()].to_string();
-        // Extract first line as signature
-        let text = &source[node.byte_range()];
-        let sig = text.lines().next().unwrap_or(text).to_string();
-        funcs.push((name, sig, line1, line2));
-    }
-
-    if type_kinds.contains(&kind)
-        && let Some(name_node) = node.child_by_field_name("name")
-    {
-        let name = source[name_node.byte_range()].to_string();
-        let text = source[node.byte_range()].to_string();
-        types.push((name, text));
-    }
-
-    if import_kinds_list.contains(&kind) {
-        let text = source[node.byte_range()].to_string();
-        // Extract imported names from the text
-        let names = extract_imported_names(&text);
-        for name in names {
-            imports.push((name, text.clone()));
+        // Language-aware name resolution: C/C++ function_definition has no `name`
+        // field, so reading the field directly collected nothing and left
+        // callee_signatures permanently empty for C++.
+        if func_kinds.contains(&kind)
+            && let Some(name_node) = crate::parser::function_name_node(node, lang)
+        {
+            let name = source[name_node.byte_range()].to_string();
+            // Extract first line as signature
+            let text = &source[node.byte_range()];
+            let sig = text.lines().next().unwrap_or(text).to_string();
+            funcs.push((name, sig, line1, line2));
         }
-    }
 
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            collect_definitions(
-                &child,
-                source,
-                func_kinds,
-                type_kinds,
-                import_kinds_list,
-                lang,
-                funcs,
-                types,
-                imports,
-            );
+        if type_kinds.contains(&kind)
+            && let Some(name_node) = node.child_by_field_name("name")
+        {
+            let name = source[name_node.byte_range()].to_string();
+            let text = source[node.byte_range()].to_string();
+            types.push((name, text));
+        }
+
+        if import_kinds_list.contains(&kind) {
+            let text = source[node.byte_range()].to_string();
+            // Extract imported names from the text
+            let names = extract_imported_names(&text);
+            for name in names {
+                imports.push((name, text.clone()));
+            }
         }
     }
 }
@@ -446,7 +436,7 @@ fn extract_imported_names(import_text: &str) -> Vec<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn collect_calls_in_range(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     _lang: Language,
     call_kinds: &[&str],
@@ -457,60 +447,52 @@ fn collect_calls_in_range(
     qnames_out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
 ) {
-    let call_start = node.start_position().row as u32 + 1;
-    let call_end = node.end_position().row as u32 + 1;
+    // Every node, regardless of whether its parent was in range: nested calls
+    // f(g(h())) are each visited, and calls inside outer scopes that happen to
+    // open before the changed range are still found.
+    for node in crate::parser::preorder(*root) {
+        let call_start = node.start_position().row as u32 + 1;
+        let call_end = node.end_position().row as u32 + 1;
 
-    // Overlap, not start-only: a multiline call expression like
-    //     helper(
-    //         1,
-    //         2,
-    //     )
-    // starts before the changed range but its inner lines may be in-range.
-    if call_kinds.contains(&node.kind()) && call_start <= end_line && call_end >= start_line {
-        // Extract the function name being called
-        if let Some(func_node) = node.child_by_field_name("function") {
-            let func_text = &source[func_node.byte_range()];
-            // Get the simple name (last identifier)
-            let call_name = func_text
-                .rsplit('.')
-                .next()
-                .unwrap_or(func_text)
-                .rsplit("::")
-                .next()
-                .unwrap_or(func_text)
-                .trim();
+        // Overlap, not start-only: a multiline call expression like
+        //     helper(
+        //         1,
+        //         2,
+        //     )
+        // starts before the changed range but its inner lines may be in-range.
+        if call_kinds.contains(&node.kind()) && call_start <= end_line && call_end >= start_line {
+            // Extract the function name being called
+            if let Some(func_node) = node.child_by_field_name("function") {
+                let func_text = &source[func_node.byte_range()];
+                // Get the simple name (last identifier)
+                let call_name = func_text
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(func_text)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(func_text)
+                    .trim();
 
-            // Find matching definition
-            if !seen.contains(call_name) {
-                for (name, sig, _, _) in all_funcs {
-                    if name == call_name {
-                        out.push(sig.clone());
-                        qnames_out.push(call_name.to_string());
-                        seen.insert(call_name.to_string());
-                        break;
+                // Find matching definition
+                if !seen.contains(call_name) {
+                    for (name, sig, _, _) in all_funcs {
+                        if name == call_name {
+                            out.push(sig.clone());
+                            qnames_out.push(call_name.to_string());
+                            seen.insert(call_name.to_string());
+                            break;
+                        }
                     }
                 }
             }
-        }
-    }
-
-    // Always recurse, regardless of whether this node was itself in-range —
-    // tree-sitter's recursive descent already covers nested calls f(g(h())),
-    // and we want to keep finding calls inside outer scopes that happen to
-    // open before the changed range.
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            collect_calls_in_range(
-                &child, source, _lang, call_kinds, start_line, end_line, all_funcs, out,
-                qnames_out, seen,
-            );
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_type_refs_in_range(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     _lang: Language,
     _type_kinds: &[&str],
@@ -520,36 +502,22 @@ fn collect_type_refs_in_range(
     out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
 ) {
-    let node_line = node.start_position().row as u32 + 1;
+    for node in crate::parser::preorder(*root) {
+        let node_line = node.start_position().row as u32 + 1;
 
-    // Look for type identifiers in the changed range
-    if node_line >= start_line && node_line <= end_line && node.child_count() == 0 {
-        let text = &source[node.byte_range()];
-        // Check if this identifier matches a known type definition
-        if !seen.contains(text) {
-            for (name, full_def) in all_types {
-                if name == text {
-                    out.push(full_def.clone());
-                    seen.insert(text.to_string());
-                    break;
+        // Look for type identifiers in the changed range
+        if node_line >= start_line && node_line <= end_line && node.child_count() == 0 {
+            let text = &source[node.byte_range()];
+            // Check if this identifier matches a known type definition
+            if !seen.contains(text) {
+                for (name, full_def) in all_types {
+                    if name == text {
+                        out.push(full_def.clone());
+                        seen.insert(text.to_string());
+                        break;
+                    }
                 }
             }
-        }
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            collect_type_refs_in_range(
-                &child,
-                source,
-                _lang,
-                _type_kinds,
-                start_line,
-                end_line,
-                all_types,
-                out,
-                seen,
-            );
         }
     }
 }
@@ -559,44 +527,42 @@ fn collect_type_refs_in_range(
 /// to scope imports to identifiers actually referenced in the changed range
 /// without false-matching tokens that appear in comments or string content.
 fn collect_identifiers_in_range(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     start_line: u32,
     end_line: u32,
     out: &mut std::collections::HashSet<String>,
 ) {
-    let kind = node.kind();
-    // Skip subtrees that cannot legitimately reference an imported name.
-    // tree-sitter kind names are language-stable for these.
-    if kind.contains("comment")
-        || kind == "string_literal"
-        || kind == "string"
-        || kind == "raw_string_literal"
-        || kind == "template_string"
-    {
-        return;
-    }
-
-    let n_start = node.start_position().row as u32 + 1;
-    let n_end = node.end_position().row as u32 + 1;
-    if n_end < start_line || n_start > end_line {
-        return;
-    }
-
-    if node.child_count() == 0 {
-        // Leaf — capture identifier-shaped text only when this leaf overlaps the range.
-        if n_start <= end_line && n_end >= start_line {
-            let text = &source[node.byte_range()];
-            if is_identifier_like(text) {
-                out.insert(text.to_string());
-            }
+    let mut walk = crate::parser::preorder(*root);
+    while let Some(node) = walk.next() {
+        let kind = node.kind();
+        // Skip subtrees that cannot legitimately reference an imported name.
+        // tree-sitter kind names are language-stable for these.
+        if kind.contains("comment")
+            || kind == "string_literal"
+            || kind == "string"
+            || kind == "raw_string_literal"
+            || kind == "template_string"
+        {
+            walk.skip_children();
+            continue;
         }
-        return;
-    }
 
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            collect_identifiers_in_range(&child, source, start_line, end_line, out);
+        let n_start = node.start_position().row as u32 + 1;
+        let n_end = node.end_position().row as u32 + 1;
+        if n_end < start_line || n_start > end_line {
+            walk.skip_children();
+            continue;
+        }
+
+        if node.child_count() == 0 {
+            // Leaf — capture identifier-shaped text only when this leaf overlaps the range.
+            if n_start <= end_line && n_end >= start_line {
+                let text = &source[node.byte_range()];
+                if is_identifier_like(text) {
+                    out.insert(text.to_string());
+                }
+            }
         }
     }
 }
@@ -648,22 +614,16 @@ fn collect_import_refs_in_range(
 /// in source order. Used by the diff-first focus view to expand a changed
 /// range to the function that contains it.
 pub fn function_spans(tree: &tree_sitter::Tree, lang: Language) -> Vec<(u32, u32)> {
-    fn walk(node: tree_sitter::Node, kinds: &[&str], out: &mut Vec<(u32, u32)>) {
-        if kinds.contains(&node.kind()) {
-            out.push((
+    let kinds = function_def_kinds(lang);
+    crate::parser::preorder(tree.root_node())
+        .filter(|node| kinds.contains(&node.kind()))
+        .map(|node| {
+            (
                 node.start_position().row as u32 + 1,
                 node.end_position().row as u32 + 1,
-            ));
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            walk(child, kinds, out);
-        }
-    }
-    let kinds = function_def_kinds(lang);
-    let mut out = Vec::new();
-    walk(tree.root_node(), &kinds, &mut out);
-    out
+            )
+        })
+        .collect()
 }
 
 /// Parse a unified diff to extract changed line ranges per file.
@@ -687,7 +647,7 @@ pub fn parse_unified_diff(diff: &str) -> Result<DiffRanges, crate::diff::Malform
 }
 
 fn find_callers_of(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     _lang: Language,
     call_kinds: &[&str],
@@ -695,45 +655,33 @@ fn find_callers_of(
     all_funcs: &[(String, String, u32, u32)],
     callers: &mut Vec<String>,
 ) {
-    if call_kinds.contains(&node.kind())
-        && let Some(func_node) = node.child_by_field_name("function")
-    {
-        let func_text = &source[func_node.byte_range()];
-        let call_name = func_text
-            .rsplit('.')
-            .next()
-            .unwrap_or(func_text)
-            .rsplit("::")
-            .next()
-            .unwrap_or(func_text)
-            .trim();
+    for node in crate::parser::preorder(*root) {
+        if call_kinds.contains(&node.kind())
+            && let Some(func_node) = node.child_by_field_name("function")
+        {
+            let func_text = &source[func_node.byte_range()];
+            let call_name = func_text
+                .rsplit('.')
+                .next()
+                .unwrap_or(func_text)
+                .rsplit("::")
+                .next()
+                .unwrap_or(func_text)
+                .trim();
 
-        if call_name == target_name {
-            // Find which function this call is inside
-            let call_line = node.start_position().row as u32 + 1;
-            for (fname, _, fstart, fend) in all_funcs {
-                if fname != target_name
-                    && call_line >= *fstart
-                    && call_line <= *fend
-                    && !callers.contains(fname)
-                {
-                    callers.push(fname.clone());
+            if call_name == target_name {
+                // Find which function this call is inside
+                let call_line = node.start_position().row as u32 + 1;
+                for (fname, _, fstart, fend) in all_funcs {
+                    if fname != target_name
+                        && call_line >= *fstart
+                        && call_line <= *fend
+                        && !callers.contains(fname)
+                    {
+                        callers.push(fname.clone());
+                    }
                 }
             }
-        }
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            find_callers_of(
-                &child,
-                source,
-                _lang,
-                call_kinds,
-                target_name,
-                all_funcs,
-                callers,
-            );
         }
     }
 }
@@ -1726,6 +1674,103 @@ fn uses_map() {
             1,
             "expected exactly one signature containing 'g'; got {:?}",
             ctx.callee_signatures,
+        );
+    }
+
+    /// #784: hydration of an ordinarily nested file, pinned on the recursive
+    /// walk before it was made iterative. Order matters: callees, types and
+    /// imports are rendered into the prompt in the order collected.
+    const NESTED_RUST: &str = "\
+use std::collections::{HashMap, BTreeSet};
+use std::io::Read;
+
+struct Config { depth: u32 }
+enum Mode { Fast, Slow }
+
+fn helper(c: &Config) -> u32 { c.depth }
+fn other(m: Mode) -> bool { matches!(m, Mode::Fast) }
+
+fn process(items: Vec<u32>) -> HashMap<u32, u32> {
+    let mut out = HashMap::new();
+    for i in items {
+        if i > 0 {
+            match i % 3 {
+                0 => { out.insert(i, helper(&Config { depth: i })); }
+                1 => { if other(Mode::Slow) { out.insert(i, (((i + 1) * 2) - 1)); } }
+                _ => { let _ = (|| helper(&Config { depth: wrap(i) }))(); }
+            }
+        }
+    }
+    // Read is named here, BTreeSet only in this comment
+    out
+}
+
+fn wrap(x: u32) -> u32 { x }
+
+fn outer() { let _ = process(vec![1, 2, 3]); }
+fn twice() { let _ = wrap(wrap(1)); }
+";
+
+    fn hydrate_nested(ranges: &[(u32, u32)]) -> HydrationContext {
+        let tree = parse(NESTED_RUST, Language::Rust).unwrap();
+        hydrate(&tree, NESTED_RUST, Language::Rust, ranges)
+    }
+
+    #[test]
+    fn hydrate_nested_file_whole_range_is_unchanged() {
+        let ctx = hydrate_nested(&[(1, 30)]);
+        assert_eq!(
+            ctx.callee_signatures,
+            vec![
+                "fn helper(c: &Config) -> u32 { c.depth }",
+                "fn other(m: Mode) -> bool { matches!(m, Mode::Fast) }",
+                "fn wrap(x: u32) -> u32 { x }",
+                "fn process(items: Vec<u32>) -> HashMap<u32, u32> {",
+            ]
+        );
+        assert_eq!(
+            ctx.type_definitions,
+            vec!["struct Config { depth: u32 }", "enum Mode { Fast, Slow }"]
+        );
+        assert_eq!(
+            ctx.import_targets,
+            vec![
+                "HashMap: use std::collections::{HashMap, BTreeSet};",
+                // The `use` line is in range, so BTreeSet is named there.
+                "BTreeSet: use std::collections::{HashMap, BTreeSet};",
+                "Read: use std::io::Read;",
+            ]
+        );
+        assert_eq!(ctx.callers, vec!["process", "outer", "twice"]);
+        assert_eq!(
+            ctx.qualified_names,
+            vec![
+                "helper", "other", "wrap", "process", "HashMap", "BTreeSet", "Read"
+            ]
+        );
+    }
+
+    #[test]
+    fn hydrate_nested_file_partial_ranges_are_unchanged() {
+        // The innermost match arms, then the `wrap` definition alone.
+        let ctx = hydrate_nested(&[(16, 17), (25, 25)]);
+        assert_eq!(
+            ctx.callee_signatures,
+            vec![
+                "fn other(m: Mode) -> bool { matches!(m, Mode::Fast) }",
+                "fn helper(c: &Config) -> u32 { c.depth }",
+                "fn wrap(x: u32) -> u32 { x }",
+            ]
+        );
+        assert_eq!(
+            ctx.type_definitions,
+            vec!["enum Mode { Fast, Slow }", "struct Config { depth: u32 }"]
+        );
+        assert!(ctx.import_targets.is_empty(), "{:?}", ctx.import_targets);
+        assert_eq!(ctx.callers, vec!["process", "twice"]);
+        assert_eq!(
+            function_spans(&parse(NESTED_RUST, Language::Rust).unwrap(), Language::Rust),
+            vec![(7, 7), (8, 8), (10, 23), (25, 25), (27, 27), (28, 28)]
         );
     }
 }
