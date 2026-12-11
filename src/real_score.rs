@@ -82,13 +82,14 @@ pub fn input_from_entry(e: &FeedbackEntry) -> Input {
     }
 }
 
-/// `rust/ignored-io-result` -> `ignored-io-result`; else a kebab-case title
+/// `rust/ignored-io-result` -> `ignored-io-result` (`canonical_rule_id`, the
+/// key `stats --by-rule` uses too, #852); else a kebab-case title
 /// prefix ("unwrap-on-duration-since: ..."), the shape bundled rules render.
 /// Most stored rule rows predate `rule_id` (#523), so the title is the only
 /// consistent key between training rows and live findings.
 fn rule_key(i: &Input) -> Option<String> {
     if let Some(r) = i.rule_id.as_deref().filter(|r| !r.is_empty()) {
-        return Some(r.rsplit('/').next().unwrap_or(r).to_string());
+        return Some(crate::finding::canonical_rule_id(r).to_string());
     }
     // A model produced it: a hyphenated title ("use-after-free in parser")
     // is prose, not a rule id. An external agent's verdict does not block

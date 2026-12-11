@@ -20,6 +20,22 @@ pub fn collect_finding_ids(findings: &[Finding]) -> Vec<String> {
     findings.iter().map(|f| f.id.clone()).collect()
 }
 
+/// The one key a rule is counted and learned under: the bare rule id.
+///
+/// A rule reaches `feedback.jsonl` in three spellings: `ast-grep:<lang>/<rule>`,
+/// `local-ast:<lang>/<rule>`, and (rows recorded before #523, which carry no
+/// `rule_id`) a bare `<rule>` recovered from the finding title. The title has
+/// no source or language, so only the bare form is common to all three. Both
+/// `stats --by-rule` and the `real_score` `rule=` feature key on this, so the
+/// two cannot split one rule differently (#852).
+///
+/// Only the text after the last `/` is kept. An id with no `/`
+/// (`local-ast:complexity`) is returned unchanged, which is the key the
+/// deployed `real_score` models were trained on.
+pub fn canonical_rule_id(raw: &str) -> &str {
+    raw.rsplit('/').next().unwrap_or(raw)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
@@ -531,6 +547,24 @@ impl FindingBuilder {
 
 #[cfg(test)]
 mod tests {
+    /// #852: every spelling of one rule maps to the same key; an id with no
+    /// language segment keeps the key existing `real_score` models use.
+    #[test]
+    fn canonical_rule_id_strips_source_and_language() {
+        for raw in [
+            "ast-grep:rust/string-byte-slice",
+            "local-ast:rust/string-byte-slice",
+            "rust/string-byte-slice",
+            "string-byte-slice",
+        ] {
+            assert_eq!(super::canonical_rule_id(raw), "string-byte-slice", "{raw}");
+        }
+        assert_eq!(
+            super::canonical_rule_id("local-ast:complexity"),
+            "local-ast:complexity"
+        );
+    }
+
     /// `as_str` is the serde name, so a prompt that names a severity names it
     /// the way the parser reads it back.
     #[test]

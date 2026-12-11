@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{DateTime, Utc};
 
 use crate::feedback::{FeedbackEntry, Verdict};
+use crate::finding::canonical_rule_id;
 use crate::review_log::{ReviewRecord, SeverityCounts};
 use crate::skill_audit::{
     ExitStatus, IntegratorDecision, IntegratorDecisionRecord, SkillInvocationRecord,
@@ -713,16 +714,25 @@ pub fn group_by_rule(
     known_rule_ids: &HashSet<String>,
 ) -> Vec<RuleDimensionSlice> {
     group_by(entries, |entry| {
-        let (rule_id, was_derived) = match &entry.rule_id {
-            Some(r) if !r.is_empty() => (r.clone(), false),
-            _ => (derive_rule_id(&entry.finding_title, known_rule_ids)?, true),
+        // #852: a recorded `ast-grep:<lang>/<rule>` and a `<rule>` derived
+        // from a legacy title are one rule, so both count under the bare id
+        // (the only form a title can recover). `--rule` matches either the
+        // recorded id or that key, so a qualified glob keeps working.
+        let (recorded, key, was_derived) = match &entry.rule_id {
+            Some(r) if !r.is_empty() => (Some(r.as_str()), canonical_rule_id(r).to_string(), false),
+            _ => (
+                None,
+                derive_rule_id(&entry.finding_title, known_rule_ids)?,
+                true,
+            ),
         };
         if let Some(pattern) = glob_filter
-            && !glob_match(pattern, &rule_id)
+            && !glob_match(pattern, &key)
+            && !recorded.is_some_and(|r| glob_match(pattern, r))
         {
             return None;
         }
-        Some((rule_id, was_derived))
+        Some((key, was_derived))
     })
 }
 
@@ -2069,7 +2079,7 @@ mod tests {
         )];
         let slices = group_by_rule(&entries, None, &known);
         assert_eq!(slices.len(), 1);
-        assert_eq!(slices[0].key, "rust/ignored-io-result");
+        assert_eq!(slices[0].key, "ignored-io-result");
         assert_eq!(slices[0].derived, 0);
     }
 
@@ -2089,6 +2099,60 @@ mod tests {
         assert_eq!(keys, vec!["string-byte-slice-broad"]);
     }
 
+    /// #852: one rule, three spellings in the corpus -- the recorded
+    /// `ast-grep:rust/<rule>` and `local-ast:rust/<rule>` ids and the bare id
+    /// derived from a legacy title. They are one rule and must be one row,
+    /// or each half understates the sample and the halves can disagree.
+    #[test]
+    fn qualified_and_derived_forms_of_one_rule_aggregate_into_one_row() {
+        let known: HashSet<String> = ["silent-error-conversion".into()].into_iter().collect();
+        let entries = vec![
+            fb_rule(None, "silent-error-conversion: .ok()", Verdict::Fp),
+            fb_rule(None, "silent-error-conversion in load", Verdict::Fp),
+            fb_rule(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "silent-error-conversion: x",
+                Verdict::Tp,
+            ),
+            fb_rule(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "silent-error-conversion: y",
+                Verdict::Fp,
+            ),
+            fb_rule(
+                Some("local-ast:rust/silent-error-conversion"),
+                "z",
+                Verdict::Wontfix,
+            ),
+        ];
+        let slices = group_by_rule(&entries, None, &known);
+        let keys: Vec<_> = slices.iter().map(|s| s.key.as_str()).collect();
+        assert_eq!(keys, vec!["silent-error-conversion"], "one row per rule");
+        let s = &slices[0];
+        assert_eq!((s.tp, s.fp, s.wontfix, s.total), (1, 3, 1, 5));
+        assert_eq!(s.derived, 2, "only the two rows without a rule_id");
+    }
+
+    /// `--rule` still accepts the qualified glob it accepted before #852,
+    /// matched against the recorded id, and the bare glob matches the key.
+    #[test]
+    fn glob_filter_matches_recorded_qualified_id_or_canonical_key() {
+        let entries = vec![
+            feedback_entry_with_rule(Some("local-ast:python/eval-exec"), Verdict::Tp),
+            feedback_entry_with_rule(Some("ast-grep:typescript/as-any-cast"), Verdict::Tp),
+        ];
+        let q = group_by_rule(&entries, Some("local-ast:python/*"), &HashSet::new());
+        assert_eq!(
+            q.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+            ["eval-exec"]
+        );
+        let b = group_by_rule(&entries, Some("as-any-*"), &HashSet::new());
+        assert_eq!(
+            b.iter().map(|s| s.key.as_str()).collect::<Vec<_>>(),
+            ["as-any-cast"]
+        );
+    }
+
     #[test]
     fn group_by_rule_buckets_by_rule_id() {
         let entries = vec![
@@ -2099,10 +2163,7 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, None, &HashSet::new());
         assert_eq!(slices.len(), 2, "None entries should be excluded");
-        let eval_slice = slices
-            .iter()
-            .find(|s| s.key == "local-ast:python/eval-exec")
-            .unwrap();
+        let eval_slice = slices.iter().find(|s| s.key == "eval-exec").unwrap();
         assert_eq!(eval_slice.tp, 1);
         assert_eq!(eval_slice.fp, 1);
         assert!((eval_slice.precision - 0.5).abs() < 0.01);
@@ -2116,7 +2177,7 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, Some("local-ast:python/*"), &HashSet::new());
         assert_eq!(slices.len(), 1);
-        assert_eq!(slices[0].key, "local-ast:python/eval-exec");
+        assert_eq!(slices[0].key, "eval-exec");
     }
 
     #[test]

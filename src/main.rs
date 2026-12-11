@@ -453,8 +453,7 @@ async fn main() -> anyhow::Result<()> {
                             }
                         };
                         meta.keys()
-                            .filter_map(|k| k.rsplit('/').next())
-                            .map(String::from)
+                            .map(|k| quorum::finding::canonical_rule_id(k).to_string())
                             .collect()
                     };
                     let s =
