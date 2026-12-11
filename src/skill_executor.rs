@@ -1029,6 +1029,28 @@ mod tests {
         );
     }
 
+    /// #809: the single-prompt path labels a failed call as a cell would.
+    #[test]
+    fn describe_call_failure_labels_as_a_cell_would() {
+        use crate::llm_error::{LlmCallError, LlmErrorKind};
+        let budget = anyhow::Error::new(LlmCallError {
+            kind: LlmErrorKind::ProviderBudget,
+            status: Some(400),
+            message: "Budget has been exceeded!".to_owned(),
+            context: "API Error",
+        });
+        let (kind, detail) = describe_call_failure(&budget);
+        assert_eq!(kind, "provider_budget");
+        assert!(detail.contains("Budget has been exceeded!"), "{detail}");
+
+        let cut = anyhow::Error::new(crate::skill_output::TruncatedResponse {
+            model: "m".to_owned(),
+            detail: "finish_reason=length".to_owned(),
+        });
+        assert_eq!(describe_call_failure(&cut).0, "truncated");
+        assert_eq!(describe_call_failure(&anyhow::anyhow!("boom")).0, "other");
+    }
+
     /// The provider caches the file-stable system message, so every axis
     /// for one file must be adjacent: files outer, skills inner.
     #[test]

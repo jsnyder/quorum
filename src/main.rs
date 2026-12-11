@@ -1833,6 +1833,44 @@ fn deep_input<'a>(
     }
 }
 
+/// #810: a `--deep` review that failed is a failed file. It used to fall
+/// back to a standard review with a warning, so the run read as complete
+/// although the review asked for never ran. Prints the failure's kind and
+/// the provider's message (redacted and capped) once, and returns the
+/// reason the file is recorded with in `_meta.incomplete.files_failed`.
+fn deep_review_failed(
+    file_path: &std::path::Path,
+    e: &anyhow::Error,
+    model_calls_failed: &std::sync::atomic::AtomicUsize,
+) -> anyhow::Error {
+    model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
+    eprintln!(
+        "Error: --deep review of {} failed ({kind}): {detail}",
+        redact::for_log(&file_path.display().to_string(), 1024)
+    );
+    anyhow::anyhow!("--deep review failed ({kind}); no standard review was run in its place")
+}
+
+/// The single-prompt model calls of `result` that failed (#809), recorded
+/// as failed files: the run exits 3 and `_meta.incomplete` names them. The
+/// completed part of the file's review is still shown.
+fn record_failed_model_calls(
+    result: &pipeline::FileReviewResult,
+    had_errors: &mut bool,
+    failed_files: &mut Vec<String>,
+    model_calls_failed: &std::sync::atomic::AtomicUsize,
+) {
+    if !result.failed_model_calls.is_empty() {
+        *had_errors = true;
+        model_calls_failed.fetch_add(
+            result.failed_model_calls.len(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        failed_files.extend(result.failed_model_calls.iter().cloned());
+    }
+}
+
 /// Bare findings as a file result, for `settle_file_findings`: a deep
 /// review's (`agent_loop` returns no usage and, until #639, no `in_diff`
 /// stamp) and a daemon review's (#786, stamped by the daemon).
@@ -1856,6 +1894,7 @@ fn file_result_from_findings(
         context_telemetry: None,
         enrichment_metrics: Default::default(),
         judge_metrics: Default::default(),
+        failed_model_calls: Vec::new(),
     }
 }
 
@@ -2246,7 +2285,8 @@ mod post_to_pr_tests {
 
     /// #769: a PR diff that does not parse posts nothing, and the run is
     /// exit 3 whatever the review found (as a failed file is, #753). Any
-    /// other post failure keeps the review's code, as before.
+    /// other post failure is exit 3 too (#811); a post that works keeps the
+    /// review's code.
     #[tokio::test]
     async fn a_malformed_pr_diff_is_exit_3_and_posts_nothing() {
         let server = wiremock::MockServer::start().await;
@@ -2263,10 +2303,10 @@ mod post_to_pr_tests {
                 .unwrap_or_default()
                 .is_empty()
         );
-        // The server has no routes, so this post fails with a 404: the
-        // review's code stands.
+        // The server has no routes, so this post fails with a 404: a failed
+        // post that was asked for is exit 3 too (#811), not the review's 1.
         let fine = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
-        assert_eq!(post_to_pr(&client, &req(&server.uri(), fine), 1).await, 1);
+        assert_eq!(post_to_pr(&client, &req(&server.uri(), fine), 1).await, 3);
     }
 }
 
@@ -3574,15 +3614,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     //
     // Set on success, deliberately not before the call. CodeRabbit asked for
     // the latter on #547; it would invert #531 again in the other direction.
-    // When `agent_loop` fails both deep paths warn and fall through to the
-    // standard reviewer, which records real usage -- so `llm_ran` is already
-    // true wherever the model produced anything. The only case the two differ
-    // is deep failing AND the fallback reviewer failing, and there every
-    // finding came from AST analysis. Printing `using <model>` for a run the
-    // model contributed nothing to is the same defect as printing it for a run
-    // with no API key. The attempt is not lost either way: both paths print
-    // "Warning: Deep review failed: ... Falling back."
+    // A failed `agent_loop` is a failed file (#810), counted in
+    // `model_calls_failed` below rather than here: printing `using <model>`
+    // for a run the model contributed nothing to is the same defect as
+    // printing it for a run with no API key.
     let deep_llm_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Model calls off the axes that failed: single-prompt and ensemble
+    // calls (#809) and `--deep` reviews (#810). With the failed axis cells,
+    // what the summary line's "all model calls failed" is decided from.
+    let model_calls_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     // Linter coverage discovery, scoped to whichever project the first
     // reviewed file lives in. Nothing here runs the linters -- only reports
@@ -3745,11 +3785,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                     Err(e) => {
                         progress.clear_line();
-                        eprintln!(
-                            "Warning: Deep review failed for {}: {}. Falling back to standard review.",
-                            file_path.display(),
-                            e
-                        );
+                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
+                        had_errors = true;
+                        failed_files.push(format!("{}: {e}", file_path.display()));
+                        continue;
                     }
                 }
             }
@@ -3781,8 +3820,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 pipeline::review_file(file_path, &source, None, llm_for_pipeline, &pipeline_cfg)
                     .await
             };
-            match review_result {
+            match pipeline::keep_partial(review_result) {
                 Ok(mut result) => {
+                    record_failed_model_calls(
+                        &result,
+                        &mut had_errors,
+                        &mut failed_files,
+                        &model_calls_failed,
+                    );
                     // If skills active, run executor + integrator.
                     if use_skills
                         && let (Some(ra), Some(adapter)) = (&resolved_axes, &skill_adapter)
@@ -4053,6 +4098,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let skill_cells_total = skill_cells_total.clone();
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
+            let model_calls_failed = model_calls_failed.clone();
             let repo_scopes = repo_scopes.clone();
 
             let handle = rt.spawn_blocking(move || {
@@ -4129,11 +4175,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             return (idx, Ok((result, suppressed)));
                         }
                         Err(e) => {
-                            eprintln!(
-                                "[{}] Warning: Deep review failed: {}. Falling back.",
-                                file_path.display(),
-                                e
-                            );
+                            return (idx, Err(deep_review_failed(&file_path, &e, &model_calls_failed)));
                         }
                     }
                 }
@@ -4174,7 +4216,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                 });
 
-                match review_result {
+                // #809: failed model calls travel on the result, recorded
+                // when the results are collected below.
+                match pipeline::keep_partial(review_result) {
                     Ok(mut result) => {
                         // If skills active, run executor + integrator.
                         if use_skills
@@ -4386,6 +4430,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
         // Output in file order (sequential -- no interleaving)
         for (result, suppressed_findings) in indexed_results.into_iter().flatten() {
+            record_failed_model_calls(
+                &result,
+                &mut had_errors,
+                &mut failed_files,
+                &model_calls_failed,
+            );
             if !suppressed_findings.is_empty() {
                 eprintln!(
                     "Suppressed {} finding(s) in {}",
@@ -4471,9 +4521,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             || file_results
                 .iter()
                 .any(|r| r.usage.prompt_tokens > 0 || r.usage.completion_tokens > 0);
-        let engine_label = if !llm_ran && review_incomplete.axes_failed > 0 {
-            // #761: every model call failed. "AST-only" would read as a
-            // review that was configured without a model.
+        // Every failed model call, on every path: axis cells (#761),
+        // single-prompt and ensemble calls, `--deep` reviews (#809, #810).
+        let any_model_call_failed = review_incomplete.axes_failed
+            + model_calls_failed.load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
+        let engine_label = if !llm_ran && any_model_call_failed {
+            // Every model call failed. "AST-only" would read as a review
+            // that was configured without a model.
             "with all model calls failed".to_string()
         } else if !llm_ran {
             "AST-only".to_string()
@@ -4873,6 +4928,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         }
     };
 
+    // #811: `--github-pr` asked for a post, so a post that fails, at any
+    // step, is exit 3 with the reason, whatever the review found. It used
+    // to keep the review's own code, so a clean review whose post never
+    // happened exited 0 and a merge gate could not tell. The review's
+    // output has already been written above.
     if let Some(pr_number) = opts.github_pr {
         let review_exit = floor_incomplete(output::compute_exit_code(&all_findings));
         let ctx = match github_report::resolve_github_context(
@@ -4882,36 +4942,34 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(
-                    "Error: GitHub post failed: {} (review exit code preserved: {})",
+                    "Error: GitHub post failed: {} (exit 3; the review alone exits {})",
                     e, review_exit
                 );
-                return review_exit;
+                return 3;
             }
         };
 
-        // #775: the same base and client as `report`. Like every other
-        // failure before the post in this branch, a rejected
-        // QUORUM_GITHUB_API_BASE posts nothing and keeps the review's own
-        // exit code: the review ran and its result stands, and the error
-        // names the variable on stderr.
+        // #775: the same base and client as `report`. A rejected
+        // QUORUM_GITHUB_API_BASE posts nothing and is exit 3 (#811), like
+        // every other failure in this branch; the error names the variable.
         let api_base = match github_api_base_from_env() {
             Ok(b) => b,
             Err(e) => {
                 eprintln!(
-                    "Error: GitHub post failed: {} (review exit code preserved: {})",
+                    "Error: GitHub post failed: {} (exit 3; the review alone exits {})",
                     e, review_exit
                 );
-                return review_exit;
+                return 3;
             }
         };
         let client = match github_api_client() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(
-                    "Error: GitHub post failed: {} (review exit code preserved: {})",
+                    "Error: GitHub post failed: {} (exit 3; the review alone exits {})",
                     e, review_exit
                 );
-                return review_exit;
+                return 3;
             }
         };
 
@@ -4920,10 +4978,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!(
-                        "Error: GitHub post failed: cannot read diff file: {} (review exit code preserved: {})",
+                        "Error: GitHub post failed: cannot read diff file: {} (exit 3; the review alone exits {})",
                         e, review_exit
                     );
-                    return review_exit;
+                    return 3;
                 }
             }
         } else {
@@ -4940,10 +4998,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 Ok(d) => d,
                 Err(e) => {
                     eprintln!(
-                        "Error: GitHub post failed: cannot fetch PR diff: {} (review exit code preserved: {})",
+                        "Error: GitHub post failed: cannot fetch PR diff: {} (exit 3; the review alone exits {})",
                         e, review_exit
                     );
-                    return review_exit;
+                    return 3;
                 }
             }
         };
@@ -4961,10 +5019,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             Ok(sha) => sha,
             Err(e) => {
                 eprintln!(
-                    "Error: GitHub post failed: cannot fetch PR head SHA: {} (review exit code preserved: {})",
+                    "Error: GitHub post failed: cannot fetch PR head SHA: {} (exit 3; the review alone exits {})",
                     e, review_exit
                 );
-                return review_exit;
+                return 3;
             }
         };
 
@@ -4995,7 +5053,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 /// Post the review to the PR and return the run's exit code. A PR diff that
 /// does not parse (#769) posts nothing and is exit 3, floored like a failed
 /// file (#753/#761): no comment position read from it could be trusted.
-/// Any other post failure keeps `review_exit`.
+/// Any other post failure is exit 3 too (#811): the post was asked for.
 async fn post_to_pr(
     client: &reqwest::Client,
     req: &github_report::PostReviewRequest,
@@ -5026,10 +5084,10 @@ async fn post_to_pr(
         }
         Err(e) => {
             eprintln!(
-                "\nError: GitHub post failed: {} (review exit code preserved: {})",
+                "\nError: GitHub post failed: {} (exit 3; the review alone exits {})",
                 e, review_exit
             );
-            review_exit
+            3
         }
     }
 }
