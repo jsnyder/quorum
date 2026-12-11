@@ -356,8 +356,10 @@ pub struct CellResult {
     pub failure_reason: Option<FailureReason>,
     /// What the failed call said (the provider's message or the transport
     /// error): redacted, then capped at 200 characters of the provider's
-    /// body. Only set when a reviewer call itself failed (#761): the label
-    /// alone could not tell a spent budget from a dropped connection.
+    /// body. Set when a reviewer call itself failed (#761): the label
+    /// alone could not tell a spent budget from a dropped connection. Also
+    /// set when the call succeeded but its answer did not parse (#865): then
+    /// it is an excerpt of the answer, redacted, then capped at 300.
     pub failure_detail: Option<String>,
     pub parse_error_class: Option<ParseErrorClass>,
     pub findings_clamped: u32,
@@ -463,6 +465,10 @@ fn failure_reason_for(kind: crate::llm_error::LlmErrorKind) -> FailureReason {
 fn failure_detail(e: &anyhow::Error) -> String {
     crate::redact::for_log(&format!("{e:#}"), 300)
 }
+
+/// Characters of an unparseable answer kept for the report (#865): the
+/// judge's excerpt cap (#801), so the two read alike.
+const PARSE_DETAIL_CHARS: usize = 300;
 
 /// A failed model call made outside a skill cell (the judge, #801), described
 /// as a cell's is: the label (`provider_budget`, `truncated`, `other`, ...)
@@ -628,15 +634,23 @@ pub(crate) fn execute_cell(
     // Step 9: classify response
     // A reply is parsed once and never retried (#772): a truncated answer
     // arrived above as a `TruncatedResponse` error and failed the cell there.
-    let (mut findings, parse_error_class, exit_status) =
+    // #865: an answer that does not parse keeps an excerpt of itself, so the
+    // report can say what the model sent (prose, a refusal, a code fence),
+    // as the judge does (#801). Built from the whole answer, not the
+    // parser's `raw_snippet`, which is cut before redaction and could split a
+    // secret; `redact::for_log` redacts first, then caps.
+    let (mut findings, parse_error_class, exit_status, parse_detail) =
         match classify_response(&raw_content, &cell.model) {
             SkillResponseOutcome::Ok {
                 findings,
                 parse_warnings: _,
-            } => (findings, None, ExitStatus::Ok),
-            SkillResponseOutcome::ParseError { class, .. } => {
-                (vec![], Some(class), ExitStatus::Error)
-            }
+            } => (findings, None, ExitStatus::Ok, None),
+            SkillResponseOutcome::ParseError { class, .. } => (
+                vec![],
+                Some(class),
+                ExitStatus::Error,
+                Some(crate::redact::for_log(&raw_content, PARSE_DETAIL_CHARS)),
+            ),
         };
 
     // Step 11: sanitize finding fields
@@ -658,7 +672,7 @@ pub(crate) fn execute_cell(
         actual_model: cell.model.clone(),
         exit_status,
         failure_reason: None,
-        failure_detail: None,
+        failure_detail: parse_detail,
         parse_error_class,
         findings_clamped,
         prompt_sha256,
@@ -1723,6 +1737,14 @@ mod tests {
         let result = execute_cell(&cell, &reviewer, &budget);
         assert_eq!(result.exit_status, ExitStatus::Error);
         assert_eq!(result.parse_error_class, Some(ParseErrorClass::NotJson));
+        // #865: the cell keeps what the model sent, and a fallback's warning
+        // carries it too.
+        assert_eq!(result.failure_detail.as_deref(), Some("not json at all"));
+        let note = fallback_note(&result, "gpt-5.5");
+        assert!(
+            note.ends_with("failed (not_json); used fallback gpt-5.5: not json at all"),
+            "{note}"
+        );
     }
 
     #[test]
