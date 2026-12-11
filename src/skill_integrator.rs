@@ -566,26 +566,34 @@ fn should_merge_into_cluster(tf: &TaggedFinding, seed: &TaggedFinding) -> bool {
 }
 
 /// Whether two findings in one file describe the same defect: the test the
-/// integrator clusters by, and the one [`fold_axes_into_rule_findings`]
-/// reuses so the two stages cannot disagree about what a duplicate is.
+/// integrator clusters by.
 ///
-/// An identical `canonical_pattern` is enough on its own. Otherwise the
-/// line ranges must overlap ([`ranges_overlap_enough`]) and either both
-/// findings carry the same rule id (inside the integrator the primary key
-/// guarantees that for any rule finding) or their titles share a topic
-/// ([`findings_share_topic`]).
+/// An identical `canonical_pattern` is enough on its own, whatever the
+/// lines: the integrator then widens the merged finding to the bounding
+/// range, so no instance's location is lost. Otherwise
+/// [`same_defect_on_same_lines`].
 fn same_defect(a: &Finding, b: &Finding) -> bool {
-    // Short-circuit: identical canonical_pattern.
-    if let (Some(ap), Some(bp)) = (
-        a.canonical_pattern.as_deref(),
-        b.canonical_pattern.as_deref(),
-    ) && !ap.is_empty()
-        && ap == bp
-    {
-        return true;
-    }
+    same_canonical_pattern(a, b) || same_defect_on_same_lines(a, b)
+}
 
-    // Line-range overlap check.
+fn same_canonical_pattern(a: &Finding, b: &Finding) -> bool {
+    matches!(
+        (a.canonical_pattern.as_deref(), b.canonical_pattern.as_deref()),
+        (Some(ap), Some(bp)) if !ap.is_empty() && ap == bp
+    )
+}
+
+/// [`same_defect`] with the lines required: the ranges overlap
+/// ([`ranges_overlap_enough`]) and the two share a canonical pattern, or
+/// carry the same rule id (inside the integrator the primary key guarantees
+/// that for any rule finding), or their titles share a topic
+/// ([`findings_share_topic`]).
+///
+/// The test [`fold_axes_into_rule_findings`] uses. A fold keeps the rule
+/// finding's anchor and never widens it, so a pattern match alone would
+/// fold an axis finding on one instance of a pattern into the rule finding
+/// on another, and the axis's location would be gone.
+fn same_defect_on_same_lines(a: &Finding, b: &Finding) -> bool {
     let a_range = (a.line_start, a.line_end);
     let b_range = (b.line_start, b.line_end);
     if !ranges_overlap_enough(a_range, b_range) {
@@ -596,7 +604,9 @@ fn same_defect(a: &Finding, b: &Finding) -> bool {
         .rule_id
         .as_deref()
         .is_some_and(|r| !r.is_empty() && b.rule_id.as_deref() == Some(r));
-    same_rule || findings_share_topic(&a.title, a_range, &b.title, b_range)
+    same_canonical_pattern(a, b)
+        || same_rule
+        || findings_share_topic(&a.title, a_range, &b.title, b_range)
 }
 
 // ---------------------------------------------------------------------------
@@ -610,9 +620,10 @@ fn same_defect(a: &Finding, b: &Finding) -> bool {
 /// Before #829 the axes route appended with `extend`, so a rule and an axis
 /// flagging one defect on one line both reached the output and the PR.
 ///
-/// The match is [`same_defect`], the integrator's own clustering test, with
-/// the rule finding as the seed; an axis finding joins the first rule
-/// finding it matches, in `findings` order. On a match the rule finding is
+/// The match is [`same_defect_on_same_lines`], the integrator's own
+/// clustering test with the lines always required, with the rule finding as
+/// the seed; an axis finding joins the first rule finding it matches, in
+/// `findings` order. On a match the rule finding is
 /// kept, being deterministic and precisely anchored: its id, title, rule id,
 /// source, category and line range stay. From the axis it takes what the
 /// integrator takes when merging -- the higher severity, the noisy-or of the
@@ -637,7 +648,7 @@ pub fn fold_axes_into_rule_findings(
         let target = findings[..rule_count].iter().position(|f| {
             !matches!(f.source, crate::finding::Source::Llm(_))
                 && f.in_diff != Some(false)
-                && same_defect(f, &axis)
+                && same_defect_on_same_lines(f, &axis)
         });
         match target {
             Some(i) => {
@@ -2604,6 +2615,35 @@ mod tests {
     /// The integrator's test, kept by its extraction into `same_defect`:
     /// two findings with one rule id on overlapping lines are one defect
     /// whatever their titles; different rule ids need a shared topic.
+    #[test]
+    fn fold_never_crosses_lines_on_a_shared_canonical_pattern() {
+        // One pattern, three instances: the rule flags lines 2 and 3, the
+        // axis flags lines 3 and 4, every finding naming the same pattern.
+        let with_pattern = |mut f: Finding| {
+            f.canonical_pattern = Some("fs-write-result-discarded".into());
+            f
+        };
+        let first = with_pattern(rule_finding(RULE_TITLE, 2));
+        let second = with_pattern(rule_finding(RULE_TITLE, 3));
+        let mut findings = vec![first.clone(), second.clone()];
+        let folded = fold_axes_into_rule_findings(
+            &mut findings,
+            vec![
+                with_pattern(axis_finding(AXIS_TITLE, 3)),
+                with_pattern(axis_finding(AXIS_TITLE, 4)),
+            ],
+        );
+        assert_eq!(folded, 1);
+        assert_eq!(findings.len(), 3, "{findings:#?}");
+        assert_eq!(
+            findings[0].description, first.description,
+            "first absorbed it"
+        );
+        assert!(findings[1].description.contains("axis says"));
+        assert_eq!(findings[2].line_start, 4, "the unflagged instance survives");
+        assert!(findings[2].rule_id.is_none());
+    }
+
     #[test]
     fn same_defect_rule_id_needs_both_sides() {
         let a = rule_finding("alpha beta", 2);

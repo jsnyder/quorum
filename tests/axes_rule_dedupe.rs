@@ -26,18 +26,18 @@ const OTHER_AXIS_TITLE: &str = "Multiplication can overflow on large inputs";
 
 /// Each reviewed file's findings, off the cassette. Two files, because a
 /// single file takes the sequential path whatever `--parallel` says.
-fn findings_per_file(parallel: &str) -> Vec<Vec<serde_json::Value>> {
+fn findings_per_file(cassette: &str, subject: &str, parallel: &str) -> Vec<Vec<serde_json::Value>> {
     let tmp = tempfile::tempdir().unwrap();
     let files: Vec<_> = ["a.rs", "b.rs"]
         .iter()
         .map(|n| {
             let p = tmp.path().join(n);
-            std::fs::write(&p, SUBJECT).unwrap();
+            std::fs::write(&p, subject).unwrap();
             p
         })
         .collect();
     let home = tempfile::tempdir().unwrap();
-    let (out, _sent) = support::with_cassette(home.path(), "axis_agrees_with_rule", |mut cmd| {
+    let (out, _sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
         cmd.args(["review", "--json", "--skip-context7"])
             .args(["--axes", "correctness", "--parallel", parallel])
             .args(&files)
@@ -73,7 +73,7 @@ fn on_line(findings: &[serde_json::Value], line: u64) -> Vec<&serde_json::Value>
 #[test]
 fn an_axis_agreeing_with_a_rule_on_the_same_line_is_one_finding_naming_both() {
     for parallel in ["1", "4"] {
-        for all in findings_per_file(parallel) {
+        for all in findings_per_file("axis_agrees_with_rule", SUBJECT, parallel) {
             // Same line, same defect: one finding, the rule's, carrying the axis.
             let line2 = on_line(&all, 2);
             assert_eq!(line2.len(), 1, "--parallel {parallel}: line 2: {line2:#?}");
@@ -123,6 +123,59 @@ fn an_axis_agreeing_with_a_rule_on_the_same_line_is_one_finding_naming_both() {
                     .is_none_or(serde_json::Value::is_null)
             );
             assert_eq!(all.len(), 2, "--parallel {parallel}: {all:#?}");
+        }
+    }
+}
+
+/// One pattern, three instances. `ignored-io-result` flags lines 2 and 3
+/// (line 4 discards the result with `.ok()`, which it does not match); the
+/// axis (`axis_pattern_instances.json`) flags lines 3 and 4. The axis
+/// finding on line 3 folds into the rule finding on line 3, never the one on
+/// line 2, and the one on line 4 stays a finding of its own.
+const THREE_INSTANCES: &str = "\
+fn save(a: &std::path::Path, b: &std::path::Path, c: &std::path::Path) {
+    std::fs::write(a, \"x\");
+    std::fs::write(b, \"y\");
+    std::fs::write(c, \"z\").ok();
+}
+";
+
+#[test]
+fn an_axis_finding_folds_only_into_the_rule_finding_on_its_own_lines() {
+    for parallel in ["1", "4"] {
+        for all in findings_per_file("axis_pattern_instances", THREE_INSTANCES, parallel) {
+            let ctx = format!("--parallel {parallel}: {all:#?}");
+            let rule_on = |line: u64| {
+                let hits: Vec<_> = on_line(&all, line)
+                    .into_iter()
+                    .filter(|f| {
+                        f["rule_id"]
+                            .as_str()
+                            .is_some_and(|r| r.ends_with("ignored-io-result"))
+                    })
+                    .collect();
+                assert_eq!(hits.len(), 1, "rule finding on line {line}: {ctx}");
+                hits[0].clone()
+            };
+            let agreed = |f: &serde_json::Value| {
+                f["evidence"].as_array().is_some_and(|e| {
+                    e.iter()
+                        .any(|v| v == "Also flagged by the correctness axis")
+                })
+            };
+            assert!(
+                !agreed(&rule_on(2)),
+                "line 2 absorbed the line-3 axis finding: {ctx}"
+            );
+            assert!(
+                agreed(&rule_on(3)),
+                "line 3 did not absorb its axis finding: {ctx}"
+            );
+
+            let line4 = on_line(&all, 4);
+            assert_eq!(line4.len(), 1, "line 4: {ctx}");
+            assert_eq!(line4[0]["originating_skill"], "correctness", "{ctx}");
+            assert_eq!(all.len(), 3, "{ctx}");
         }
     }
 }
