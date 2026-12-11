@@ -98,7 +98,10 @@ fn assert_whole_diff(
     reviewed: &[&Path],
 ) {
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code(), Some(3), "{label}: tool error:\n{stderr}");
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "{label}: not a completed review:\n{stderr}"
+    );
     assert!(!prompts.is_empty(), "{label}: no model call:\n{stderr}");
     for f in reviewed {
         let name = f.to_string_lossy();
@@ -227,7 +230,7 @@ fn a_file_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
         b.as_os_str(),
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code(), Some(3), "{stderr}");
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
     assert!(!prompts.is_empty(), "a.rs is reviewed:\n{stderr}");
     for p in &prompts {
         let section = section_of(p);

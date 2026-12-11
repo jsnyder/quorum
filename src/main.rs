@@ -1760,8 +1760,10 @@ fn whole_diff_for_run(
     };
     if whole.section.is_some() {
         eprintln!(
-            "Whole diff: every model call also gets {} changed file(s), {} bytes of hunks (--no-whole-diff turns it off)",
-            whole.shown, whole.bytes
+            "Whole diff: every model call also gets {} changed file(s) shown and {} listed as not shown, {} bytes (--no-whole-diff turns it off)",
+            whole.shown,
+            whole.not_shown.len(),
+            whole.bytes
         );
     } else {
         eprintln!("Note: no whole diff is sent: none of the changed files could be shown");

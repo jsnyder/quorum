@@ -2178,7 +2178,9 @@ pub fn whole_diff(
         files.push_str(&entry);
         shown += 1;
     }
-    let section: Option<std::sync::Arc<str>> = (shown > 0).then(|| {
+    // With nothing shown the list still goes: a deletion is news to the
+    // file that called it.
+    let section: Option<std::sync::Arc<str>> = (shown > 0 || !not_shown.is_empty()).then(|| {
         std::sync::Arc::from(quorum::skill_prompt_defense::wrap_whole_diff(
             &files, &not_shown,
         ))
@@ -2520,6 +2522,19 @@ mod tests {
         let w = whole_diff_of(dir.path(), &diff).expect("two files: a.rs and the renamed new.rs");
         let s = w.section.unwrap();
         assert!(s.contains("new.rs: no text hunks"), "{s}");
+    }
+
+    /// quorum and CodeRabbit on #806: with no file shown, the section was
+    /// dropped along with its list, so an unchanged caller reviewed after
+    /// its callee's deletion was never told the callee is gone.
+    #[test]
+    fn whole_diff_sends_its_list_when_no_file_can_be_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let diff = "diff --git a/y.rs b/y.rs\ndeleted file mode 100644\n--- a/y.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\ndiff --git a/z.rs b/z.rs\ndeleted file mode 100644\n--- a/z.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-z\n";
+        let w = whole_diff_of(dir.path(), diff).expect("two files");
+        assert_eq!(w.shown, 0);
+        let s = w.section.expect("the list is still sent");
+        assert!(s.contains("z.rs: deleted in this change"), "{s}");
     }
 
     /// CodeRabbit on #806: the cap counted only the hunks; one shown file
