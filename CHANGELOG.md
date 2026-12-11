@@ -10,6 +10,10 @@
 
 - **The unjudged local-AST `non-null-assertion` check is deleted** (#854). It reported the same node as the speculative YAML `non-null-assertion` rule, so the tag withheld nothing; a file with a non-null assertion now shows nothing for it unless `--judge` confirms the YAML finding. `local-ast:typescript/any-type` stays: it reports `: any` annotations, a different pattern from the `as any` casts `as-any-cast` matches. A new test fails when any local-AST check fires on every line a bundled speculative rule matches in that rule's fixture. Evidence in `rules/README-removed-rules.md`.
 
+### Fixed
+
+- **ESPHome Context7 docs are decided per file** (#863). A repository with an ESPHome device config anywhere (an `esphome/` directory, or one at the root) sent the ESPHome library hint and "esphome" in the Context7 question for every file it reviewed, so on a Home Assistant config repository about a quarter of the docs on HA package files were ESPHome. Now a file gets them only when its own content has a top-level `esphome:`, `esp32:`, `esp8266:` or `rp2040:` key; `--framework esphome` still adds them to any file. ESPHome files with none of those keys (a `packages:` fragment such as `wifi.yaml`) no longer get ESPHome docs.
+
 ## [0.38.0] - 2026-12-10
 
 **Every review call under `--diff-file` now sees the PR's whole diff** (#806), not only the file it is reviewing. This is the recall gain the #763 spike measured and v0.37.0 did not ship. It costs more input tokens; `--no-whole-diff` turns it off. The release also continues v0.37.0's hardening: several more silent degradations now exit 3 with the reason. **Read "Behaviour changes" before upgrading scripts or CI.**

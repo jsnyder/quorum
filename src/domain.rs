@@ -221,6 +221,20 @@ fn has_yaml_top_level_key(content: &str, key: &str) -> bool {
     false
 }
 
+/// Whether one file is an ESPHome config (#863): a top-level `esphome:` key,
+/// or a platform key (`esp32:`, `esp8266:`, `rp2040:`), at column 0. The
+/// repository-level `esphome` from [`detect_domain`] says only that a device
+/// config exists somewhere; this decides whether a file gets ESPHome docs.
+pub fn is_esphome_config(content: &str) -> bool {
+    content.lines().any(|line| {
+        ["esphome", "esp32", "esp8266", "rp2040"].iter().any(|key| {
+            line.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '#']))
+        })
+    })
+}
+
 /// Collect exact dependency key names from package.json
 fn collect_dep_keys(pkg: &serde_json::Value) -> HashSet<String> {
     let mut keys = HashSet::new();
