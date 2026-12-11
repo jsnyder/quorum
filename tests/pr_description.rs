@@ -369,3 +369,61 @@ fn a_failed_github_fetch_is_exit_3() {
     );
     assert!(prompts.is_empty(), "no model call");
 }
+
+/// codex and CodeRabbit on #844: `--mode plan|docs` on a file with no AST
+/// withholds the diff, and the description rode in the same field, so it
+/// was dropped while stderr said every call got it. The diff's reason to be
+/// withheld does not apply to a statement of intent: the description goes,
+/// with and without a diff.
+#[test]
+fn prose_modes_carry_the_description() {
+    for mode in ["docs", "plan"] {
+        for with_diff in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+            let doc = dir.path().join("guide.md");
+            std::fs::write(&doc, "# Guide\n\nRun the parser on every input.\n").unwrap();
+            std::fs::write(dir.path().join("notes.md"), "# Notes\n\nNew.\n").unwrap();
+            // Two files, so the run has a whole diff for the mode to withhold.
+            let patch = dir.path().join("doc.patch");
+            std::fs::write(
+                &patch,
+                "diff --git a/guide.md b/guide.md\n--- a/guide.md\n+++ b/guide.md\n@@ -3 +3 @@\n-Run the parser.\n+Run the parser on every input.\n\
+                 diff --git a/notes.md b/notes.md\n--- a/notes.md\n+++ b/notes.md\n@@ -3 +3 @@\n-Old.\n+New.\n",
+            )
+            .unwrap();
+            let desc = write_description(dir.path(), &format!("Document the parser\n{MARKER}\n"));
+            let mut args: Vec<&std::ffi::OsStr> = vec![
+                "--mode".as_ref(),
+                mode.as_ref(),
+                "--pr-description-file".as_ref(),
+                desc.as_os_str(),
+            ];
+            if with_diff {
+                args.extend(["--diff-file".as_ref(), patch.as_os_str()]);
+            }
+            args.push(doc.as_os_str());
+            let label = format!("--mode {mode}, diff: {with_diff}");
+            let (out, prompts) = review(&args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!prompts.is_empty(), "{label}: no model call:\n{stderr}");
+            assert!(
+                stderr.contains("PR description: every model call also gets"),
+                "{label}: {stderr}"
+            );
+            if with_diff {
+                assert!(
+                    stderr.contains("Whole diff: every model call"),
+                    "{label}: {stderr}"
+                );
+            }
+            for p in &prompts {
+                assert!(
+                    section_of(p).contains(MARKER),
+                    "{label}: the description is in every request:\n{p}"
+                );
+                assert!(!p.contains("<whole_diff>"), "{label}: {p}");
+            }
+        }
+    }
+}
