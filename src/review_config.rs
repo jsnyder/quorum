@@ -77,6 +77,8 @@ pub struct Project {
 
 /// `.HA_VERSION`, which Home Assistant writes into its config directory.
 const HA_VERSION_FILE: &str = ".HA_VERSION";
+/// More than any version string needs; a longer file fails as "not a version".
+const HA_VERSION_MAX_BYTES: u64 = 64;
 
 /// A version a repository may state: a digit first, then letters, digits
 /// and `.-+` (`2026.12`, `2026.12.1`, `2024.2.0b3`, `5.1+local`), at most 40
@@ -157,7 +159,24 @@ pub fn load(root: &Path) -> Result<ReviewConfig, String> {
 /// review against unversioned docs.
 fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
     let path = root.join(HA_VERSION_FILE);
-    match std::fs::read_to_string(&path) {
+    // The repository's contents are untrusted (a fork PR): refuse anything
+    // but a regular file, so a symlink to /dev/zero cannot be read, and read
+    // at most a version's worth of bytes.
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let read = std::fs::File::open(&path).and_then(|f| {
+        use std::io::Read;
+        let mut buf = String::new();
+        f.take(HA_VERSION_MAX_BYTES).read_to_string(&mut buf)?;
+        Ok(buf)
+    });
+    match read {
         Ok(contents) => {
             let v = contents.trim();
             if is_plausible_version(v) {

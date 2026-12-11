@@ -210,3 +210,20 @@ fn an_ha_version_file_that_is_not_a_version_is_a_tool_error() {
     );
     assert!(searches.is_empty(), "searched before failing");
 }
+
+/// The repository is untrusted on a fork PR: a `.HA_VERSION` symlink (here
+/// to a real file holding a valid version, so only the type check can
+/// refuse it) is never followed, so it cannot point at `/dev/zero`.
+#[cfg(unix)]
+#[test]
+fn an_ha_version_symlink_is_refused_without_being_read() {
+    let (proj, file) = ha_repo("", None);
+    let target = proj.path().join("version-target");
+    std::fs::write(&target, "2026.12.1\n").unwrap();
+    std::os::unix::fs::symlink(&target, proj.path().join(".HA_VERSION")).unwrap();
+    let (out, searches) = review_with_context7(proj.path(), &file);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert!(searches.is_empty(), "searched before failing");
+}
