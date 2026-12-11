@@ -6,6 +6,7 @@
 //! ```toml
 //! [project]
 //! notes = ["This is a binary crate; the lib target has no out-of-tree consumers."]
+//! framework_versions = { home-assistant = "2026.12" }   # sent to Context7 (#845)
 //!
 //! [[scope]]
 //! paths = ["tests/**"]
@@ -61,6 +62,28 @@ pub struct Project {
     /// Facts a reviewer cannot read from one file.
     #[serde(default)]
     pub notes: Vec<String>,
+    /// The version of each detected framework the repository targets, by
+    /// the name framework detection gives it (`home-assistant`, `django`;
+    /// [`quorum::domain::DETECTED_FRAMEWORKS`]). Sent to Context7 with that
+    /// framework's library hint (#845): a Home Assistant config repository
+    /// has no dependency manifest to read one from.
+    #[serde(default)]
+    pub framework_versions: std::collections::BTreeMap<String, String>,
+}
+
+/// `.HA_VERSION`, which Home Assistant writes into its config directory.
+const HA_VERSION_FILE: &str = ".HA_VERSION";
+/// More than any version string needs; a longer file fails as "not a version".
+const HA_VERSION_MAX_BYTES: u64 = 64;
+
+/// A version a repository may state: a digit first, then letters, digits
+/// and `.-+` (`2026.12`, `2026.12.1`, `2024.2.0b3`, `5.1+local`), at most 40
+/// bytes. No range operators, no `latest`, no spaces: it is sent as is.
+fn is_plausible_version(v: &str) -> bool {
+    v.len() <= 40
+        && v.starts_with(|c: char| c.is_ascii_digit())
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,19 +130,89 @@ pub fn parse(toml_str: &str) -> anyhow::Result<ReviewConfig> {
 }
 
 /// Load `<root>/.quorum/review.toml`. A missing file is an empty config;
-/// one that cannot be read or parsed, or has a glob that is not one, is an
-/// error naming it.
+/// one that cannot be read or parsed, has a glob that is not one, or a
+/// `framework_versions` entry that is not a detected framework and a
+/// version, is an error naming it. (`.HA_VERSION` is found on its own:
+/// [`find_ha_version_root`].)
 pub fn load(root: &Path) -> Result<ReviewConfig, String> {
     let path = root.join(".quorum/review.toml");
     match std::fs::read_to_string(&path) {
         Ok(contents) => {
             let cfg = parse(&contents).map_err(|e| format!("{}: {e}", path.display()))?;
             cfg.validate_globs()?;
+            cfg.validate_framework_versions()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             Ok(cfg)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ReviewConfig::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+/// `<root>/.HA_VERSION`, trimmed: `None` when there is none. A file that
+/// cannot be read or does not hold a version is an error naming it, not a
+/// review against unversioned docs.
+pub fn read_ha_version(root: &Path) -> Result<Option<String>, String> {
+    let path = root.join(HA_VERSION_FILE);
+    // The repository's contents are untrusted (a fork PR): refuse anything
+    // but a regular file, so a symlink to /dev/zero cannot be read, and read
+    // at most a version's worth of bytes.
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(format!("{}: not a regular file", path.display()));
+        }
+        Ok(_) => {}
+    }
+    let read = std::fs::File::open(&path).and_then(|f| {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        // One byte past the cap tells a full file from a longer one.
+        f.take(HA_VERSION_MAX_BYTES + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > HA_VERSION_MAX_BYTES {
+            return Err(std::io::Error::other(format!(
+                "over {HA_VERSION_MAX_BYTES} bytes"
+            )));
+        }
+        String::from_utf8(buf).map_err(|_| std::io::Error::other("not UTF-8"))
+    });
+    match read {
+        Ok(contents) => {
+            let v = contents.trim();
+            if is_plausible_version(v) {
+                Ok(Some(v.to_owned()))
+            } else {
+                Err(format!(
+                    "{}: {:?} is not a version (expected e.g. 2026.12.1)",
+                    path.display(),
+                    quorum::redact::for_log(v, 60)
+                ))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The nearest ancestor of `file` holding a `.HA_VERSION`, within the
+/// file's git repository, bounded as [`find_config_root`] is: never above
+/// the repository root, and nothing for a file in no repository. Found on
+/// its own, not beside a `.quorum/review.toml`: a plain Home Assistant
+/// config repository has none (Codex on #859). An entry that is not a
+/// regular file is found here and refused by [`read_ha_version`].
+pub fn find_ha_version_root(file: &Path) -> Option<PathBuf> {
+    let abs = std::fs::canonicalize(file).ok()?;
+    let mut found = None;
+    for dir in abs.ancestors().skip(1) {
+        if found.is_none() && std::fs::symlink_metadata(dir.join(HA_VERSION_FILE)).is_ok() {
+            found = Some(dir.to_path_buf());
+        }
+        if dir.join(".git").exists() {
+            return found;
+        }
+    }
+    None
 }
 
 /// The nearest ancestor of `file` holding a `.quorum/review.toml`, within
@@ -157,6 +250,28 @@ const GLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
 };
 
 impl ReviewConfig {
+    /// Every `framework_versions` key must be a framework quorum detects
+    /// (a typo would otherwise send no version, silently) and every value a
+    /// version (it is sent to Context7 as is, and the API rejects one with
+    /// no digit).
+    pub fn validate_framework_versions(&self) -> Result<(), String> {
+        for (name, version) in &self.project.framework_versions {
+            if !quorum::domain::DETECTED_FRAMEWORKS.contains(&name.as_str()) {
+                return Err(format!(
+                    "[project] framework_versions names unknown framework {name:?}; known: {}",
+                    quorum::domain::DETECTED_FRAMEWORKS.join(", ")
+                ));
+            }
+            if !is_plausible_version(version) {
+                return Err(format!(
+                    "[project] framework_versions: {:?} for {name} is not a version (expected e.g. \"2026.12\": a digit first, then letters, digits and .-+)",
+                    quorum::redact::for_log(version, 60)
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every glob must be a glob. Checked at load so a typo is an error
     /// naming the pattern, not a scope that silently matches nothing. An
     /// empty suppress `pattern` matches every title, so it needs a `file`
