@@ -706,6 +706,16 @@ fn derive_rule_id<'t>(title: &'t str, known_rule_ids: &HashSet<&str>) -> Option<
         .find(|c| known_rule_ids.contains(*c))
 }
 
+/// `ast-grep:rust/x` -> `rust/x`: drop the source prefix (text before a `:`
+/// that comes ahead of any `/`). Applied to recorded ids and to `--rule`
+/// patterns alike, so a pattern is matched in the form the keys are in.
+fn strip_rule_source(raw: &str) -> &str {
+    match raw.split_once(':') {
+        Some((source, rest)) if !source.contains('/') => rest,
+        _ => raw,
+    }
+}
+
 /// `ast-grep:rust/string-byte-slice` -> `(Some("rust"), "string-byte-slice")`.
 /// A source prefix (`ast-grep:`, `local-ast:`) is dropped; an id with no
 /// language segment (`local-ast:complexity`, a bare id) gives `None`.
@@ -714,10 +724,7 @@ fn derive_rule_id<'t>(title: &'t str, known_rule_ids: &HashSet<&str>) -> Option<
 /// the last `/` and keeps `local-ast:complexity` whole, and deployed models
 /// carry a weight under that key, so changing it would need a retrain.
 pub fn split_rule_id(raw: &str) -> (Option<&str>, &str) {
-    let id = match raw.split_once(':') {
-        Some((source, rest)) if !source.contains('/') => rest,
-        _ => raw,
-    };
+    let id = strip_rule_source(raw);
     match id.rsplit_once('/') {
         Some((lang, rule)) if !lang.is_empty() => (Some(lang), rule),
         Some((_, rule)) => (None, rule),
@@ -736,14 +743,16 @@ pub fn split_rule_id(raw: &str) -> (Option<&str>, &str) {
 /// with; the bare id is kept only when the extension has none.
 ///
 /// `known_rule_ids` holds declared rules as `<lang>/<rule>` (a bare id is
-/// accepted). `--rule` matches the key, the recorded id (so a qualified glob
-/// such as `ast-grep:python/*` still works) or the bare rule id (so
-/// `--rule bind-all-interfaces` matches every language).
+/// accepted). `--rule` has its source prefix dropped like an id, then matches
+/// the key or the bare rule id: `ast-grep:rust/x` selects the whole
+/// `rust/x` row (derived and `local-ast:` rows too), and
+/// `--rule bind-all-interfaces` matches every language.
 pub fn group_by_rule(
     entries: &[FeedbackEntry],
     glob_filter: Option<&str>,
     known_rule_ids: &HashSet<String>,
 ) -> Vec<RuleDimensionSlice> {
+    let glob_filter = glob_filter.map(strip_rule_source);
     let bare_known: HashSet<&str> = known_rule_ids.iter().map(|k| split_rule_id(k).1).collect();
     group_by(entries, |entry| {
         let recorded = entry.rule_id.as_deref().filter(|r| !r.is_empty());
@@ -770,10 +779,8 @@ pub fn group_by_rule(
         });
         let key = lang.map_or_else(|| rule.to_string(), |l| format!("{l}/{rule}"));
         if let Some(pattern) = glob_filter
-            && ![Some(key.as_str()), recorded, Some(rule)]
-                .into_iter()
-                .flatten()
-                .any(|c| glob_match(pattern, c))
+            && !glob_match(pattern, &key)
+            && !glob_match(pattern, rule)
         {
             return None;
         }
@@ -2293,10 +2300,54 @@ mod tests {
         );
     }
 
-    /// `--rule` matches the key, the recorded id (so a qualified glob from
-    /// before #852 still works), or the bare rule id (every language).
+    /// A source-qualified `--rule` names the rule, not the rows recorded by
+    /// that source: it selects the whole canonical row, including derived and
+    /// `local-ast:` rows, or the count it shows is a fraction of the rule.
     #[test]
-    fn glob_filter_matches_key_recorded_id_or_bare_rule() {
+    fn source_qualified_filter_selects_the_whole_canonical_row() {
+        let known: HashSet<String> = ["rust/silent-error-conversion".into()]
+            .into_iter()
+            .collect();
+        let entries = vec![
+            fb_at(None, "silent-error-conversion: x", "a.rs", Verdict::Fp),
+            fb_at(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "y",
+                "b.rs",
+                Verdict::Tp,
+            ),
+            fb_at(
+                Some("local-ast:rust/silent-error-conversion"),
+                "z",
+                "c.rs",
+                Verdict::Fp,
+            ),
+            fb_at(
+                Some("ast-grep:rust/string-byte-slice"),
+                "w",
+                "d.rs",
+                Verdict::Fp,
+            ),
+        ];
+        for pattern in [
+            "ast-grep:rust/silent-error-conversion",
+            "local-ast:rust/silent-*",
+            "rust/silent-error-conversion",
+        ] {
+            let slices = group_by_rule(&entries, Some(pattern), &known);
+            assert_eq!(keys(&slices), ["rust/silent-error-conversion"], "{pattern}");
+            assert_eq!(
+                (slices[0].tp, slices[0].fp, slices[0].derived),
+                (1, 2, 1),
+                "{pattern}"
+            );
+        }
+    }
+
+    /// `--rule` matches the key, a source-qualified pattern (as before #852)
+    /// or the bare rule id (every language).
+    #[test]
+    fn glob_filter_matches_key_qualified_pattern_or_bare_rule() {
         let known: HashSet<String> = ["go/bind-all-interfaces".into()].into_iter().collect();
         let entries = vec![
             fb_at(
