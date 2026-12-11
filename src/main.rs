@@ -2206,18 +2206,57 @@ fn review_view_for(
     )
 }
 
-/// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
-/// to the lib-side `skill_executor::LlmReviewer` trait.
-struct SkillLlmAdapter(std::sync::Arc<llm_client::OpenAiClient>);
+/// The `OpenAiClient` bounded by the run's `--parallel` semaphore (#849),
+/// for the paths that call the model synchronously: the axes (bridged to
+/// the lib-side `skill_executor::LlmReviewer` trait) and `--deep`
+/// (`agent::AgentReviewer`). Each model call, a fallback model's or one
+/// agent turn, holds a permit while it is in flight; nothing is held
+/// between calls. The #847 warm-up gate sits outside it: the first cell
+/// takes a permit like any other, and the cells waiting on the gate hold
+/// none.
+struct BoundedClient {
+    client: std::sync::Arc<llm_client::OpenAiClient>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
 
-impl quorum::skill_executor::LlmReviewer for SkillLlmAdapter {
+impl BoundedClient {
+    /// A client bounded by `cfg`'s semaphore, the one the run's Context7
+    /// searches and single-prompt calls share.
+    fn new(client: std::sync::Arc<llm_client::OpenAiClient>, cfg: &PipelineConfig) -> Self {
+        Self {
+            client,
+            permits: cfg.semaphore.clone(),
+        }
+    }
+
+    /// One call's permit. A closed semaphore degrades to none, as
+    /// `pipeline::acquire_llm_permit` does.
+    fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        llm_client::block_on_async(self.permits.clone().acquire_owned()).ok()
+    }
+}
+
+impl agent::AgentReviewer for BoundedClient {
+    fn chat_turn(
+        &self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+        model: &str,
+    ) -> anyhow::Result<llm_client::LlmTurnResult> {
+        let _permit = self.permit();
+        agent::AgentReviewer::chat_turn(&*self.client, messages, tools, model)
+    }
+}
+
+impl quorum::skill_executor::LlmReviewer for BoundedClient {
     fn review(
         &self,
         prompt: &str,
         model: &str,
         system_prompt: &str,
     ) -> anyhow::Result<quorum::skill_executor::LlmResponse> {
-        let resp = pipeline::LlmReviewer::review(&*self.0, prompt, model, system_prompt)?;
+        let _permit = self.permit();
+        let resp = pipeline::LlmReviewer::review(&*self.client, prompt, model, system_prompt)?;
         let usage = resp.usage.map(|u| quorum::skill_executor::TokenUsage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
@@ -3411,9 +3450,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         tracing::info!(axes = ?names, source = ?ra.source, "skill axes resolved");
     }
 
-    // Build skill executor infrastructure when axes are resolved AND LLM is available.
-    let skill_adapter: Option<SkillLlmAdapter> =
-        llm_client.as_ref().map(|c| SkillLlmAdapter(c.clone()));
     // One per run, shared by every file's `execute_matrix` on both paths:
     // the run's first axis call goes alone, the rest wait for it (#847).
     let cache_warmup = std::sync::Arc::new(quorum::skill_executor::CacheWarmup::default());
@@ -3496,16 +3532,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     let parsed_diff = parsed_diff.map(std::sync::Arc::new);
 
-    // Create semaphore for parallel LLM concurrency control
-    let semaphore = if opts.parallel > 1 {
-        Some(std::sync::Arc::new(tokio::sync::Semaphore::new(
-            opts.parallel,
-        )))
-    } else if opts.parallel == 0 {
-        Some(std::sync::Arc::new(tokio::sync::Semaphore::new(32)))
-    } else {
-        None // parallel=1, sequential
-    };
+    // The run's `--parallel` bound (#849), on every path: a single file and
+    // `--parallel 1` included. Lives on `pipeline_cfg` and is never cleared.
+    let semaphore = pipeline::llm_semaphore(opts.parallel);
 
     // Pre-build FeedbackIndex once for sharing across parallel tasks.
     // --fast skips fastembed model load and uses Jaccard-only matching.
@@ -3560,9 +3589,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     ) = if opts.skip_context7 {
         (None, false)
     } else {
-        match crate::context_enrichment::Context7HttpFetcher::from_env(
-            crate::context_enrichment::CONTEXT7_BASE_URL,
-        ) {
+        // A configured base the validator rejects stops the run here, before
+        // any file is reviewed (#849): the search would carry the key there.
+        let base = match crate::context_enrichment::context7_base_url_from_env() {
+            Ok(base) => base,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        };
+        match crate::context_enrichment::Context7HttpFetcher::from_env(&base) {
             Ok(http) => (
                 Some(std::sync::Arc::new(http)
                     as std::sync::Arc<
@@ -3822,7 +3858,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     pipeline_cfg.whole_diff = pipeline::run_section(pr_description.as_ref(), whole.as_deref());
 
     // Arc-wrap shared config for parallel access
-    let mut pipeline_cfg = std::sync::Arc::new(pipeline_cfg);
+    let pipeline_cfg = std::sync::Arc::new(pipeline_cfg);
     let suppress_rules = std::sync::Arc::new(suppress_rules);
 
     let review_start = std::time::Instant::now();
@@ -3925,12 +3961,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
-        // Clear semaphore: no concurrency control needed, and block_on panics
-        // inside tokio runtime thread (only safe from spawn_blocking threads).
-        {
-            let cfg = std::sync::Arc::get_mut(&mut pipeline_cfg).expect("no other Arc refs yet");
-            cfg.semaphore = None;
-        }
+        // The semaphore stays (#849): a file's Context7 searches run in
+        // parallel even here, and `--parallel 1` means one request at a time.
+        // The model client for the axes and `--deep`, under the semaphore.
+        let skill_adapter: Option<BoundedClient> = llm_client
+            .as_ref()
+            .map(|c| BoundedClient::new(c.clone(), &pipeline_cfg));
         let parse_cache = cache::ParseCache::new(128);
         let progress = progress::ProgressReporter::detect();
 
@@ -3963,7 +3999,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
             // Deep review: agent loop with tool calling
             if opts.deep
-                && let Some(client) = llm_client.as_deref()
+                && let Some(client) = skill_adapter.as_ref()
             {
                 let project_root = deep_tool_root(file_path);
                 let tool_reg = tools::ToolRegistry::new(&project_root);
@@ -4374,6 +4410,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
                 // Deep review path
                 if deep && let Some(ref client) = llm_client {
+                    // #849: every agent turn takes a permit of the run's semaphore.
+                    let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
                     let agent_cfg = agent::AgentConfig {
@@ -4397,7 +4435,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         code,
                         &file_display,
                         view_meta.as_ref(),
-                        &**client as &dyn agent::AgentReviewer,
+                        &client as &dyn agent::AgentReviewer,
                         model,
                         &tool_reg,
                         &agent_cfg,
@@ -4500,7 +4538,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     file = %file_str,
                                 ).entered();
 
-                                let adapter = SkillLlmAdapter(client.clone());
+                                let adapter = BoundedClient::new(client.clone(), &pipeline_cfg);
                                 let exec_cfg = quorum::skill_executor::SkillExecutorConfig {
                                     run_id: run_id.clone(),
                                     axis_selection_source: selection_source,

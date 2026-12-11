@@ -41,7 +41,7 @@ pub mod daemon;
 /// | path | destination | gated on |
 /// |---|---|---|
 /// | LLM client (src/llm_client.rs) | `QUORUM_BASE_URL` | `QUORUM_API_KEY` |
-/// | Context7 (`Context7HttpFetcher`, src/context_enrichment.rs) | context7.com | `CONTEXT7_API_KEY` or `~/.context7_key` |
+/// | Context7 (`Context7HttpFetcher`, src/context_enrichment.rs) | context7.com, or `QUORUM_CONTEXT7_BASE_URL` | `CONTEXT7_API_KEY` or `~/.context7_key` |
 /// | embeddings (src/embeddings.rs) | huggingface.co | *nothing* -- see `QUORUM_DISABLE_EMBEDDINGS` in `sanitize` |
 /// | GitHub PR post (src/main.rs:1001, :3347) | api.github.com | `GITHUB_TOKEN` + an explicit subcommand |
 ///
@@ -67,6 +67,8 @@ const NETWORK_ENV_VARS: &[&str] = &[
     "QUORUM_ALLOWED_BASE_URL_HOSTS",
     // Non-LLM outbound paths, per the table above.
     "CONTEXT7_API_KEY",
+    // #849: where Context7 searches (and the Context7 key) go.
+    "QUORUM_CONTEXT7_BASE_URL",
     "GITHUB_TOKEN",
     "GITHUB_REPOSITORY",
     // #734: where `feedback --pull` sends the GitHub token.
@@ -451,6 +453,117 @@ pub fn with_cassette_timed<T>(
     let mut sent = std::mem::take(&mut *log.lock().unwrap());
     sent.sort_by_key(|(at, _)| *at);
     (out, sent)
+}
+
+/// A stub HTTP server that counts requests in flight (#849): each request
+/// counts from when its body has arrived until just before its response is
+/// written, `hold` later. The count drops before the reply leaves, so a
+/// client that sends its next request only after a reply can never be seen
+/// overlapping it: `max_in_flight` above a bound is a real breach, never
+/// timing noise. Every request gets `status` and `body`, whatever its path.
+pub struct InFlightStub {
+    uri: String,
+    current: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    max: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl InFlightStub {
+    pub fn start(status: u16, body: String, hold: std::time::Duration) -> Self {
+        use std::io::{Read, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the stub");
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let current = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let total = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(body);
+        let (c, m, t) = (current.clone(), max.clone(), total.clone());
+        // Detached: the accept loop ends with the test process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let (c, m, t, body) = (c.clone(), m.clone(), t.clone(), body.clone());
+                std::thread::spawn(move || {
+                    // Read the head, then Content-Length bytes of body.
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    t.fetch_add(1, Ordering::SeqCst);
+                    let now = c.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(hold);
+                    c.fetch_sub(1, Ordering::SeqCst);
+                    let reply = format!(
+                        "HTTP/1.1 {status} STUB\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes());
+                    let _ = stream.flush();
+                });
+            }
+        });
+        Self {
+            uri,
+            current,
+            max,
+            total,
+        }
+    }
+
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The most requests that were in flight at once.
+    pub fn max_in_flight(&self) -> usize {
+        self.max.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Requests received.
+    pub fn total(&self) -> usize {
+        self.total.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// [`with_cassette`] served by an [`InFlightStub`] holding every reply for
+/// `hold`, returning the stub so a test can read the in-flight peak (#849).
+pub fn with_cassette_in_flight<T>(
+    home: &Path,
+    cassette: &str,
+    hold: std::time::Duration,
+    f: impl FnOnce(Command) -> T,
+) -> (T, InFlightStub) {
+    let stub = InFlightStub::start(200, load_cassette(cassette).to_string(), hold);
+    let mut cmd = quorum(home);
+    cmd.env("QUORUM_BASE_URL", stub.uri())
+        .env("QUORUM_ALLOW_PRIVATE_BASE_URL", "1")
+        .env("QUORUM_API_KEY", "sk-cassette-not-a-real-key");
+    let out = f(cmd);
+    (out, stub)
 }
 
 fn load_cassette(cassette: &str) -> serde_json::Value {

@@ -392,24 +392,33 @@ pub enum UrlScope {
     #[default]
     Llm,
     GitHubApi,
+    /// `QUORUM_CONTEXT7_BASE_URL`, receiving the Context7 key (#849).
+    Context7,
 }
 
 /// Built-in GitHub API host. GitHub Enterprise Server hosts are added with
 /// `QUORUM_GITHUB_API_HOSTS`.
 pub(crate) const DEFAULT_GITHUB_API_HOSTS: &[&str] = &["api.github.com"];
 
+/// The only public Context7 host (#849). No variable adds more: a private
+/// address (a local stub or mirror) needs `QUORUM_ALLOW_PRIVATE_BASE_URL`.
+pub(crate) const DEFAULT_CONTEXT7_HOSTS: &[&str] = &["context7.com"];
+
 impl UrlScope {
     fn default_hosts(self) -> &'static [&'static str] {
         match self {
             Self::Llm => DEFAULT_ALLOWED_BASE_URL_HOSTS,
             Self::GitHubApi => DEFAULT_GITHUB_API_HOSTS,
+            Self::Context7 => DEFAULT_CONTEXT7_HOSTS,
         }
     }
 
-    fn hosts_var(self) -> &'static str {
+    /// The variable that adds hosts to this scope's allowlist, if any.
+    fn hosts_var(self) -> Option<&'static str> {
         match self {
-            Self::Llm => "QUORUM_ALLOWED_BASE_URL_HOSTS",
-            Self::GitHubApi => "QUORUM_GITHUB_API_HOSTS",
+            Self::Llm => Some("QUORUM_ALLOWED_BASE_URL_HOSTS"),
+            Self::GitHubApi => Some("QUORUM_GITHUB_API_HOSTS"),
+            Self::Context7 => None,
         }
     }
 }
@@ -424,6 +433,19 @@ impl BaseUrlPolicy {
             scope: UrlScope::GitHubApi,
             ..Self::from_values(
                 &std::env::var("QUORUM_GITHUB_API_HOSTS").unwrap_or_default(),
+                &std::env::var("QUORUM_ALLOW_PRIVATE_BASE_URL").unwrap_or_default(),
+                &std::env::var("QUORUM_UNSAFE_BASE_URL").unwrap_or_default(),
+            )
+        }
+    }
+
+    /// The policy for `QUORUM_CONTEXT7_BASE_URL` (#849): context7.com only,
+    /// with the same private-address opt-in and bypass as the LLM base URL.
+    pub fn context7_from_env() -> Self {
+        Self {
+            scope: UrlScope::Context7,
+            ..Self::from_values(
+                "",
                 &std::env::var("QUORUM_ALLOW_PRIVATE_BASE_URL").unwrap_or_default(),
                 &std::env::var("QUORUM_UNSAFE_BASE_URL").unwrap_or_default(),
             )
@@ -715,13 +737,20 @@ fn actionable_error_for_unknown_host(url: &str, host: &str, policy: &BaseUrlPoli
         all.join(", ")
     };
     let safe = redact_userinfo_for_error(url);
-    let var = policy.scope.hosts_var();
+    let extend = match policy.scope.hosts_var() {
+        Some(var) => format!(
+            "To allow this host, set:\n  \
+             export {var}={host}\n\
+             (Comma-separate multiple hosts; additive to the built-in defaults.)"
+        ),
+        None => "No variable adds hosts here; a private address is allowed with:\n  \
+                 export QUORUM_ALLOW_PRIVATE_BASE_URL=1"
+            .to_string(),
+    };
     format!(
         "base_url {safe:?} host {host:?} is not on the allowlist.\n\n\
          Allowed hosts: {allowed}\n\n\
-         To allow this host, set:\n  \
-         export {var}={host}\n\
-         (Comma-separate multiple hosts; additive to the built-in defaults.)\n\n\
+         {extend}\n\n\
          To bypass validation entirely (development/testing only):\n  \
          export QUORUM_UNSAFE_BASE_URL=1"
     )
@@ -1781,6 +1810,29 @@ mod tests {
     fn validate_base_url_rejects_unknown_host() {
         let policy = BaseUrlPolicy::default();
         assert!(validate_base_url("https://attacker.example.com/v1", &policy).is_err());
+    }
+
+    /// #849: the Context7 key goes to context7.com only (no hosts variable),
+    /// or a private address once that is opted into.
+    #[test]
+    fn context7_scope_allows_context7_com_only() {
+        let c7 = BaseUrlPolicy {
+            scope: UrlScope::Context7,
+            ..Default::default()
+        };
+        assert!(validate_base_url("https://context7.com/api", &c7).is_ok());
+        assert!(validate_base_url("https://api.openai.com/v1", &c7).is_err());
+        assert!(validate_base_url("http://context7.com/api", &c7).is_err());
+        assert!(validate_base_url("http://127.0.0.1:8080", &c7).is_err());
+        let err = validate_base_url("https://mirror.example", &c7)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("QUORUM_ALLOW_PRIVATE_BASE_URL"), "{err}");
+        let private = BaseUrlPolicy {
+            allow_private_ips: true,
+            ..c7
+        };
+        assert!(validate_base_url("http://127.0.0.1:8080", &private).is_ok());
     }
 
     /// #775: the GitHub token goes to api.github.com and hosts named in
