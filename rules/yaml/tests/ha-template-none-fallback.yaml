@@ -4,3 +4,6 @@ sensor:
     state: "{{ states('sensor.foo_battery') }}%"
   - name: "Foo temperature"
     state: "{{ states('sensor.foo_temperature') }} K"
+  # state_attr() is the usual source of a literal None: 'None K'.
+  - name: "Foo setpoint"
+    state: "{{ state_attr('climate.foo', 'temperature') }} K"

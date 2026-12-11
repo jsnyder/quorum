@@ -4559,6 +4559,35 @@ mod tests {
         assert_eq!(withheld, 1, "only sync-in-async should match: {rules:?}");
     }
 
+    /// #854: the local-AST `non-null-assertion` check was never judged, so it
+    /// kept showing what the speculative YAML `non-null-assertion` rule
+    /// withholds. A file that triggers both reaches output with neither: the
+    /// YAML finding is the only source, and without a judge it is withheld
+    /// and counted. `any-type` stays: it reports `: any` annotations, which
+    /// the speculative `as-any-cast` (`as any` casts) does not match.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn typescript_854_local_duplicates_are_gone() {
+        let source = "export function load(data: any): string {\n\
+            \x20 const raw = data as any;\n\
+            \x20 return raw!.name;\n\
+            }\n";
+        let (rules, withheld) =
+            unjudged_rule_ids("src/load.ts", source, Language::TypeScript).await;
+        for suffix in ["/non-null-assertion", "/as-any-cast"] {
+            assert!(
+                !rules.iter().any(|r| r.ends_with(suffix)),
+                "{suffix} must not reach output unjudged: {rules:?}"
+            );
+        }
+        // Positive control: the two YAML rules matched and were withheld.
+        assert_eq!(withheld, 2, "rules: {rules:?}");
+        // The `: any` annotation is a different pattern and is still reported.
+        assert!(
+            rules.iter().any(|r| r == "local-ast:typescript/any-type"),
+            "any-type must still report the `: any` annotation: {rules:?}"
+        );
+    }
+
     /// #846: `unwrap-in-non-test` was 0 tp / 35 fp, every fp in `tests/*.rs`
     /// (integration-test helpers, which have no `#[test]` or `#[cfg(test)]`
     /// ancestor). A test path drops it; a source path still reports it.

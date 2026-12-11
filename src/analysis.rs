@@ -1708,18 +1708,6 @@ fn scan_insecure_typescript(node: &tree_sitter::Node, source: &str, findings: &m
             }
         }
     }
-
-    // Non-null assertion operator (!)
-    if node.kind() == "non_null_expression" {
-        findings.push(FindingBuilder::new()
-            .title("Use of non-null assertion operator `!` bypasses type safety")
-            .description("The non-null assertion operator tells TypeScript to ignore possible null/undefined. Use proper null checks instead.")
-            .category("quality".into())
-            .lines(line, end_line)
-            .evidence(&source[node.byte_range()].chars().take(100).collect::<String>())
-            .rule_id("local-ast:typescript/non-null-assertion")
-            .build());
-    }
 }
 
 fn scan_insecure_bash(node: &tree_sitter::Node, source: &str, findings: &mut Vec<Finding>) {
@@ -3042,20 +3030,6 @@ def process(items=None):
         let tree = parse(source, Language::TypeScript).unwrap();
         let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
         assert!(findings.iter().any(|f| f.title.contains("any")));
-    }
-
-    #[test]
-    fn typescript_non_null_assertion() {
-        let source = "const value = getData()!;\nconst name = user!.name;";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            findings
-                .iter()
-                .any(|f| f.title.contains("non-null assertion")),
-            "Should flag non-null assertions. Got: {:?}",
-            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
     }
 
     // -- New Python patterns --
