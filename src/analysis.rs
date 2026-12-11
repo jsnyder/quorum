@@ -170,6 +170,35 @@ pub fn analyze_insecure_patterns(
     findings
 }
 
+/// Local-AST checks that describe a production-only hazard, dropped for a
+/// file whose path marks it as test code (the same test-path predicate as
+/// ast-grep's `skip_test_files`).
+///
+/// `unwrap-in-non-test` already skips `#[cfg(test)]` modules and `#[test]`
+/// functions, but not the helpers of an integration test under `tests/`:
+/// all 35 of its verdicts were fp, every one in `tests/*.rs`, where a panic
+/// is the test failing as intended (#846).
+const PROD_ONLY_LOCAL_RULES: &[&str] = &["local-ast:rust/unwrap-in-non-test"];
+
+/// [`analyze_insecure_patterns`] for the file at `file_path`: production-only
+/// checks are dropped when the path is a test file.
+pub fn analyze_insecure_patterns_at(
+    tree: &tree_sitter::Tree,
+    source: &str,
+    lang: Language,
+    file_path: &str,
+) -> Vec<Finding> {
+    let mut findings = analyze_insecure_patterns(tree, source, lang);
+    if crate::calibrate::is_test_file_path(file_path) {
+        findings.retain(|f| {
+            !f.rule_id
+                .as_deref()
+                .is_some_and(|id| PROD_ONLY_LOCAL_RULES.contains(&id))
+        });
+    }
+    findings
+}
+
 fn scan_insecure_nodes(
     node: &tree_sitter::Node,
     source: &str,
@@ -690,32 +719,6 @@ fn has_result_call(node: &tree_sitter::Node, source: &str) -> bool {
         {
             return true;
         }
-    }
-    false
-}
-
-/// Check if a node is inside an async function by inspecting AST structure.
-/// Looks for an "async" child token on function_declaration, method_definition, or arrow_function.
-fn is_in_async_function(node: &tree_sitter::Node, _source: &str) -> bool {
-    let mut current = node.parent();
-    while let Some(parent) = current {
-        match parent.kind() {
-            "function_declaration"
-            | "function_expression"
-            | "method_definition"
-            | "function"
-            | "arrow_function" => {
-                let mut cursor = parent.walk();
-                for child in parent.children(&mut cursor) {
-                    if child.kind() == "async" {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            _ => {}
-        }
-        current = parent.parent();
     }
     false
 }
@@ -1532,7 +1535,7 @@ fn scan_insecure_typescript(node: &tree_sitter::Node, source: &str, findings: &m
     let line = node.start_position().row as u32 + 1;
     let end_line = node.end_position().row as u32 + 1;
 
-    // eval(), document.write(), console.log/debug calls
+    // eval(), document.write() calls
     if node.kind() == "call_expression"
         && let Some(func) = node.child_by_field_name("function")
     {
@@ -1562,18 +1565,6 @@ fn scan_insecure_typescript(node: &tree_sitter::Node, source: &str, findings: &m
                 .lines(line, end_line)
                 .evidence(&source[node.byte_range()].chars().take(200).collect::<String>())
                 .rule_id("local-ast:typescript/document-write-xss")
-                .build());
-        }
-
-        // console.log / console.debug debug artifacts
-        if func_name == "console.log" || func_name == "console.debug" {
-            findings.push(FindingBuilder::new()
-                .title(&format!("`{}` debug artifact left in code", func_name))
-                .description("Debug logging should be removed or replaced with a proper logging framework before production.")
-                .category("quality".into())
-                .lines(line, end_line)
-                .evidence(&source[node.byte_range()].chars().take(200).collect::<String>())
-                .rule_id("local-ast:typescript/console-log-artifact")
                 .build());
         }
     }
@@ -1686,43 +1677,6 @@ fn scan_insecure_typescript(node: &tree_sitter::Node, source: &str, findings: &m
                 .evidence(&source[node.byte_range()].chars().take(200).collect::<String>())
                 .rule_id("local-ast:typescript/empty-catch")
                 .build());
-        }
-    }
-
-    // Sync Node.js APIs inside async functions
-    if node.kind() == "call_expression"
-        && let Some(func) = node.child_by_field_name("function")
-    {
-        let func_name = &source[func.byte_range()];
-        let sync_apis = [
-            "readFileSync",
-            "writeFileSync",
-            "mkdirSync",
-            "existsSync",
-            "readdirSync",
-            "unlinkSync",
-            "appendFileSync",
-            "copyFileSync",
-            "renameSync",
-            "statSync",
-            "accessSync",
-        ];
-        for api in &sync_apis {
-            if func_name.ends_with(api) && is_in_async_function(node, source) {
-                findings.push(FindingBuilder::new()
-                    .title(&format!("`{}` blocks the event loop in async function", api))
-                    .description(&format!(
-                                "Calling synchronous `{}` inside an async function blocks the event loop. Use the async equivalent from `fs/promises`.",
-                                api
-                            ))
-                    .severity(Severity::Medium)
-                    .category("concurrency".into())
-                    .lines(line, end_line)
-                    .evidence(&source[node.byte_range()].chars().take(200).collect::<String>())
-                    .rule_id("local-ast:typescript/sync-in-async")
-                    .build());
-                break;
-            }
         }
     }
 
@@ -3075,14 +3029,6 @@ def process(items=None):
     }
 
     #[test]
-    fn typescript_console_log_flagged() {
-        let source = "function process() { console.log(\"debug\"); return 1; }";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(findings.iter().any(|f| f.title.contains("console.log")));
-    }
-
-    #[test]
     fn typescript_console_error_not_flagged() {
         let source = "function handle() { console.error(\"failed\"); }";
         let tree = parse(source, Language::TypeScript).unwrap();
@@ -4089,78 +4035,6 @@ def process(items=None):
                 .any(|f| f.title.contains("Empty `catch` block")),
             "Catch with only empty statement should be flagged. Got: {:?}",
             findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
-    }
-
-    // -- Sync APIs in async functions (TypeScript) --
-
-    #[test]
-    fn ts_sync_api_in_async_function() {
-        let source = "async function loadConfig() { const data = fs.readFileSync('config.json'); return JSON.parse(data); }";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            findings.iter().any(|f| f.title.contains("readFileSync")),
-            "Should flag sync API in async function. Got: {:?}",
-            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn ts_sync_api_in_async_arrow() {
-        let source = "const save = async () => { fs.writeFileSync('out.json', data); };";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            findings.iter().any(|f| f.title.contains("writeFileSync")),
-            "Should flag sync API in async arrow. Got: {:?}",
-            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn ts_sync_api_in_sync_function_not_flagged() {
-        let source = "function loadConfig() { const data = fs.readFileSync('config.json'); return JSON.parse(data); }";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            !findings.iter().any(|f| f.title.contains("readFileSync")),
-            "Sync API in sync function should not be flagged"
-        );
-    }
-
-    #[test]
-    fn ts_async_method_with_sync_api() {
-        let source = "class Loader { async load() { return fs.existsSync('file'); } }";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            findings.iter().any(|f| f.title.contains("existsSync")),
-            "Should flag sync API in async method. Got: {:?}",
-            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn ts_sync_api_in_exported_async_function() {
-        let source = "export async function loadConfig() { const data = fs.readFileSync('config.json'); return JSON.parse(data); }";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            findings.iter().any(|f| f.title.contains("readFileSync")),
-            "Should flag sync API in exported async function. Got: {:?}",
-            findings.iter().map(|f| &f.title).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn ts_sync_api_not_flagged_for_async_variable_name() {
-        let source = "const asyncHandler = () => { fs.readFileSync('config.json'); };";
-        let tree = parse(source, Language::TypeScript).unwrap();
-        let findings = analyze_insecure_patterns(&tree, source, Language::TypeScript);
-        assert!(
-            !findings.iter().any(|f| f.title.contains("readFileSync")),
-            "Variable named asyncHandler should not trigger async detection"
         );
     }
 

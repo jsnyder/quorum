@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Behaviour changes
+
+- **Four low-precision checks are withheld or narrowed** (#846). `as-any-cast` (0 of 29 real on eval/real, 25 in test files), `sync-in-async` (0/5) and `console-log-non-test` (0/4) are `precision: speculative, judge: required`: withheld unless `--judge` confirms them. `console-log-non-test` was already tagged speculative but without `judge: required`, which is what withholds, so it had always been shown. `as-any-cast` and `console-log-non-test` no longer fire in test files. `local-ast:rust/unwrap-in-non-test` (0 tp / 35 fp, every fp in `tests/*.rs`) no longer reports in test-path files. The local-AST TypeScript checks that duplicated `sync-in-async` and `console-log-non-test` are deleted, since an unjudged copy defeated the tag; the YAML `sync-in-async` now also matches bare calls and only an async nearest enclosing function. Evidence in `rules/README-removed-rules.md`.
+
 ## [0.38.0] - 2026-12-10
 
 **Every review call under `--diff-file` now sees the PR's whole diff** (#806), not only the file it is reviewing. This is the recall gain the #763 spike measured and v0.37.0 did not ship. It costs more input tokens; `--no-whole-diff` turns it off. The release also continues v0.37.0's hardening: several more silent degradations now exit 3 with the reason. **Read "Behaviour changes" before upgrading scripts or CI.**

@@ -120,3 +120,30 @@ If its verdicts run the same way, delete it here with the evidence.
 Same audit moved `string-byte-slice` (0 tp / 14 fp since September), `ha-template-none-fallback` (1 tp / 8 fp) and `non-null-assertion` (720 findings in eval/real, style rather than defect) to `precision: speculative, judge: required`.
 
 Revisit only with a concrete pattern observed in real code that the narrower discriminator above would have caught.
+
+## Two local-AST TypeScript checks that duplicated a YAML rule (removed 2026-12-10, #846)
+
+| check | duplicated | verdicts |
+|---|---|---|
+| `local-ast:typescript/sync-in-async` | `typescript/sync-in-async` | 6 tp / 12 partial (2026-05; 6 of the partials in test files) |
+| `local-ast:typescript/console-log-artifact` | `typescript/console-log-non-test` | 8 tp / 23 fp / 8 partial (2026-04 to 05; the 23 fp in test code are why #381 wrote the YAML rule) |
+
+**Why they went.** #846 measured both YAML rules at 0 real on eval/real
+(sync-in-async 0/5, console-log-non-test 0/4) and made them `precision:
+speculative, judge: required`. A local-AST check is never judged and cannot
+be tagged, so each kept emitting the same finding unjudged on the same line,
+and the tag withheld nothing. The YAML `sync-in-async` took over what only
+the local check did: bare calls (`import { readFileSync }`), and the nearest
+enclosing function deciding (a sync callback inside an async function is not
+flagged).
+
+**Coverage lost:** `.tsx` files (the bundled TypeScript rules do not run on
+them) no longer get either finding. `local-ast:typescript/non-null-assertion`
+and `any-type` have the same shape against speculative YAML rules and were
+not changed here.
+
+Same change: `as-any-cast` (0/29 on eval/real, 25 in test files) became
+`precision: speculative, judge: required, skip_test_files: true`;
+`console-log-non-test` gained the missing `judge: required` and
+`skip_test_files: true`; and `local-ast:rust/unwrap-in-non-test` (0 tp / 35 fp,
+every fp in `tests/*.rs`) no longer reports in test-path files.

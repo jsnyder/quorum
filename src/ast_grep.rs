@@ -999,20 +999,20 @@ rule:
         std::fs::create_dir_all(&user_ts).unwrap();
         std::fs::write(
             user_ts.join("shadow.yml"),
-            ts_rule("as-any-cast", "metadata:\n  precision: speculative\n"),
+            ts_rule("bare-catch", "metadata:\n  precision: speculative\n"),
         )
         .unwrap();
         std::fs::write(user_ts.join("extra.yml"), ts_rule("user-only-604", "")).unwrap();
 
         let (rules, metadata) = load_rules(empty_project.path(), Some(user.path())).unwrap();
         let ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
-        assert_eq!(ids.iter().filter(|id| **id == "as-any-cast").count(), 1);
+        assert_eq!(ids.iter().filter(|id| **id == "bare-catch").count(), 1);
         assert!(
             ids.contains(&"user-only-604"),
             "a new user rule still loads"
         );
         assert_eq!(
-            metadata["ast-grep:typescript/as-any-cast"].precision,
+            metadata["ast-grep:typescript/bare-catch"].precision,
             PrecisionTier::default(),
             "the bundled rule, not the user copy, must win the id"
         );
@@ -2375,6 +2375,14 @@ rule:
                 "console-log-non-test",
                 3,
             ),
+            // #846: member and bare calls in async functions and methods; not
+            // a sync callback inside one, nor a sync function.
+            (
+                "rules/typescript/tests/sync-in-async.ts",
+                "ts",
+                "sync-in-async",
+                3,
+            ),
             (
                 "rules/rust/tests/unwrap-after-infallible.rs",
                 "rs",
@@ -2824,11 +2832,26 @@ metadata:
         let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let fake_home = tempfile::tempdir().unwrap();
         let (rules, metadata) = load_with_home(&project_dir, fake_home.path());
-        let source = "const x = foo as any;";
+        let source = "declare const code: string;\neval(code);\nconst x = foo as any;\n";
         let findings = scan_file(source, "ts", &rules, &metadata, "src/lib.rs");
-        assert!(!findings.is_empty());
+        let tier = |id: &str| {
+            findings
+                .iter()
+                .find(|f| f.rule_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("{id} did not fire: {findings:#?}"))
+                .precision_tier
+                .clone()
+        };
         // Default rules (no metadata block) should have precision High
-        assert_eq!(findings[0].precision_tier, Some(PrecisionTier::High));
+        assert_eq!(
+            tier("ast-grep:typescript/eval-non-literal"),
+            Some(PrecisionTier::High)
+        );
+        // and a tagged rule carries its tag (#846).
+        assert_eq!(
+            tier("ast-grep:typescript/as-any-cast"),
+            Some(PrecisionTier::Speculative)
+        );
     }
 
     #[test]
@@ -2844,6 +2867,32 @@ metadata:
                 "metadata map missing entry for rule key: {}",
                 key
             );
+        }
+    }
+
+    /// TypeScript rules that were 0 for 38 on eval/real (#846: as-any-cast
+    /// 0/29, sync-in-async 0/5, console-log-non-test 0/4) are withheld unless
+    /// a judge confirms them. `console-log-non-test` was already tagged
+    /// `precision: speculative`, but only `judge: required` withholds, so it
+    /// had been emitted unjudged all along. The two whose noise is test code
+    /// also skip test files, so they do not spend judge calls there.
+    #[test]
+    fn low_precision_typescript_rules_require_a_judge() {
+        let project_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fake_home = tempfile::tempdir().unwrap();
+        let (_rules, metadata) = load_with_home(&project_dir, fake_home.path());
+        for (id, skips_tests) in [
+            ("as-any-cast", true),
+            ("sync-in-async", false),
+            ("console-log-non-test", true),
+        ] {
+            let key = format!("ast-grep:typescript/{id}");
+            let meta = metadata
+                .get(&key)
+                .unwrap_or_else(|| panic!("bundled rule {key} not loaded"));
+            assert_eq!(meta.precision, PrecisionTier::Speculative, "{key}");
+            assert_eq!(meta.judge, JudgeRequirement::Required, "{key}");
+            assert_eq!(meta.skip_test_files, skips_tests, "{key} skip_test_files");
         }
     }
 

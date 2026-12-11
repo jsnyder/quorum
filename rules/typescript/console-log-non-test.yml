@@ -2,9 +2,12 @@ id: console-log-non-test
 language: TypeScript
 severity: hint
 message: "`console.log()` left in production code. Remove debug artifacts before shipping, or use a structured logger."
-note: "Feedback: 23 FPs from flagging in test code. This rule excludes test contexts. Issue #381."
+note: "Feedback: 23 FPs from flagging in test code. This rule excludes test contexts. Issue #381. eval/real 2026-12 (#846): 0 of 4 shown findings real; it was tagged speculative without judge: required, so it was never withheld."
 metadata:
   precision: speculative
+  judge: required
+  # A production-only hazard: logging in a test file is normal.
+  skip_test_files: true
 rule:
   any:
     - pattern: console.log($$$)

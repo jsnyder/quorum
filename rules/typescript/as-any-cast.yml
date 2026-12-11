@@ -2,7 +2,13 @@ id: as-any-cast
 language: TypeScript
 severity: hint
 message: Type assertion to `any` bypasses TypeScript's type safety. Prefer `unknown` with type narrowing.
-note: "Feedback: 4 confirmed true positives. Complements existing : any annotation check."
+note: "Feedback: 4 confirmed true positives. Complements existing : any annotation check. eval/real 2026-12 (#846): 0 of 29 shown findings real, 25 of them in test files (stub objects cast for mocks). Skipped in test files; elsewhere withheld unless --judge confirms it in context."
+metadata:
+  precision: speculative
+  judge: required
+  # `{} as any` for an unused context or a partial mock is how tests stub;
+  # 25 of the 29 eval/real findings were that, and all 29 were noise.
+  skip_test_files: true
 rule:
   kind: as_expression
   has:
