@@ -684,7 +684,7 @@ pub struct RuleDimensionSlice {
 /// - The result is counted as `derived` rather than written back. #514, #480
 ///   and #494 are all open against the feedback write path, and a heuristic
 ///   must not be laundered into an authoritative field.
-fn derive_rule_id(title: &str, known_rule_ids: &HashSet<String>) -> Option<String> {
+fn derive_rule_id<'t>(title: &'t str, known_rule_ids: &HashSet<&str>) -> Option<&'t str> {
     let t = title.trim();
 
     // Three shapes observed in the live corpus, in decreasing specificity.
@@ -704,25 +704,93 @@ fn derive_rule_id(title: &str, known_rule_ids: &HashSet<String>) -> Option<Strin
         .into_iter()
         .flatten()
         .find(|c| known_rule_ids.contains(*c))
-        .map(String::from)
 }
 
+/// `ast-grep:rust/x` -> `rust/x`: drop the source prefix (text before a `:`
+/// that comes ahead of any `/`). Applied to recorded ids and to `--rule`
+/// patterns alike, so a pattern is matched in the form the keys are in.
+fn strip_rule_source(raw: &str) -> &str {
+    match raw.split_once(':') {
+        Some((source, rest)) if !source.contains('/') => rest,
+        _ => raw,
+    }
+}
+
+/// `ast-grep:rust/string-byte-slice` -> `(Some("rust"), "string-byte-slice")`.
+/// A source prefix (`ast-grep:`, `local-ast:`) is dropped; an id with no
+/// language segment (`local-ast:complexity`, a bare id) gives `None`.
+///
+/// Not shared with `real_score`: its `rule=` feature keys on the text after
+/// the last `/` and keeps `local-ast:complexity` whole, and deployed models
+/// carry a weight under that key, so changing it would need a retrain.
+pub fn split_rule_id(raw: &str) -> (Option<&str>, &str) {
+    let id = strip_rule_source(raw);
+    match id.rsplit_once('/') {
+        Some((lang, rule)) if !lang.is_empty() => (Some(lang), rule),
+        Some((_, rule)) => (None, rule),
+        None => (None, id),
+    }
+}
+
+/// Rows per rule, keyed `<lang>/<rule>` (#852).
+///
+/// A rule is recorded as `ast-grep:<lang>/<rule>` or `local-ast:<lang>/<rule>`,
+/// or, before #523, not at all: then the bare id is derived from the title.
+/// All three are one key, and the language is part of it because a rule name
+/// can be declared for several languages (`bind-all-interfaces`: python,
+/// javascript, go) and those are different rules. A row whose id carries no
+/// language takes it from its file, by the extension mapping ast-grep scans
+/// with; the bare id is kept only when the extension has none.
+///
+/// `known_rule_ids` holds declared rules as `<lang>/<rule>` (a bare id is
+/// accepted). `--rule` has its source prefix dropped like an id, then matches
+/// the key or the bare rule id: `ast-grep:rust/x` selects the whole
+/// `rust/x` row (derived and `local-ast:` rows too), and
+/// `--rule bind-all-interfaces` matches every language.
 pub fn group_by_rule(
     entries: &[FeedbackEntry],
     glob_filter: Option<&str>,
     known_rule_ids: &HashSet<String>,
 ) -> Vec<RuleDimensionSlice> {
+    let glob_filter = glob_filter.map(strip_rule_source);
+    let bare_known: HashSet<&str> = known_rule_ids.iter().map(|k| split_rule_id(k).1).collect();
     group_by(entries, |entry| {
-        let (rule_id, was_derived) = match &entry.rule_id {
-            Some(r) if !r.is_empty() => (r.clone(), false),
-            _ => (derive_rule_id(&entry.finding_title, known_rule_ids)?, true),
+        let recorded = entry.rule_id.as_deref().filter(|r| !r.is_empty());
+        let (lang, rule, was_derived) = match recorded {
+            Some(r) => {
+                let (lang, rule) = split_rule_id(r);
+                (lang, rule, false)
+            }
+            None => (
+                None,
+                derive_rule_id(&entry.finding_title, &bare_known)?,
+                true,
+            ),
         };
+        let lang = lang.or_else(|| {
+            // A `.js` file is scanned as javascript and typescript: take the
+            // language that declares the rule. When both do, the row cannot
+            // say which fired, so it keeps the bare id rather than crediting
+            // the first language.
+            let langs = crate::ast_grep::rule_languages_for_path(&entry.file_path);
+            let mut declaring = langs
+                .iter()
+                .copied()
+                .filter(|l| known_rule_ids.contains(&format!("{l}/{rule}")));
+            match (declaring.next(), declaring.next()) {
+                (Some(l), None) => Some(l),
+                (Some(_), Some(_)) => None,
+                (None, _) => langs.first().copied(),
+            }
+        });
+        let key = lang.map_or_else(|| rule.to_string(), |l| format!("{l}/{rule}"));
         if let Some(pattern) = glob_filter
-            && !glob_match(pattern, &rule_id)
+            && !glob_match(pattern, &key)
+            && !glob_match(pattern, rule)
         {
             return None;
         }
-        Some((rule_id, was_derived))
+        Some((key, was_derived))
     })
 }
 
@@ -1971,12 +2039,13 @@ mod tests {
         let slices = group_by_rule(&entries, None, &known);
         let keys: Vec<_> = slices.iter().map(|s| s.key.as_str()).collect();
         assert!(
-            keys.contains(&"string-byte-slice-broad") && keys.contains(&"discarded-result"),
+            keys.contains(&"python/string-byte-slice-broad")
+                && keys.contains(&"python/discarded-result"),
             "legacy rows must be derivable, got {keys:?}"
         );
         let sbs = slices
             .iter()
-            .find(|s| s.key == "string-byte-slice-broad")
+            .find(|s| s.key == "python/string-byte-slice-broad")
             .unwrap();
         assert_eq!((sbs.fp, sbs.tp), (2, 0));
         assert_eq!(sbs.derived, 2, "both rows are derived, not authoritative");
@@ -2002,7 +2071,7 @@ mod tests {
         let keys: Vec<_> = slices.iter().map(|s| s.key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["discarded-result"],
+            vec!["python/discarded-result"],
             "only declared rule ids may be derived; got {keys:?}"
         );
     }
@@ -2030,8 +2099,8 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, None, &known);
         let by: HashMap<&str, u32> = slices.iter().map(|s| (s.key.as_str(), s.fp)).collect();
-        assert_eq!(by.get("string-byte-slice-broad"), Some(&1));
-        assert_eq!(by.get("silent-error-conversion"), Some(&2));
+        assert_eq!(by.get("python/string-byte-slice-broad"), Some(&1));
+        assert_eq!(by.get("python/silent-error-conversion"), Some(&2));
     }
 
     /// Boundary discipline. `string-byte-slice` and `string-byte-slice-broad`
@@ -2053,7 +2122,7 @@ mod tests {
             "got {:?}",
             slices.iter().map(|s| &s.key).collect::<Vec<_>>()
         );
-        assert_eq!(slices[0].key, "string-byte-slice-broad");
+        assert_eq!(slices[0].key, "python/string-byte-slice-broad");
         assert_eq!(slices[0].fp, 2);
     }
 
@@ -2086,7 +2155,248 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, Some("string-*"), &known);
         let keys: Vec<_> = slices.iter().map(|s| s.key.as_str()).collect();
-        assert_eq!(keys, vec!["string-byte-slice-broad"]);
+        assert_eq!(keys, vec!["python/string-byte-slice-broad"]);
+    }
+
+    #[test]
+    fn split_rule_id_drops_the_source_and_keeps_the_language() {
+        for raw in [
+            "ast-grep:rust/string-byte-slice",
+            "local-ast:rust/string-byte-slice",
+            "rust/string-byte-slice",
+        ] {
+            assert_eq!(
+                split_rule_id(raw),
+                (Some("rust"), "string-byte-slice"),
+                "{raw}"
+            );
+        }
+        assert_eq!(split_rule_id("local-ast:complexity"), (None, "complexity"));
+        assert_eq!(
+            split_rule_id("string-byte-slice"),
+            (None, "string-byte-slice")
+        );
+    }
+
+    /// A rule row recorded against `path`, for the #852 language tests.
+    fn fb_at(rule_id: Option<&str>, title: &str, path: &str, verdict: Verdict) -> FeedbackEntry {
+        let mut e = fb_rule(rule_id, title, verdict);
+        e.file_path = path.into();
+        e
+    }
+
+    fn keys(slices: &[RuleDimensionSlice]) -> Vec<&str> {
+        slices.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    /// #852: one rule, three spellings in the corpus -- the recorded
+    /// `ast-grep:rust/<rule>` and `local-ast:rust/<rule>` ids and the bare id
+    /// derived from a legacy title on a `.rs` file. They are one rule and
+    /// must be one row, or each half understates the sample and the halves
+    /// can disagree.
+    #[test]
+    fn qualified_and_derived_forms_of_one_rule_aggregate_into_one_row() {
+        let known: HashSet<String> = ["rust/silent-error-conversion".into()]
+            .into_iter()
+            .collect();
+        let entries = vec![
+            fb_at(
+                None,
+                "silent-error-conversion: .ok()",
+                "src/a.rs",
+                Verdict::Fp,
+            ),
+            fb_at(None, "silent-error-conversion in load", "b.rs", Verdict::Fp),
+            fb_at(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "x",
+                "src/c.rs",
+                Verdict::Tp,
+            ),
+            fb_at(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "y",
+                "src/c.rs",
+                Verdict::Fp,
+            ),
+            fb_at(
+                Some("local-ast:rust/silent-error-conversion"),
+                "z",
+                "src/d.rs",
+                Verdict::Wontfix,
+            ),
+        ];
+        let slices = group_by_rule(&entries, None, &known);
+        assert_eq!(
+            keys(&slices),
+            ["rust/silent-error-conversion"],
+            "one row per rule"
+        );
+        let s = &slices[0];
+        assert_eq!((s.tp, s.fp, s.wontfix, s.total), (1, 3, 1, 5));
+        assert_eq!(s.derived, 2, "only the two rows without a rule_id");
+    }
+
+    /// #852: a rule name declared in several languages is several rules.
+    /// `bind-all-interfaces` exists for python, javascript and go; the
+    /// language of a derived row comes from its file's extension.
+    #[test]
+    fn same_named_rules_in_different_languages_stay_apart() {
+        let known: HashSet<String> = [
+            "python/bind-all-interfaces".into(),
+            "go/bind-all-interfaces".into(),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![
+            fb_at(
+                None,
+                "bind-all-interfaces: 0.0.0.0",
+                "srv/app.py",
+                Verdict::Tp,
+            ),
+            fb_at(
+                None,
+                "bind-all-interfaces: 0.0.0.0",
+                "cmd/main.go",
+                Verdict::Fp,
+            ),
+            fb_at(
+                Some("ast-grep:go/bind-all-interfaces"),
+                "x",
+                "m.go",
+                Verdict::Fp,
+            ),
+        ];
+        let mut slices = group_by_rule(&entries, None, &known);
+        slices.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            keys(&slices),
+            ["go/bind-all-interfaces", "python/bind-all-interfaces"]
+        );
+        assert_eq!((slices[0].fp, slices[0].derived), (2, 1));
+        assert_eq!((slices[1].tp, slices[1].derived), (1, 1));
+    }
+
+    /// A `.js` file is scanned with both the javascript and the typescript
+    /// rules; the derived row goes to the language that declares the rule.
+    /// An extension ast-grep does not scan keeps the bare id.
+    #[test]
+    fn derived_language_prefers_the_declaring_one_and_falls_back_to_bare() {
+        let known: HashSet<String> = [
+            "javascript/bind-all-interfaces".into(),
+            "typescript/as-any-cast".into(),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![
+            fb_at(None, "bind-all-interfaces: x", "web/server.js", Verdict::Tp),
+            fb_at(None, "as-any-cast: x", "web/util.js", Verdict::Tp),
+            fb_at(None, "as-any-cast: x", "notes.md", Verdict::Tp),
+        ];
+        let mut slices = group_by_rule(&entries, None, &known);
+        slices.sort_by(|a, b| a.key.cmp(&b.key));
+        assert_eq!(
+            keys(&slices),
+            [
+                "as-any-cast",
+                "javascript/bind-all-interfaces",
+                "typescript/as-any-cast"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_both_scanned_languages_declare_keeps_the_bare_id() {
+        let known: HashSet<String> = [
+            "javascript/shared-rule".into(),
+            "typescript/shared-rule".into(),
+        ]
+        .into_iter()
+        .collect();
+        let entries = vec![fb_at(None, "shared-rule: x", "web/a.js", Verdict::Tp)];
+        let slices = group_by_rule(&entries, None, &known);
+        assert_eq!(keys(&slices), ["shared-rule"]);
+    }
+
+    /// A source-qualified `--rule` names the rule, not the rows recorded by
+    /// that source: it selects the whole canonical row, including derived and
+    /// `local-ast:` rows, or the count it shows is a fraction of the rule.
+    #[test]
+    fn source_qualified_filter_selects_the_whole_canonical_row() {
+        let known: HashSet<String> = ["rust/silent-error-conversion".into()]
+            .into_iter()
+            .collect();
+        let entries = vec![
+            fb_at(None, "silent-error-conversion: x", "a.rs", Verdict::Fp),
+            fb_at(
+                Some("ast-grep:rust/silent-error-conversion"),
+                "y",
+                "b.rs",
+                Verdict::Tp,
+            ),
+            fb_at(
+                Some("local-ast:rust/silent-error-conversion"),
+                "z",
+                "c.rs",
+                Verdict::Fp,
+            ),
+            fb_at(
+                Some("ast-grep:rust/string-byte-slice"),
+                "w",
+                "d.rs",
+                Verdict::Fp,
+            ),
+        ];
+        for pattern in [
+            "ast-grep:rust/silent-error-conversion",
+            "local-ast:rust/silent-*",
+            "rust/silent-error-conversion",
+        ] {
+            let slices = group_by_rule(&entries, Some(pattern), &known);
+            assert_eq!(keys(&slices), ["rust/silent-error-conversion"], "{pattern}");
+            assert_eq!(
+                (slices[0].tp, slices[0].fp, slices[0].derived),
+                (1, 2, 1),
+                "{pattern}"
+            );
+        }
+    }
+
+    /// `--rule` matches the key, a source-qualified pattern (as before #852)
+    /// or the bare rule id (every language).
+    #[test]
+    fn glob_filter_matches_key_qualified_pattern_or_bare_rule() {
+        let known: HashSet<String> = ["go/bind-all-interfaces".into()].into_iter().collect();
+        let entries = vec![
+            fb_at(
+                Some("local-ast:python/bind-all-interfaces"),
+                "x",
+                "a.py",
+                Verdict::Tp,
+            ),
+            fb_at(None, "bind-all-interfaces: y", "b.go", Verdict::Tp),
+            fb_at(
+                Some("ast-grep:typescript/as-any-cast"),
+                "z",
+                "c.ts",
+                Verdict::Tp,
+            ),
+        ];
+        let sorted = |g: &str| {
+            let mut k: Vec<String> = group_by_rule(&entries, Some(g), &known)
+                .into_iter()
+                .map(|s| s.key)
+                .collect();
+            k.sort();
+            k
+        };
+        assert_eq!(sorted("local-ast:python/*"), ["python/bind-all-interfaces"]);
+        assert_eq!(sorted("go/*"), ["go/bind-all-interfaces"]);
+        assert_eq!(
+            sorted("bind-all-interfaces"),
+            ["go/bind-all-interfaces", "python/bind-all-interfaces"]
+        );
     }
 
     #[test]
@@ -2099,10 +2409,7 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, None, &HashSet::new());
         assert_eq!(slices.len(), 2, "None entries should be excluded");
-        let eval_slice = slices
-            .iter()
-            .find(|s| s.key == "local-ast:python/eval-exec")
-            .unwrap();
+        let eval_slice = slices.iter().find(|s| s.key == "python/eval-exec").unwrap();
         assert_eq!(eval_slice.tp, 1);
         assert_eq!(eval_slice.fp, 1);
         assert!((eval_slice.precision - 0.5).abs() < 0.01);
@@ -2116,7 +2423,7 @@ mod tests {
         ];
         let slices = group_by_rule(&entries, Some("local-ast:python/*"), &HashSet::new());
         assert_eq!(slices.len(), 1);
-        assert_eq!(slices[0].key, "local-ast:python/eval-exec");
+        assert_eq!(slices[0].key, "python/eval-exec");
     }
 
     #[test]
