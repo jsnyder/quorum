@@ -452,8 +452,13 @@ async fn main() -> anyhow::Result<()> {
                                 std::process::exit(3);
                             }
                         };
+                        // `ast-grep:python/x` -> `python/x` (#852: the
+                        // language is part of the rule's key).
                         meta.keys()
-                            .map(|k| quorum::finding::canonical_rule_id(k).to_string())
+                            .map(|k| match dimensions::split_rule_id(k) {
+                                (Some(lang), rule) => format!("{lang}/{rule}"),
+                                (None, rule) => rule.to_string(),
+                            })
                             .collect()
                     };
                     let s =
