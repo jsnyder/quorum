@@ -327,7 +327,7 @@ quorum review src/*.py
 quorum review src/*.py --show-suppressed
 ```
 
-Matching: case-insensitive substring on title, exact on category, glob on file path. All specified fields must match (AND logic). No effect on global calibration.
+Matching: case-insensitive substring on title, exact on category, glob on file path. All specified fields must match (AND logic). No effect on global calibration. Both files are strict: one that does not parse, or a rule with a key other than `pattern`, `category`, `file` and `reason`, stops the review with exit 3 naming the file.
 
 ## Model Recommendations
 

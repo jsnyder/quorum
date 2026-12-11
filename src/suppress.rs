@@ -2,7 +2,11 @@ use serde::Deserialize;
 
 use crate::finding::Finding;
 
+/// One suppression rule, from `.quorum/suppress.toml` or `.quorum/review.toml`
+/// `[[suppress]]`. Strict (#803): a misspelt key (`fiel` for `file`) is an
+/// error, not a rule that silently applies to every file.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SuppressionRule {
     pub pattern: String,
     #[serde(default)]
@@ -14,6 +18,7 @@ pub struct SuppressionRule {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SuppressConfig {
     #[serde(default)]
     suppress: Vec<SuppressionRule>,
@@ -117,18 +122,16 @@ pub fn apply_suppressions(
 }
 
 /// Load suppression rules from a .quorum/suppress.toml file.
-/// Returns empty vec if file doesn't exist. Warns on permission or other read errors.
-pub fn load_project_suppressions(path: &std::path::Path) -> Vec<SuppressionRule> {
+/// A missing file has no rules. One that cannot be read or parsed, or has a
+/// key this version does not know, is an error naming it (#803): reviewing
+/// without its rules would show every finding the repository suppresses.
+pub fn load_project_suppressions(path: &std::path::Path) -> Result<Vec<SuppressionRule>, String> {
     match std::fs::read_to_string(path) {
-        Ok(contents) => parse_suppress_config(&contents).unwrap_or_else(|e| {
-            eprintln!("Warning: Failed to parse {}: {}", path.display(), e);
-            Vec::new()
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            eprintln!("Warning: Could not read {}: {}", path.display(), e);
-            Vec::new()
+        Ok(contents) => {
+            parse_suppress_config(&contents).map_err(|e| format!("{}: {e}", path.display()))
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
@@ -448,8 +451,33 @@ category = "security"
     #[test]
     fn load_suppressions_returns_empty_for_missing_file() {
         let path = std::path::Path::new("/tmp/nonexistent_quorum_suppress.toml");
-        let rules = load_project_suppressions(path);
+        let rules = load_project_suppressions(path).unwrap();
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn load_suppressions_names_the_file_it_cannot_parse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("suppress.toml");
+        std::fs::write(&path, "[[suppress]\npattern = \"x\"\n").unwrap();
+        let err = load_project_suppressions(&path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_rule_key_is_a_parse_error() {
+        let err = parse_suppress_config("[[suppress]]\npattern = \"x\"\nfiel = \"src/**\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("fiel"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_top_level_table_is_a_parse_error() {
+        let err = parse_suppress_config("[[suppression]]\npattern = \"x\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("suppression"), "{err}");
     }
 
     // --- Part E: format_suppressed_finding tests ---
@@ -515,7 +543,7 @@ mod repo_rules {
     #[test]
     fn the_repo_suppression_file_parses_and_matches_its_targets() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".quorum/suppress.toml");
-        let rules = load_project_suppressions(&path);
+        let rules = load_project_suppressions(&path).unwrap();
         assert!(!rules.is_empty(), "no rules loaded from {}", path.display());
         assert!(
             rules.iter().all(|r| r.reason.is_some()),

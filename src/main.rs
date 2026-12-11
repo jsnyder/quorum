@@ -1528,19 +1528,21 @@ fn resolve_scope_axes(
     Ok(out)
 }
 
-/// Every scope's axes must resolve, checked once before any file is
-/// reviewed: a typo should fail the run, not quietly review with fewer axes.
 /// The run's `.quorum/suppress.toml` rules, from the project root of the
 /// first file (not fixed here: #662). Shared by the local and `--daemon`
 /// paths so both settle a file's findings against the same rules (#793).
-fn load_run_suppressions(files: &[std::path::PathBuf]) -> Vec<suppress::SuppressionRule> {
+/// A file that cannot be read or parsed is an error naming it (#803); the
+/// caller exits 3 before any model call.
+fn load_run_suppressions(
+    files: &[std::path::PathBuf],
+) -> Result<Vec<suppress::SuppressionRule>, String> {
     let project_root = if let Some(first_file) = files.first() {
         pipeline::find_project_root(first_file)
     } else {
         std::env::current_dir().unwrap_or_default()
     };
     let suppress_path = project_root.join(".quorum/suppress.toml");
-    let rules = suppress::load_project_suppressions(&suppress_path);
+    let rules = suppress::load_project_suppressions(&suppress_path)?;
     if !rules.is_empty() {
         tracing::debug!(
             rules = rules.len(),
@@ -1548,9 +1550,11 @@ fn load_run_suppressions(files: &[std::path::PathBuf]) -> Vec<suppress::Suppress
             "loaded project suppression rules"
         );
     }
-    rules
+    Ok(rules)
 }
 
+/// Every scope's axes must resolve, checked once before any file is
+/// reviewed: a typo should fail the run, not quietly review with fewer axes.
 fn validate_repo_scopes(
     cfg: &review_config::ReviewConfig,
     available: &[crate::skill_manifest::LoadedSkill],
@@ -3557,7 +3561,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         ..Default::default()
     };
 
-    let suppress_rules = load_run_suppressions(&opts.files);
+    let suppress_rules = match load_run_suppressions(&opts.files) {
+        Ok(rules) => rules,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 3;
+        }
+    };
     // #632: `.quorum/review.toml` -- per-path axes, project notes, and
     // suppressions, found per file. Scopes narrow the default set; an
     // explicit --axes outranks them, and the legacy paths (no resolved
@@ -5291,7 +5301,13 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     // it does locally. Scopes are not applied (the daemon picks its own
     // axes), so the client's skills are not needed; `validate` says so on
     // stderr when the config has any.
-    let suppress_rules = load_run_suppressions(&opts.files);
+    let suppress_rules = match load_run_suppressions(&opts.files) {
+        Ok(rules) => rules,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 3;
+        }
+    };
     let repo_scopes = RepoScopes::new(Vec::new(), false);
     if let Err(e) = repo_scopes.validate(&opts.files) {
         eprintln!("error: {e}");
