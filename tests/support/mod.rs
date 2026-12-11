@@ -41,7 +41,7 @@ pub mod daemon;
 /// | path | destination | gated on |
 /// |---|---|---|
 /// | LLM client (src/llm_client.rs) | `QUORUM_BASE_URL` | `QUORUM_API_KEY` |
-/// | Context7 (`Context7HttpFetcher`, src/context_enrichment.rs) | context7.com | `CONTEXT7_API_KEY` or `~/.context7_key` |
+/// | Context7 (`Context7HttpFetcher`, src/context_enrichment.rs) | context7.com, or `QUORUM_CONTEXT7_BASE_URL` | `CONTEXT7_API_KEY` or `~/.context7_key` |
 /// | embeddings (src/embeddings.rs) | huggingface.co | *nothing* -- see `QUORUM_DISABLE_EMBEDDINGS` in `sanitize` |
 /// | GitHub PR post (src/main.rs:1001, :3347) | api.github.com | `GITHUB_TOKEN` + an explicit subcommand |
 ///
@@ -67,6 +67,8 @@ const NETWORK_ENV_VARS: &[&str] = &[
     "QUORUM_ALLOWED_BASE_URL_HOSTS",
     // Non-LLM outbound paths, per the table above.
     "CONTEXT7_API_KEY",
+    // #849: where Context7 searches (and the Context7 key) go.
+    "QUORUM_CONTEXT7_BASE_URL",
     "GITHUB_TOKEN",
     "GITHUB_REPOSITORY",
     // #734: where `feedback --pull` sends the GitHub token.

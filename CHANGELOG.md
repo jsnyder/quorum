@@ -4,6 +4,8 @@
 
 ### Behaviour changes
 
+- **`--parallel N` bounds every model call and Context7 search** (#849). The axes path's model calls took no permit, so a 12-file review sent 12 calls at once whatever `--parallel` said; and a single-file or `--parallel 1` run had no semaphore at all, so a file's per-axis Context7 searches all went at once. Now every axis call (a fallback model's included) and every Context7 search holds a permit of one run-wide semaphore of N permits, on every path. The #847 warm-up still sends the first axis call alone. `QUORUM_CONTEXT7_BASE_URL` points Context7 elsewhere (a mirror, or a local stub in tests); it passes the `QUORUM_BASE_URL` validator, context7.com only unless `QUORUM_ALLOW_PRIVATE_BASE_URL` is set, and a rejected value is exit 3.
+
 - **Four low-precision checks are withheld or narrowed** (#846). `as-any-cast` (0 of 29 real on eval/real, 25 in test files), `sync-in-async` (0/5) and `console-log-non-test` (0/4) are `precision: speculative, judge: required`: withheld unless `--judge` confirms them. `console-log-non-test` was already tagged speculative but without `judge: required`, which is what withholds, so it had always been shown. `as-any-cast` and `console-log-non-test` no longer fire in test files. `local-ast:rust/unwrap-in-non-test` (0 tp / 35 fp, every fp in `tests/*.rs`) no longer reports in test-path files. The local-AST TypeScript checks that duplicated `sync-in-async` and `console-log-non-test` are deleted, since an unjudged copy defeated the tag; the YAML `sync-in-async` now also matches bare calls and only an async nearest enclosing function. Evidence in `rules/README-removed-rules.md`.
 
 ## [0.38.0] - 2026-12-10

@@ -124,13 +124,14 @@ fn write_calibrator_traces(
     }
 }
 
-/// Acquire a semaphore permit if configured, awaiting cooperatively.
+/// Acquire a permit from the run's `--parallel` semaphore, awaiting
+/// cooperatively.
 ///
-/// Returns an owned permit that is released on drop (RAII). When the
-/// semaphore is `None`, returns `None` immediately (no throttling).
-/// A closed semaphore (`acquire_owned` returns `Err`) also degrades
-/// to `None`, mirroring the prior contract for "throttling can't
-/// work, don't crash the caller".
+/// Returns an owned permit that is released on drop (RAII). A closed
+/// semaphore (`acquire_owned` returns `Err`) degrades to `None`, mirroring
+/// the prior contract for "throttling can't work, don't crash the caller".
+/// There is no unthrottled configuration (#849): every config carries a
+/// semaphore.
 ///
 /// Issue #81: pre-fix this was a sync helper that branched on the
 /// current Tokio runtime flavor — `block_in_place` on multi-thread,
@@ -142,9 +143,16 @@ fn write_calibrator_traces(
 /// eliminates that class of bug by construction — we just `.await`
 /// and let the runtime that owns the holder make progress.
 async fn acquire_llm_permit(
-    sem: &Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    sem: &std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-    sem.as_ref()?.clone().acquire_owned().await.ok()
+    sem.clone().acquire_owned().await.ok()
+}
+
+/// The run's `--parallel` bound (#849): one semaphore with `parallel`
+/// permits (at least one), shared by every model call and every Context7
+/// search of the run, on every review path.
+pub fn llm_semaphore(parallel: usize) -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(parallel.max(1)))
 }
 
 /// Trait for LLM review — allows testing with fake implementations.
@@ -310,8 +318,11 @@ pub struct PipelineConfig {
     pub max_review_lines: usize,
     /// Framework overrides from CLI --framework flags
     pub framework_overrides: Vec<String>,
-    /// Semaphore to limit concurrent LLM calls (None = unlimited)
-    pub semaphore: Option<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// The run's `--parallel` bound ([`llm_semaphore`], #849): every model
+    /// call and every Context7 search takes a permit from it. Never absent
+    /// and never cleared, so no path (single file, `--parallel 1`) runs
+    /// unthrottled. The default has `DEFAULT_PARALLEL` permits.
+    pub semaphore: std::sync::Arc<tokio::sync::Semaphore>,
     /// Pre-built feedback index for calibration (shared across parallel tasks)
     pub feedback_index:
         Option<std::sync::Arc<std::sync::Mutex<crate::feedback_index::FeedbackIndex>>>,
@@ -386,7 +397,7 @@ impl Default for PipelineConfig {
             whole_diff: None,
             max_review_lines: 500,
             framework_overrides: Vec::new(),
-            semaphore: None,
+            semaphore: llm_semaphore(crate::cli::DEFAULT_PARALLEL),
             feedback_index: None,
             skip_context7: false,
             fast: false,
@@ -1528,7 +1539,7 @@ pub async fn build_file_context(
                 Some(shared) => std::sync::Arc::clone(shared),
                 None => {
                     std::sync::Arc::new(crate::context_enrichment::Context7HttpFetcher::from_env(
-                        crate::context_enrichment::CONTEXT7_BASE_URL,
+                        &crate::context_enrichment::context7_base_url_from_env()?,
                     )?)
                 }
             };
@@ -1540,7 +1551,7 @@ pub async fn build_file_context(
             &redacted_code,
             &questions,
             fetcher,
-            pipeline_config.semaphore.clone(),
+            Some(pipeline_config.semaphore.clone()),
         )
         .await;
         enrichment_metrics = result.metrics;
@@ -3507,23 +3518,17 @@ mod tests {
     /// non-runtime code (returns a future, no panic on construction).
     #[test]
     fn acquire_llm_permit_returns_future_outside_tokio_runtime() {
-        let sem = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         // Constructing the future must not panic. We don't poll it —
         // that's the caller's job once they have a runtime.
         let _fut = acquire_llm_permit(&sem);
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn acquire_llm_permit_returns_none_when_no_semaphore() {
-        let result = acquire_llm_permit(&None).await;
-        assert!(result.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn acquire_llm_permit_returns_some_when_permit_available_on_current_thread() {
         // Issue #71/#81: confirm the happy path works on a
         // current-thread runtime — the formerly-deadlocking flavor.
-        let sem = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let permit = acquire_llm_permit(&sem).await;
         assert!(permit.is_some());
     }
@@ -3531,7 +3536,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acquire_llm_permit_returns_some_when_permit_available_on_multi_thread() {
         // Multi-thread coverage so the fix isn't current_thread-specific.
-        let sem = Some(std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let permit = acquire_llm_permit(&sem).await;
         assert!(permit.is_some());
     }
@@ -3543,8 +3548,7 @@ mod tests {
     async fn acquire_llm_permit_returns_none_when_semaphore_is_closed() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         sem.close();
-        let opt = Some(sem);
-        assert!(acquire_llm_permit(&opt).await.is_none());
+        assert!(acquire_llm_permit(&sem).await.is_none());
     }
 
     /// When a waiter on `acquire_llm_permit` is dropped (cancelled)
@@ -3558,7 +3562,7 @@ mod tests {
         use tokio::sync::Semaphore;
 
         let sem = Arc::new(Semaphore::new(1));
-        let opt = Some(sem.clone());
+        let opt = sem.clone();
 
         // Hold the only permit until we explicitly drop below.
         let holder = sem.clone().acquire_owned().await.unwrap();
@@ -3596,7 +3600,7 @@ mod tests {
         use tokio::sync::{Notify, Semaphore};
 
         let sem = Arc::new(Semaphore::new(1));
-        let opt = Some(sem.clone());
+        let opt = sem.clone();
         let waiter_started = Arc::new(Notify::new());
 
         let holder_sem = sem.clone();
@@ -3638,7 +3642,7 @@ mod tests {
         use tokio::sync::{Notify, Semaphore};
 
         let sem = Arc::new(Semaphore::new(1));
-        let opt = Some(sem.clone());
+        let opt = sem.clone();
         let waiter_started = Arc::new(Notify::new());
 
         // Holder: takes the only permit, waits for the waiter to be
@@ -4078,20 +4082,31 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_config_default_has_no_semaphore() {
+    fn pipeline_config_default_is_bounded_like_the_cli_default() {
         let cfg = PipelineConfig::default();
-        assert!(cfg.semaphore.is_none());
+        assert_eq!(
+            cfg.semaphore.available_permits(),
+            crate::cli::DEFAULT_PARALLEL
+        );
         assert!(cfg.feedback_index.is_none());
+    }
+
+    #[test]
+    fn llm_semaphore_has_one_permit_per_parallel_and_never_zero() {
+        assert_eq!(llm_semaphore(1).available_permits(), 1);
+        assert_eq!(llm_semaphore(2).available_permits(), 2);
+        // Zero permits would hang every call; it is one instead.
+        assert_eq!(llm_semaphore(0).available_permits(), 1);
     }
 
     #[test]
     fn pipeline_config_with_semaphore() {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         let cfg = PipelineConfig {
-            semaphore: Some(sem.clone()),
+            semaphore: sem.clone(),
             ..Default::default()
         };
-        assert_eq!(cfg.semaphore.as_ref().unwrap().available_permits(), 4);
+        assert_eq!(cfg.semaphore.available_permits(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -4103,7 +4118,7 @@ mod tests {
         let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
         let cfg = PipelineConfig {
             models: vec!["test-model".into()],
-            semaphore: Some(sem),
+            semaphore: sem,
             ..Default::default()
         };
 

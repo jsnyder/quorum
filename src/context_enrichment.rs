@@ -26,6 +26,29 @@ pub struct ContextDoc {
 /// Context7's API in production. Tests point the fetcher at a local stub.
 pub const CONTEXT7_BASE_URL: &str = "https://context7.com/api";
 
+/// Where Context7 searches go: `QUORUM_CONTEXT7_BASE_URL` when set, else
+/// [`CONTEXT7_BASE_URL`] (#849). Every search carries the Context7 key, so a
+/// configured base passes the same validator as `QUORUM_BASE_URL`: https,
+/// no credentials, context7.com or, with `QUORUM_ALLOW_PRIVATE_BASE_URL`, a
+/// private address (a local stub or mirror). A base it rejects is an error,
+/// never a quiet fall back to context7.com.
+pub fn context7_base_url_from_env() -> anyhow::Result<String> {
+    match std::env::var("QUORUM_CONTEXT7_BASE_URL") {
+        Ok(base) => {
+            crate::llm_client::validate_base_url(
+                &base,
+                &crate::llm_client::BaseUrlPolicy::context7_from_env(),
+            )
+            .map_err(|e| anyhow::anyhow!("QUORUM_CONTEXT7_BASE_URL rejected: {e}"))?;
+            Ok(base)
+        }
+        Err(std::env::VarError::NotPresent) => Ok(CONTEXT7_BASE_URL.to_owned()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("QUORUM_CONTEXT7_BASE_URL rejected: not valid Unicode")
+        }
+    }
+}
+
 /// Home Assistant's documentation, pinned rather than left to a fuzzy match
 /// on the product name (#843 triage: the first search hit is not reliably
 /// the docs site).
