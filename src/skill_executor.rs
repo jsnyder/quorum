@@ -224,6 +224,9 @@ pub struct ReviewFile {
     /// `pipeline::render_context_for_axes`), shown to every axis before the
     /// code. `None` when there is nothing to say.
     pub context: Option<String>,
+    /// Context7 docs per axis (#843), keyed by skill name: each axis asked
+    /// its own question. Shown only to that axis, in its user message.
+    pub axis_docs: std::collections::BTreeMap<String, String>,
     /// Test code by path or by markers in the whole source (#631); decides
     /// whether a `test_files_only` axis gets a cell for this file.
     pub is_test: bool,
@@ -247,6 +250,7 @@ impl ReviewFile {
             code,
             focus: None,
             context: None,
+            axis_docs: std::collections::BTreeMap::new(),
             is_test,
         }
     }
@@ -269,6 +273,7 @@ impl ReviewFile {
             code: view,
             focus: Some(focus),
             context,
+            axis_docs: std::collections::BTreeMap::new(),
             is_test,
         }
     }
@@ -325,6 +330,9 @@ pub struct CellSpec {
     /// #800), shown before the context and the code: the same bytes in
     /// every cell of the run.
     pub whole_diff: Option<Arc<str>>,
+    /// This axis's Context7 docs (#843), rendered after its instructions in
+    /// the user message, so the system message stays axis-independent.
+    pub axis_docs: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -394,6 +402,7 @@ pub fn expand_matrix(
                     focus: f.focus,
                     context: f.context.clone(),
                     whole_diff: config.whole_diff.clone(),
+                    axis_docs: f.axis_docs.get(&skill.manifest.name).cloned(),
                 });
             }
         }
@@ -523,6 +532,16 @@ pub(crate) fn execute_cell(
     let family = model_family::detect_family(&cell.model);
     let selected = select_prompt(&skill_prompts, family);
     let wrapped_skill = wrap_skill_instructions(selected);
+    // #843: this axis's docs follow its instructions, in the per-axis user
+    // message: the system message (base prompt, context, code) is the cache
+    // prefix every axis of the file shares.
+    let wrapped_skill = match cell.axis_docs.as_deref() {
+        Some(docs) => format!(
+            "{wrapped_skill}\n{}",
+            crate::skill_prompt_defense::wrap_framework_docs(docs)
+        ),
+        None => wrapped_skill,
+    };
     let (line_start, line_end) = cell
         .focus
         .map(|f| f.line_range)
@@ -947,6 +966,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let r = execute_cell(&cell, &Failing, &BudgetTracker::new(1_000_000, 100));
         let detail = r
@@ -997,6 +1017,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let reviewer = Truncating(AtomicU64::new(0));
         let budget = BudgetTracker::new(10, 0);
@@ -1057,6 +1078,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let run = |f: fn() -> anyhow::Error| {
             execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
@@ -1391,6 +1413,7 @@ mod tests {
                 },
                 checklist: vec![],
                 ast_rules: vec![],
+                context7: None,
             },
             trust_tier: TrustTier::Bundled,
             origin: crate::skill_manifest::SkillOrigin::Embedded,
@@ -1495,6 +1518,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let reviewer = CapturingReviewer {
             prompts: Mutex::new(Vec::new()),
@@ -1650,6 +1674,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1671,6 +1696,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1691,6 +1717,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1712,6 +1739,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1739,6 +1767,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1781,6 +1810,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1820,6 +1850,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(1, 0);
         // Use the one allowed call
@@ -1854,6 +1885,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1883,6 +1915,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1914,6 +1947,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
         assert_eq!(r.actual_model, "gemini-2.5-pro");
@@ -1946,6 +1980,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2002,6 +2037,7 @@ mod tests {
                 focus: None,
                 context: None,
                 whole_diff: None,
+                axis_docs: None,
             };
             let r = execute_cell_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
             assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
@@ -2046,6 +2082,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
         assert_eq!(r.exit_status, ExitStatus::Ok);
@@ -2070,6 +2107,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2123,6 +2161,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let budget = BudgetTracker::new(1, 0);
         let _ = execute_cell(&cell, &reviewer, &budget);
@@ -2147,6 +2186,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2196,6 +2236,7 @@ mod tests {
             focus: None,
             context: None,
             whole_diff: None,
+            axis_docs: None,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2452,6 +2493,7 @@ mod tests {
                     focus: None,
                     context: None,
                     whole_diff: None,
+                    axis_docs: None,
                 };
                 let reviewer = PairCapturingReviewer {
                     calls: Mutex::new(Vec::new()),

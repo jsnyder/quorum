@@ -102,6 +102,25 @@ pub struct Capability {
     pub mode: CapabilityMode,
 }
 
+/// The `[context7]` table (#843): the question this axis asks Context7's
+/// search API about the libraries a file uses. Strict: an unknown key is a
+/// load error, so a typo cannot silently fall back to the general question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Context7Question {
+    /// A natural-language question with placeholders from
+    /// [`CONTEXT7_PLACEHOLDERS`]. Context7 reranks documentation with an LLM
+    /// against it, so it reads as a reviewer's question, not keywords.
+    pub question: String,
+}
+
+/// The placeholders a `[context7] question` may use (#843).
+pub const CONTEXT7_PLACEHOLDERS: &[&str] = &["{libraries}", "{symbols}", "{language}"];
+
+/// The question asked for an axis whose manifest has no `[context7]` table
+/// (an override or a new axis), and by the single-prompt review (#843).
+pub const GENERAL_CONTEXT7_QUESTION: &str = "What should a code reviewer know about using {symbols} from {libraries} in {language}: correct usage, error handling and security pitfalls?";
+
 /// The full TOML-deserializable skill manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillManifest {
@@ -137,9 +156,21 @@ pub struct SkillManifest {
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ast_rules: Vec<String>,
+
+    /// What this axis asks Context7 about the file's libraries (#843).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context7: Option<Context7Question>,
 }
 
 impl SkillManifest {
+    /// The Context7 question template for this axis: its own, else
+    /// [`GENERAL_CONTEXT7_QUESTION`].
+    pub fn context7_question(&self) -> &str {
+        self.context7
+            .as_ref()
+            .map_or(GENERAL_CONTEXT7_QUESTION, |c| c.question.as_str())
+    }
+
     /// The effective calibration namespace: explicit `calibration_namespace`
     /// if set, otherwise falls back to `name`.
     pub fn effective_namespace(&self) -> &str {
@@ -270,7 +301,47 @@ fn validate_manifest(manifest: &SkillManifest, path: &Path) -> anyhow::Result<()
         bail!("field `preferred_model` is set but empty {}", ctx());
     }
 
+    // #843: a question with a misspelt placeholder would reach Context7
+    // with the braces in it; refuse it where the author can see why.
+    if let Some(c7) = &manifest.context7 {
+        if c7.question.trim().is_empty() {
+            bail!(
+                "field `context7.question`, if set, must not be empty {}",
+                ctx()
+            );
+        }
+        if let Some(bad) = unknown_placeholder(&c7.question) {
+            bail!(
+                "field `context7.question` uses unknown placeholder `{bad}`; \
+                 the known ones are {} {}",
+                CONTEXT7_PLACEHOLDERS.join(", "),
+                ctx()
+            );
+        }
+    }
+
     Ok(())
+}
+
+/// The first `{...}` (or a lone brace) in `question` that is not one of
+/// [`CONTEXT7_PLACEHOLDERS`].
+fn unknown_placeholder(question: &str) -> Option<String> {
+    let mut rest = question;
+    while let Some(open) = rest.find(['{', '}']) {
+        let tail = &rest[open..];
+        if tail.starts_with('}') {
+            return Some("}".to_owned());
+        }
+        let Some(close) = tail.find('}') else {
+            return Some(tail.chars().take(20).collect());
+        };
+        let candidate = &tail[..=close];
+        if !CONTEXT7_PLACEHOLDERS.contains(&candidate) {
+            return Some(candidate.to_owned());
+        }
+        rest = &tail[close + 1..];
+    }
+    None
 }
 
 /// Minimal semver validation: `MAJOR.MINOR.PATCH` where each component is a
@@ -1229,6 +1300,46 @@ primary   =   "p"
             load_skills_dirs_only(Path::new("/nonexistent/a"), Path::new("/nonexistent/b"))
                 .unwrap();
         assert!(skills.is_empty());
+    }
+
+    // ── #843: the [context7] table is strict ──
+
+    #[test]
+    fn context7_table_rejects_unknown_keys_and_placeholders() {
+        let with_context7 = |table: &str| format!("{}\n[context7]\n{table}\n", minimal_toml("x"));
+
+        let bundled = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "typo.toml",
+            &with_context7("question = \"How do {symbols} behave?\"\ntopic = \"errors\""),
+        );
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("typo.toml") && err.contains("topic"),
+            "an unknown [context7] key must fail the load, naming file and key: {err}"
+        );
+
+        let user = tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "placeholder.toml",
+            &with_context7("question = \"How do {symbol} in {libraries} behave?\""),
+        );
+        let err = load_error(bundled.path(), user.path());
+        assert!(
+            err.contains("placeholder.toml") && err.contains("{symbol}"),
+            "an unknown placeholder must fail the load, naming file and placeholder: {err}"
+        );
+
+        let user = tempdir().unwrap();
+        write_skill(
+            user.path(),
+            "fine.toml",
+            &with_context7("question = \"How do {symbols} in {libraries} behave in {language}?\""),
+        );
+        load_skills_dirs_only(bundled.path(), user.path()).expect("known placeholders load");
     }
 
     // ── Malformed TOML fails the load, naming the file ──

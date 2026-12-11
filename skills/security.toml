@@ -234,3 +234,10 @@ For each vulnerability found, construct a finding with:
 
 Respond with a JSON array of findings. If no security issues are found, respond with an empty array [].
 """
+
+# What this axis asks Context7 about the libraries a file imports (#843).
+# Context7 reranks documentation with an LLM against it, so it is a
+# reviewer's question, not keywords. Placeholders: {libraries}, {symbols},
+# {language}.
+[context7]
+question = "What are the security pitfalls and safe-use requirements of {libraries} when using {symbols} in {language}?"

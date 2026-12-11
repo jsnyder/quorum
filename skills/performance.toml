@@ -122,3 +122,10 @@ Do NOT report micro-optimizations, correctness, security, or style.
 JSON per finding: title, description, severity (medium|low|info), category \
 "performance", line_start, line_end, evidence. Array. Empty [] if efficient.
 """
+
+# What this axis asks Context7 about the libraries a file imports (#843).
+# Context7 reranks documentation with an LLM against it, so it is a
+# reviewer's question, not keywords. Placeholders: {libraries}, {symbols},
+# {language}.
+[context7]
+question = "What are the performance costs and pitfalls of {symbols} in {libraries}: blocking, allocation, and reuse of clients, connections and buffers?"
