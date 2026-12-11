@@ -116,3 +116,10 @@ Do NOT report naming, style, performance, or correctness.
 JSON per finding: title, description, severity (medium|low|info), category \
 "architecture", line_start, line_end, evidence. Array. Empty [] if clean.
 """
+
+# What this axis asks Context7 about the libraries a file imports (#843).
+# Context7 reranks documentation with an LLM against it, so it is a
+# reviewer's question, not keywords. Placeholders: {libraries}, {symbols},
+# {language}.
+[context7]
+question = "How do the {libraries} docs recommend structuring {language} code around {symbols}: who owns clients and resources, configuration, and layering?"

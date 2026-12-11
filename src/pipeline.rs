@@ -172,8 +172,8 @@ pub struct FileReviewResult {
     /// wired. `None` when the pipeline ran without `context_injector`
     /// (reviewers that don't support context, or the LLM-only paths).
     pub context_telemetry: Option<crate::review_log::ContextTelemetry>,
-    /// Per-file Context7 enrichment counters (resolved/resolve_failed/query_failed).
-    /// Aggregated into TelemetryEntry by main.rs.
+    /// Per-file Context7 search counters (#843). Aggregated into
+    /// TelemetryEntry by main.rs.
     pub enrichment_metrics: crate::context_enrichment::EnrichmentMetrics,
     /// Per-file judge telemetry counters. Aggregated into TelemetryEntry by main.rs.
     pub judge_metrics: JudgeMetrics,
@@ -269,7 +269,14 @@ pub struct AstContext<'a> {
 pub struct FileContext {
     pub redacted_code: String,
     pub truncation_notice: Option<String>,
+    /// Context7 docs for the single-prompt review (the general question).
+    /// `None` on the axes path, which gets [`Self::axis_docs`] instead.
     pub framework_docs: Option<Vec<String>>,
+    /// Context7 docs per skill axis (#843), keyed by skill name: each
+    /// axis's own question. Rendered into that axis's user message, not the
+    /// shared context, so the system message stays the same for every axis
+    /// of a file (the prompt-cache prefix, `tests/prompt_order.rs`).
+    pub axis_docs: std::collections::BTreeMap<String, String>,
     pub feedback_precedents: Option<Vec<String>>,
     pub hydration_context: Option<crate::hydration::HydrationContext>,
     pub context_block: Option<String>,
@@ -316,13 +323,11 @@ pub struct PipelineConfig {
     /// byte-identical to the pre-context pipeline.
     pub context_injector:
         Option<std::sync::Arc<dyn crate::context::inject::ContextInjectionSource>>,
-    /// Shared Context7 fetcher (typically a `CachedContextFetcher` wrapping
-    /// a single `Context7HttpFetcher`). Built once at the review-level scope
-    /// in main.rs so cache hits / 24h negative-resolve TTL apply across all
-    /// files in a multi-file review. When `None`, each file builds its own
-    /// ad-hoc fetcher (suitable for tests / single-file CLI invocations).
+    /// Shared Context7 fetcher (a `Context7HttpFetcher`), built once at the
+    /// review-level scope in main.rs so every file reuses one HTTP client.
+    /// When `None`, each file builds its own (the daemon and MCP paths).
     pub context7_fetcher: Option<std::sync::Arc<dyn crate::context_enrichment::ContextFetcher>>,
-    /// Set by main.rs when the shared `Context7HttpFetcher::new()` returns
+    /// Set by main.rs when the shared `Context7HttpFetcher::from_env()` returns
     /// Err at review start. Pipeline checks this BEFORE the per-file
     /// fallback so a single bootstrap failure cleanly disables enrichment
     /// instead of re-failing per file (CR8).
@@ -1010,8 +1015,14 @@ pub async fn review_file(
         } else {
             // Build shared file context: redaction, hydration, Context7,
             // feedback precedents, context injection.
-            let file_ctx =
-                build_file_context(file_path, source, ast.as_ref(), pipeline_config).await?;
+            let file_ctx = build_file_context(
+                file_path,
+                source,
+                ast.as_ref(),
+                pipeline_config,
+                DocsFor::General,
+            )
+            .await?;
 
             enrichment_metrics = file_ctx.enrichment_metrics;
             context_telemetry = file_ctx.context_telemetry;
@@ -1380,11 +1391,15 @@ fn render_hydration_for_grounding(ctx: &crate::hydration::HydrationContext) -> S
 /// When `ast` is `Some`, hydration and context injection run against the
 /// parsed tree. When `None` (unsupported language), those phases are skipped
 /// and the import list passed to Context7 enrichment is empty.
+///
+/// `docs_for` says whose questions Context7 is asked (#843): the general
+/// question for the single-prompt review, or each axis's own.
 pub async fn build_file_context(
     file_path: &std::path::Path,
     source: &str,
     ast: Option<&AstContext<'_>>,
     pipeline_config: &PipelineConfig,
+    docs_for: DocsFor<'_>,
 ) -> anyhow::Result<FileContext> {
     let file_str = file_path.to_string_lossy().to_string();
 
@@ -1471,10 +1486,17 @@ pub async fn build_file_context(
         .map(|hc| hc.import_targets.as_slice())
         .unwrap_or(&[]);
 
+    let language: String = if let Some(ast_ctx) = ast {
+        ast_ctx.language.name().to_string()
+    } else {
+        lang_name_from_path(file_path)
+    };
+
     let mut enrichment_metrics = crate::context_enrichment::EnrichmentMetrics::default();
-    let framework_docs = if let Some(reason) = context7_skip_reason(pipeline_config) {
+    let mut framework_docs: Option<Vec<String>> = None;
+    let mut axis_docs = std::collections::BTreeMap::new();
+    if let Some(reason) = context7_skip_reason(pipeline_config) {
         tracing::debug!(reason, "Context7: enrichment skipped");
-        None
     } else {
         let project_root = find_project_root(file_path);
         let mut domain = crate::domain::detect_domain(&project_root);
@@ -1483,67 +1505,101 @@ pub async fn build_file_context(
                 domain.frameworks.push(fw.clone());
             }
         }
-        let ctx7_t0 = std::time::Instant::now();
-        let _span = tracing::info_span!("phase.context7", file = %file_str).entered();
-        let policy = crate::enrichment_policy::EnrichmentPolicy;
-        let result = if let Some(shared) = pipeline_config.context7_fetcher.as_ref() {
-            crate::context_enrichment::enrich_for_review_in_project(
-                &project_root,
-                import_targets,
-                &domain.frameworks,
-                shared.as_ref(),
-                &policy,
-            )
-        } else {
-            let inner = crate::context_enrichment::Context7HttpFetcher::new()?;
-            let cached = crate::context_enrichment::CachedContextFetcher::new(&inner, 32);
-            crate::context_enrichment::enrich_for_review_in_project(
-                &project_root,
-                import_targets,
-                &domain.frameworks,
-                &cached,
-                &policy,
-            )
+        let questions: Vec<crate::context_enrichment::DocQuestion> = match docs_for {
+            DocsFor::General => vec![crate::context_enrichment::DocQuestion {
+                key: String::new(),
+                template: quorum::skill_manifest::GENERAL_CONTEXT7_QUESTION.to_owned(),
+            }],
+            DocsFor::Axes(questions) => questions.to_vec(),
         };
-        let docs = result.docs;
+        let ctx7_t0 = std::time::Instant::now();
+        let fetcher: std::sync::Arc<dyn crate::context_enrichment::ContextFetcher> =
+            match pipeline_config.context7_fetcher.as_ref() {
+                Some(shared) => std::sync::Arc::clone(shared),
+                None => {
+                    std::sync::Arc::new(crate::context_enrichment::Context7HttpFetcher::from_env(
+                        crate::context_enrichment::CONTEXT7_BASE_URL,
+                    )?)
+                }
+            };
+        let result = crate::context_enrichment::enrich_for_review_in_project(
+            &project_root,
+            import_targets,
+            &domain.frameworks,
+            &language,
+            &questions,
+            fetcher,
+            pipeline_config.semaphore.clone(),
+        )
+        .await;
         enrichment_metrics = result.metrics;
         tracing::info!(
             phase = "context7",
+            file = %file_str,
             duration_ms = ctx7_t0.elapsed().as_millis() as u64,
             frameworks = domain.frameworks.len(),
-            docs = docs.len(),
-            resolved = enrichment_metrics.context7_resolved,
-            resolve_failed = enrichment_metrics.context7_resolve_failed,
-            query_failed = enrichment_metrics.context7_query_failed,
-            skipped_popular = enrichment_metrics.context7_skipped_popular,
+            questions = questions.len(),
+            with_docs = enrichment_metrics.searches_with_docs,
+            without_docs = enrichment_metrics.searches_without_docs,
+            failed = enrichment_metrics.searches_failed,
+            skipped_popular = enrichment_metrics.skipped_popular,
             "phase complete"
         );
-        if !docs.is_empty() {
-            tracing::debug!(docs_injected = docs.len(), "Context7 docs injected");
-            Some(
-                docs.iter()
-                    .map(|d| {
-                        crate::context_enrichment::format_context_section(std::slice::from_ref(d))
-                    })
-                    .collect(),
-            )
-        } else if domain.frameworks.is_empty() {
-            None
-        } else {
+        // A detected framework with no docs at all because the searches
+        // failed is the one case that stops the review, as before #843: the
+        // file is reviewed against a framework whose docs were asked for.
+        // No documentation (404) is an answer, not a failure.
+        if result.docs.is_empty()
+            && !domain.frameworks.is_empty()
+            && let Some((_, first)) = result.errors.first()
+        {
             anyhow::bail!(
-                "Context7: failed to fetch docs for frameworks {:?}. \
+                "Context7: failed to fetch docs for frameworks {:?}: {first}. \
                  This degrades review quality. Fix the Context7 connection or use --skip-context7 to proceed without framework docs.",
                 domain.frameworks
             );
         }
-    };
+        // Any other failed search is said once, where the user can see it,
+        // and the file is reviewed without that question's docs.
+        for (key, err) in &result.errors {
+            if let crate::context_enrichment::SearchError::Failed(msg) = err {
+                let asked_by = if key.is_empty() {
+                    String::new()
+                } else {
+                    format!(" for the {key} axis")
+                };
+                eprintln!(
+                    "Note: Context7 search{asked_by} failed for {}: {msg}. Reviewing without those docs (--skip-context7 turns enrichment off).",
+                    quorum::redact::for_log(&file_str, 512)
+                );
+            }
+        }
+        let mut docs = result.docs;
+        match docs_for {
+            DocsFor::General => {
+                framework_docs = docs.remove("").map(|d| {
+                    vec![crate::context_enrichment::format_context_section(
+                        std::slice::from_ref(&d),
+                    )]
+                });
+            }
+            DocsFor::Axes(_) => {
+                axis_docs = docs
+                    .into_iter()
+                    .map(|(axis, d)| {
+                        (
+                            axis,
+                            crate::context_enrichment::format_context_section(
+                                std::slice::from_ref(&d),
+                            ),
+                        )
+                    })
+                    .collect();
+            }
+        }
+    }
 
     // ── 4. Feedback precedent selection ─────────────────────────────────
-    let language: String = if let Some(ast_ctx) = ast {
-        ast_ctx.language.name().to_string()
-    } else {
-        lang_name_from_path(file_path)
-    };
 
     let shared_index = pipeline_config.feedback_index.clone();
     let mut local_index = if shared_index.is_none() {
@@ -1624,6 +1680,7 @@ pub async fn build_file_context(
         redacted_code: review_code,
         truncation_notice,
         framework_docs,
+        axis_docs,
         feedback_precedents: if precedents.is_empty() {
             None
         } else {
@@ -1634,6 +1691,15 @@ pub async fn build_file_context(
         enrichment_metrics,
         context_telemetry,
     })
+}
+
+/// Whose questions Context7 is asked for a file (#843).
+#[derive(Debug, Clone, Copy)]
+pub enum DocsFor<'a> {
+    /// The single-prompt review: the general question, into `framework_docs`.
+    General,
+    /// The skill axes: each axis's question, into `axis_docs`.
+    Axes(&'a [crate::context_enrichment::DocQuestion]),
 }
 
 /// Best-effort extraction of an identifier from a hydrated callee signature
@@ -1802,18 +1868,20 @@ fn lang_name_from_path(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// The context the skill axes should see for a file: the same framework
-/// docs, hydration, injected context and historical verdicts the legacy
-/// prompt renders, without the code (the axes carry their own focused
-/// view). `None` when there is nothing to say, so the prompt stays
-/// byte-identical to the context-less layout.
+/// The context every skill axis sees for a file: the same hydration,
+/// injected context and historical verdicts the legacy prompt renders,
+/// without the code (the axes carry their own focused view). Framework docs
+/// are not here: each axis asks Context7 its own question and gets its own
+/// docs in its own message (`FileContext::axis_docs`, #843). `None` when
+/// there is nothing to say, so the prompt stays byte-identical to the
+/// context-less layout.
 pub fn render_context_for_axes(file_ctx: &FileContext) -> Option<String> {
     let req = review::ReviewRequest {
         file_path: String::new(),
         language: String::new(),
         code: String::new(),
         hydration_context: file_ctx.hydration_context.clone(),
-        framework_docs: file_ctx.framework_docs.clone(),
+        framework_docs: None,
         feedback_precedents: file_ctx.feedback_precedents.clone(),
         context_block: file_ctx.context_block.clone(),
         truncation_notice: None,
@@ -5074,6 +5142,7 @@ mod tests {
             "let api_key = \"sk-secret123\";",
             None,
             &config,
+            DocsFor::General,
         )
         .await
         .unwrap();
@@ -5096,6 +5165,7 @@ mod tests {
             "fn main() {}",
             None,
             &config,
+            DocsFor::General,
         )
         .await
         .unwrap();
@@ -5115,9 +5185,15 @@ mod tests {
             .map(|i| format!("let x{} = {};", i, i))
             .collect::<Vec<_>>()
             .join("\n");
-        let ctx = build_file_context(std::path::Path::new("test.rs"), &big_source, None, &config)
-            .await
-            .unwrap();
+        let ctx = build_file_context(
+            std::path::Path::new("test.rs"),
+            &big_source,
+            None,
+            &config,
+            DocsFor::General,
+        )
+        .await
+        .unwrap();
         assert!(
             ctx.truncation_notice.is_some(),
             "should have truncation notice"

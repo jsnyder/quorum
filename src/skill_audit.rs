@@ -743,6 +743,7 @@ mod tests {
                 },
                 checklist: vec![],
                 ast_rules: vec![],
+                context7: None,
             },
             trust_tier: TrustTier::Bundled,
             origin: crate::skill_manifest::SkillOrigin::Embedded,

@@ -41,7 +41,7 @@ pub mod daemon;
 /// | path | destination | gated on |
 /// |---|---|---|
 /// | LLM client (src/llm_client.rs) | `QUORUM_BASE_URL` | `QUORUM_API_KEY` |
-/// | Context7 (src/context_enrichment.rs:691) | context7.com | `CONTEXT7_API_KEY` or `~/.context7_key` |
+/// | Context7 (`Context7HttpFetcher`, src/context_enrichment.rs) | context7.com | `CONTEXT7_API_KEY` or `~/.context7_key` |
 /// | embeddings (src/embeddings.rs) | huggingface.co | *nothing* -- see `QUORUM_DISABLE_EMBEDDINGS` in `sanitize` |
 /// | GitHub PR post (src/main.rs:1001, :3347) | api.github.com | `GITHUB_TOKEN` + an explicit subcommand |
 ///
@@ -189,7 +189,7 @@ fn isolate(mut cmd: Command, home: &Path) -> Command {
 ///
 /// `HOME` is pinned here too, and that is load-bearing rather than tidiness:
 /// Context7 falls back to reading `$HOME/.context7_key` when
-/// `CONTEXT7_API_KEY` is unset (src/context_enrichment.rs:684). Setting only
+/// `CONTEXT7_API_KEY` is unset (`Context7HttpFetcher::from_env`). Setting only
 /// `QUORUM_HOME` would leave the developer's real profile readable, so
 /// stripping the env var would not actually close that outbound path.
 pub fn quorum_with_quorum_home(home: &Path) -> Command {
