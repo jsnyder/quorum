@@ -38,5 +38,51 @@ fn a_review_without_a_context7_key_says_so_once() {
         1,
         "the missing key is announced once per run:\n{stderr}"
     );
-    assert_ne!(out.status.code(), Some(3), "not a tool error:\n{stderr}");
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "a normal exit, not a tool error or a crash: {:?}\n{stderr}",
+        out.status
+    );
+}
+
+/// A detected framework with no key is still not fatal: the missing key is
+/// the documented default, so the axes keep their context and the run says
+/// why there are no docs.
+#[test]
+fn a_framework_without_a_context7_key_is_reviewed_with_its_context() {
+    let proj = tempfile::tempdir().unwrap();
+    let subject = proj.path().join("automations.yaml");
+    std::fs::write(
+        &subject,
+        "- alias: Door\n  trigger:\n    - platform: state\n      entity_id: binary_sensor.door\n  action:\n    - service: light.turn_on\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.arg("review")
+            .arg("--framework")
+            .arg("home-assistant")
+            .arg("--axes")
+            .arg("correctness")
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("context for the axes unavailable"),
+        "a missing key must not cost the axes their context:\n{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("Context7: no API key; reviewing without library docs")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "a normal exit: {:?}\n{stderr}",
+        out.status
+    );
 }

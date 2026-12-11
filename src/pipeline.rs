@@ -1556,12 +1556,18 @@ pub async fn build_file_context(
             "phase complete"
         );
         // A detected framework with no docs at all because the searches
-        // failed is the one case that stops the review, as before #843: the
-        // file is reviewed against a framework whose docs were asked for.
-        // No documentation (404) is an answer, not a failure.
+        // failed is the one case that stops the review, as before #843 (a
+        // failed v1 fetch for a framework bailed the same way): the file is
+        // reviewed against a framework whose docs were asked for. No
+        // documentation (404) is an answer, not a failure, and no key is the
+        // documented default for an optional input: the note below, never
+        // fatal.
         if result.docs.is_empty()
             && !domain.frameworks.is_empty()
-            && let Some((_, first)) = result.errors.first()
+            && let Some((_, first)) = result
+                .errors
+                .iter()
+                .find(|(_, e)| matches!(e, crate::context_enrichment::SearchError::Failed(_)))
         {
             anyhow::bail!(
                 "Context7: failed to fetch docs for frameworks {:?}: {first}. \

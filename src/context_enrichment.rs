@@ -465,8 +465,9 @@ const CHARS_PER_TOKEN: usize = 4;
 /// Parse a `/v3/search` JSON answer (`codeSnippets` and `infoSnippets`, one
 /// 1-based `rank` across both) and render it in rank order within
 /// `budget_tokens`. The API has no `tokens` parameter, so the budget is
-/// enforced here: sections are kept whole while they fit, and the first one
-/// that does not ends the text with a line naming what was cut. `Ok(None)`
+/// enforced here: sections are kept whole, in rank order, when they fit; a
+/// section that does not fit is skipped (a later, shorter one may still
+/// fit), and the text ends with a line naming how many were cut. `Ok(None)`
 /// when no section fits or the answer has none. The answer is untrusted:
 /// missing or mistyped fields are skipped, never trusted for size.
 pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<Option<String>> {
@@ -532,7 +533,7 @@ pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<
     for section in &sections {
         let needed = section.text.len() + if out.is_empty() { 0 } else { 2 };
         if out.len() + needed > budget_chars {
-            break;
+            continue;
         }
         if !out.is_empty() {
             out.push_str("\n\n");
@@ -591,10 +592,10 @@ fn import_matched_deps<'a>(
     matched
 }
 
-/// Decide the library hints for a file: import-matched dependencies the
-/// policy keeps (budget from the policy), then directory-detected
-/// frameworks (which bypass the policy, as they always have), at most
-/// [`MAX_LIBRARY_HINTS`]. A version is sent only for a single hint: with
+/// Decide the library hints for a file: directory-detected frameworks
+/// first (they bypass the policy, as they always have), then the
+/// import-matched dependencies the policy keeps (budget from the policy),
+/// at most [`MAX_LIBRARY_HINTS`]. A version is sent only for a single hint: with
 /// several, the API applies one version to all of them as a preference,
 /// which is wrong for dependencies at different versions.
 fn plan_search(
@@ -604,27 +605,12 @@ fn plan_search(
     policy: &crate::enrichment_policy::EnrichmentPolicy,
 ) -> SearchPlan {
     let mut plan = SearchPlan::default();
-    // Names already hinted. A dependency the policy leaves out is not in it,
-    // so a detected framework of the same name is still searched: the
-    // framework bypasses the policy.
+    // Names already hinted, frameworks with the package names they are
+    // imported under, so a dependency is not hinted twice.
     let mut included: Vec<&str> = Vec::new();
     let mut versions: Vec<Option<String>> = Vec::new();
-    for dep in import_matched_deps(deps, imports) {
-        if plan.hints.len() >= MAX_LIBRARY_HINTS {
-            break;
-        }
-        let budget = policy.token_budget_for(&dep.name, &dep.language, imports);
-        if budget == 0 {
-            plan.skipped_popular += 1;
-            continue;
-        }
-        included.push(&dep.name);
-        plan.hints.push(dep.name.clone());
-        plan.labels.push(dep.name.clone());
-        plan.budget += budget;
-        versions.push(dep.version.clone());
-        collect_symbols(&mut plan.symbols, imports, deps, &[dep.name.as_str()]);
-    }
+    // Detected frameworks claim hints first (they bypass the policy and
+    // are what the HA bail protects); dependencies fill the rest.
     for fw in curated_frameworks {
         if plan.hints.len() >= MAX_LIBRARY_HINTS {
             break;
@@ -633,6 +619,7 @@ fn plan_search(
             continue;
         }
         included.push(fw);
+        included.extend(framework_packages(fw).iter().copied());
         let (hint, label) = match fw.as_str() {
             "home-assistant" => (
                 HOME_ASSISTANT_LIBRARY_ID.to_owned(),
@@ -648,6 +635,26 @@ fn plan_search(
         // dependency loop's symbols; its hint still names what the file
         // imports from it.
         collect_symbols(&mut plan.symbols, imports, deps, framework_packages(fw));
+    }
+    for dep in import_matched_deps(deps, imports) {
+        if plan.hints.len() >= MAX_LIBRARY_HINTS {
+            break;
+        }
+        if included.contains(&dep.name.as_str()) {
+            // Hinted as a detected framework already, with its symbols.
+            continue;
+        }
+        let budget = policy.token_budget_for(&dep.name, &dep.language, imports);
+        if budget == 0 {
+            plan.skipped_popular += 1;
+            continue;
+        }
+        included.push(&dep.name);
+        plan.hints.push(dep.name.clone());
+        plan.labels.push(dep.name.clone());
+        plan.budget += budget;
+        versions.push(dep.version.clone());
+        collect_symbols(&mut plan.symbols, imports, deps, &[dep.name.as_str()]);
     }
     if let [only] = versions.as_slice() {
         plan.version = only.clone().filter(|v| is_version_like(v));
@@ -1536,8 +1543,9 @@ primary = "Review it."
             r#"{"dependencies": {"express": "^4.18.0"}}"#,
         )
         .unwrap();
-        // express is on the mainstream skip-list, so the dependency gets no
-        // budget; as a detected framework it bypasses that policy.
+        // express is on the mainstream skip-list; as a detected framework it
+        // bypasses that policy, and it claims its hint before the dependency
+        // loop, which then leaves the same name alone.
         let result = enrich_for_review_in_project(
             project.path(),
             &["Router: import { Router } from 'express'".to_string()],
@@ -1552,7 +1560,7 @@ primary = "Review it."
         let sent = server.received_requests().await.unwrap();
         assert_eq!(sent.len(), 1, "the framework is searched");
         assert_eq!(params(&sent[0], "library"), ["express"]);
-        assert_eq!(result.metrics.skipped_popular, 1);
+        assert_eq!(result.metrics.skipped_popular, 0);
         assert!(result.docs.contains_key("security"));
     }
 
@@ -1647,6 +1655,59 @@ primary = "Review it."
     }
 
     #[test]
+    fn a_detected_framework_claims_a_hint_before_dependencies_fill_the_rest() {
+        let dep = |name: &str| crate::dep_manifest::Dependency {
+            name: name.into(),
+            language: "python".into(),
+            version: None,
+        };
+        let deps: Vec<_> = ["alpha", "beta", "gamma", "delta"].map(dep).into();
+        let imports: Vec<String> = ["alpha", "beta", "gamma", "delta"]
+            .iter()
+            .flat_map(|n| {
+                [
+                    format!("a: from {n} import a"),
+                    format!("b: from {n} import b"),
+                ]
+            })
+            .collect();
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        let plan = plan_search(&deps, &["home-assistant".to_string()], &imports, &policy);
+        assert_eq!(
+            plan.hints,
+            [HOME_ASSISTANT_LIBRARY_ID, "alpha", "beta", "gamma"],
+            "the framework is hinted first; dependencies fill the rest"
+        );
+    }
+
+    #[test]
+    fn a_manifest_value_that_is_not_a_version_is_not_sent() {
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        let imports = [
+            "a: from alpha import a".to_string(),
+            "b: from alpha import b".to_string(),
+        ];
+        for (spec, sent) in [
+            ("workspace:*", None),
+            ("file:../lib", None),
+            ("git+https://github.com/o/alpha.git#v1.2.0", None),
+            ("link:../alpha", None),
+            ("npm:alpha@1.2.3", None),
+            ("^4.18.0", Some("^4.18.0")),
+            (">=2.0", Some(">=2.0")),
+            ("15.x", Some("15.x")),
+        ] {
+            let deps = [crate::dep_manifest::Dependency {
+                name: "alpha".into(),
+                language: "python".into(),
+                version: Some(spec.into()),
+            }];
+            let plan = plan_search(&deps, &[], &imports, &policy);
+            assert_eq!(plan.version.as_deref(), sent, "manifest value {spec:?}");
+        }
+    }
+
+    #[test]
     fn a_framework_hint_names_what_the_file_imports_from_it() {
         let dep = |name: &str| crate::dep_manifest::Dependency {
             name: name.into(),
@@ -1719,6 +1780,34 @@ primary = "Review it."
             }
         }
         serde_json::json!({"codeSnippets": code, "infoSnippets": info}).to_string()
+    }
+
+    #[test]
+    fn an_oversized_top_section_is_skipped_and_later_ones_still_fill_the_budget() {
+        let mut answer: serde_json::Value = serde_json::from_str(&search_answer(&[
+            (1, "SECTION-HUGE"),
+            (2, "SECTION-B"),
+            (3, "SECTION-C"),
+        ]))
+        .unwrap();
+        // Rank 1 is an info snippet (odd rank); make it ~2,500 tokens.
+        answer["infoSnippets"][0]["content"] = "x ".repeat(5000).into();
+        let docs = render_search_answer(&answer.to_string(), 250)
+            .expect("the answer parses")
+            .expect("later sections fit");
+        assert!(
+            !docs.contains("x x x"),
+            "the oversized section is not cut mid-way:\n{docs}"
+        );
+        assert!(
+            docs.contains("SECTION-B ends.") && docs.contains("SECTION-C ends."),
+            "ranks 2 and 3 fill the budget:\n{docs}"
+        );
+        assert!(
+            docs.trim_end()
+                .ends_with("[Context7: 1 of 3 sections cut at the 250-token budget]"),
+            "the cut is named:\n{docs}"
+        );
     }
 
     #[test]
