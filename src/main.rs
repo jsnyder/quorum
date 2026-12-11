@@ -1787,6 +1787,77 @@ fn whole_diff_for_run(
     Ok(whole.section)
 }
 
+/// The PR's title and description for the run's section (#815): read from
+/// `--pr-description-file`, or, without it, fetched for `--github-pr` when
+/// a model will be called (an AST-only run has no prompt to put it in).
+/// Both are configured input, so an unreadable or empty file, or a fetch
+/// that fails, is `Err` (the run is exit 3) naming the file or the PR and
+/// the reason. Announced on stderr with its size and any cut. `Ok(None)`
+/// when the run knows no PR: no section and no note.
+async fn pr_description_for_run(
+    opts: &cli::ReviewOpts,
+    has_model: bool,
+) -> Result<Option<pipeline::PrDescription>, String> {
+    let (description, from) = if let Some(path) = &opts.pr_description_file {
+        let shown = redact::for_log(&path.display().to_string(), 1024);
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("--pr-description-file {shown}: cannot read it: {e}"))?;
+        let d = pipeline::PrDescription::parse(&text).ok_or_else(|| {
+            format!(
+                "--pr-description-file {shown} is empty: give the PR title on its first line and the description after it, or drop the flag"
+            )
+        })?;
+        (d, shown)
+    } else if let Some(pr) = opts.github_pr.filter(|_| has_model) {
+        let fail = |e: String| {
+            format!(
+                "--github-pr {pr}: cannot fetch the PR title and description for the review: {} (pass --pr-description-file to supply them)",
+                redact::for_log(&e, 300)
+            )
+        };
+        let ctx = github_report::resolve_github_context(
+            opts.github_token.as_deref(),
+            opts.github_repo.as_deref(),
+        )
+        .map_err(|e| fail(e.to_string()))?;
+        let api_base = github_api_base_from_env().map_err(fail)?;
+        let client = github_api_client().map_err(fail)?;
+        let (title, body) = github_report::fetch_pr_title_body(
+            &client,
+            &ctx.owner,
+            &ctx.repo,
+            pr,
+            &ctx.token,
+            api_base.as_deref(),
+        )
+        .await
+        .map_err(|e| fail(e.to_string()))?;
+        (pipeline::PrDescription { title, body }, format!("PR #{pr}"))
+    } else {
+        return Ok(None);
+    };
+    if !has_model {
+        eprintln!(
+            "Note: the PR description from {from} is not sent: no model is configured, so this review is AST-only"
+        );
+        return Ok(Some(description));
+    }
+    let chars =
+        quorum::skill_prompt_defense::pr_description_text(&description.title, &description.body)
+            .chars()
+            .count();
+    let cap = quorum::skill_prompt_defense::PR_DESCRIPTION_CAP;
+    eprintln!(
+        "PR description: every model call also gets the PR title and description from {from}, {chars} characters{} (untrusted: stated as the author's unverified intent)",
+        if chars > cap {
+            format!(", cut to the first {cap}")
+        } else {
+            String::new()
+        }
+    );
+    Ok(Some(description))
+}
+
 /// `pipeline::check_diff_matches` on every file under review (#787): false
 /// (after naming the file) before any model call. An unreadable file is
 /// left to the review loop to report.
@@ -3690,9 +3761,19 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         eprintln!("error: {e}");
         return 3;
     }
+    // #815: the PR's title and description, configured input like the
+    // diff: an unreadable or empty file, or a failed fetch, is exit 3.
+    let pr_description = match pr_description_for_run(&opts, llm_client.is_some()).await {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
     // #800: the whole diff, built once so every model call of the run
     // carries the same bytes; after the scopes are known, so a file a
     // repository keeps from the model is kept out of it too.
+    let mut whole: Option<std::sync::Arc<str>> = None;
     if !opts.no_whole_diff
         && let Some(diff) = pipeline_cfg.parsed_diff.clone()
     {
@@ -3719,13 +3800,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let exclude =
             move |file: &std::path::Path, source: &str| scopes.whole_diff_excludes(file, source);
         match whole_diff_for_run(&diff, &opts.files, &exclude) {
-            Ok(section) => pipeline_cfg.whole_diff = section,
+            Ok(section) => whole = section,
             Err(e) => {
                 eprintln!("Error: whole diff: {e}. Pass --no-whole-diff to review without it.");
                 return 3;
             }
         }
     }
+    pipeline_cfg.whole_diff = pipeline::run_section(pr_description.as_ref(), whole.as_deref());
 
     // Arc-wrap shared config for parallel access
     let mut pipeline_cfg = std::sync::Arc::new(pipeline_cfg);
@@ -5344,6 +5426,9 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         // turning it off is honoured as it stands.
         no_whole_diff: _,
         // Refused: the daemon path does not read them.
+        // #815: the daemon builds its prompts itself and sends no PR
+        // description.
+        pr_description_file,
         ensemble,
         reasoning_effort,
         deep,
@@ -5393,6 +5478,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         (*trace, "--trace"),
         (caller.is_some(), "--caller"),
         (github_pr.is_some(), "--github-pr"),
+        (pr_description_file.is_some(), "--pr-description-file"),
         (github_token.is_some(), "--github-token"),
         (github_repo.is_some(), "--github-repo"),
     ]
@@ -5874,6 +5960,10 @@ mod daemon_ignored_flags_tests {
             (&["--trace"], "--trace"),
             (&["--caller", "x"], "--caller"),
             (&["--github-pr", "1"], "--github-pr"),
+            (
+                &["--pr-description-file", "pr.txt"],
+                "--pr-description-file",
+            ),
             (&["--github-token", "t"], "--github-token"),
             (&["--github-repo", "o/r"], "--github-repo"),
             (&["--mode", "plan"], "--mode plan"),

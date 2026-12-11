@@ -515,3 +515,63 @@ fn a_credential_in_another_changed_files_hunk_does_not_leave_the_process() {
         );
     }
 }
+
+/// #815: the PR's title and description go to every model call, and they
+/// are the author's text, so a key pasted into them must not leave either.
+/// One canary is whole; the other straddles the 6,000-character cap, where
+/// cutting before redacting would send its first seven characters, which no
+/// pattern at `post_json` recognises (`sk-` needs six after the dash). The
+/// description is redacted whole before the cut.
+#[test]
+fn a_credential_in_the_pr_description_does_not_leave_the_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
+    let src = "fn a() {\n    1\n}\n";
+    std::fs::write(tmp.path().join("a.rs"), src).unwrap();
+    let diff = tmp.path().join("change.patch");
+    std::fs::write(
+        &diff,
+        "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2 +2 @@\n-    0\n+    1\n",
+    )
+    .unwrap();
+    // "Title\n\n" (7) + the early line (47) + pad + a space (`sk-` keys
+    // match after a word boundary): the second canary starts at character
+    // 5993 of the raw text, seven before the cap.
+    let early = format!("Key {CANARY} early.\n");
+    let pad = "p".repeat(5993 - 7 - early.chars().count() - 1);
+    let desc = tmp.path().join("pr-description.txt");
+    std::fs::write(&desc, format!("Title\n{early}{pad} {CANARY} tail\n")).unwrap();
+    for args in [
+        &[][..],
+        &["--ensemble", "--model", "model-a"][..],
+        &["--deep"][..],
+    ] {
+        let (_out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+            cmd.arg("review")
+                .arg("--json")
+                .arg("--skip-context7")
+                .arg("--pr-description-file")
+                .arg(&desc)
+                .arg("--diff-file")
+                .arg(&diff)
+                .args(args)
+                .arg(tmp.path().join("a.rs"));
+            cmd.output().unwrap()
+        });
+        let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+        assert!(
+            !bodies.is_empty(),
+            "{args:?}: no request reached the endpoint"
+        );
+        for b in &bodies {
+            assert!(
+                b.contains("<pr_description>") && b.contains(" early.") && b.contains("ppp"),
+                "{args:?}: the description must be sent, or this proves nothing"
+            );
+            assert!(
+                !b.contains("sk-CANA"),
+                "{args:?}: a piece of the PR description's key reached the endpoint"
+            );
+        }
+    }
+}
