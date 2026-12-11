@@ -5,7 +5,11 @@
 //! section, make no `/decisions` call, and say once per run how to drop it.
 mod support;
 
-const SUBJECT: &str = "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n";
+// `expect` with a real message on the cited line, not `.unwrap()`: since #829
+// an axis finding on a line the local-AST unwrap rule flags is folded into
+// the rule finding, and this file is about the axis finding.
+const SUBJECT: &str =
+    "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n";
 const TITLE: &str = "unwrap() on a fallible parse can panic";
 const NOTE: &str = "the decision stacker was removed in this version";
 

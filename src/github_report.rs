@@ -1469,6 +1469,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         let result = render_inline_comment(&f, "0.27.0");
         assert!(result.contains("**!** SQL injection"));
@@ -1512,6 +1513,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         let result = render_body_finding(&f, "0.27.0");
         assert!(result.contains("**~** Token not rotated"));
@@ -1793,6 +1795,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
         // #572: the two inline findings are now passed as findings rather
         // than a bare count, so their severities reach the breakdown.
@@ -1854,6 +1857,7 @@ mod tests {
                 prompt_family: None,
                 skill_run_id: None,
                 clamped_from_severity: None,
+                folded: vec![],
             })
             .collect();
         let body = render_review_body(
@@ -1991,6 +1995,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         }
     }
 
@@ -2234,6 +2239,7 @@ mod integration_tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            folded: vec![],
         };
 
         let client = reqwest::Client::new();

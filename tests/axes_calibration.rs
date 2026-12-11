@@ -46,6 +46,11 @@ fn llm_findings(home: &std::path::Path, files: &[std::path::PathBuf], parallel: 
         .count()
 }
 
+/// Line 2 is what the cassette's finding cites. It is an `expect` with a
+/// real message, not the `.unwrap()` the title names: since #829 an axis
+/// finding on a line a rule also flags (the local-AST unwrap rule) is folded
+/// into the rule finding, and this file is about the axis finding's own
+/// calibration.
 fn subjects(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     ["a.rs", "b.rs"]
         .iter()
@@ -53,7 +58,7 @@ fn subjects(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
             let p = dir.join(n);
             std::fs::write(
                 &p,
-                "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+                "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n",
             )
             .unwrap();
             p

@@ -1815,6 +1815,29 @@ fn diff_matches_every_file(files: &[std::path::PathBuf], cfg: &PipelineConfig) -
 /// Four paths reach this point -- sequential and parallel, deep and not.
 /// Before, two of them did the hiding, one of them did not count its own
 /// suppressions, and the deep paths did neither.
+/// What the review record keeps about one finding, for attributing a
+/// verdict on it to what produced it.
+fn finding_meta_for(f: &finding::Finding, file_path: &str) -> review_log::FindingMeta {
+    review_log::FindingMeta {
+        id: f.id.clone(),
+        title: f.title.clone(),
+        file_path: file_path.to_owned(),
+        // #523: carried so `quorum feedback` can resolve it later.
+        rule_id: f.rule_id.clone(),
+        in_diff: f.in_diff,
+        skill_name: f.originating_skill.clone(),
+        skill_version: f.skill_version.clone(),
+        manifest_sha256: f.manifest_sha256.clone(),
+        // Only a model states a category and a model; a rule finding's
+        // category is a folded placeholder (#499).
+        category: matches!(f.source, finding::Source::Llm(_)).then(|| f.category.to_string()),
+        model: match &f.source {
+            finding::Source::Llm(m) => Some(m.clone()),
+            _ => None,
+        },
+    }
+}
+
 fn settle_file_findings(
     result: &mut pipeline::FileReviewResult,
     file_path: &std::path::Path,
@@ -1848,7 +1871,17 @@ fn settle_file_findings(
     if !sup.suppressed.is_empty() {
         tracing::debug!(count = sup.suppressed.len(), file = %file_display, "project suppressions applied");
     }
-    result.findings = sup.kept;
+    // #829: fold each axis finding into the rule finding it duplicates, once
+    // every finding has been hidden or suppressed on its own terms: a
+    // suppression naming only one of the two must not reach the other.
+    // Only the skill executor sets `originating_skill`, so this folds axis
+    // findings and nothing else.
+    let (axis, mut kept): (Vec<_>, Vec<_>) = sup
+        .kept
+        .into_iter()
+        .partition(|f| f.originating_skill.is_some());
+    quorum::skill_integrator::fold_axes_into_rule_findings(&mut kept, axis);
+    result.findings = kept;
     result.suppressed += sup.suppressed.len();
     sup.suppressed
 }
@@ -4127,6 +4160,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             &pipeline_cfg,
                             &file_str,
                         );
+                        // Folded into the rule findings they duplicate when settled (#829).
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -4477,6 +4511,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                         &pipeline_cfg,
                                         &file_str,
                                     );
+                                // Folded into the rule findings they duplicate when settled (#829).
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
@@ -4908,25 +4943,31 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 fr.findings
                     .iter()
                     .chain(fr.hidden_out_of_diff.iter())
-                    .map(|f| review_log::FindingMeta {
-                        id: f.id.clone(),
-                        title: f.title.clone(),
-                        file_path: fr.file_path.clone(),
-                        // #523: carried so `quorum feedback` can resolve it later.
-                        rule_id: f.rule_id.clone(),
-                        in_diff: f.in_diff,
-                        skill_name: f.originating_skill.clone(),
-                        skill_version: f.skill_version.clone(),
-                        manifest_sha256: f.manifest_sha256.clone(),
-                        // Only a model states a category and a model; a rule
-                        // finding's category is a folded placeholder (#499).
-                        category: matches!(f.source, quorum::finding::Source::Llm(_))
-                            .then(|| f.category.to_string()),
-                        model: match &f.source {
-                            quorum::finding::Source::Llm(m) => Some(m.clone()),
-                            _ => None,
-                        },
+                    .flat_map(|f| {
+                        // #829: an axis finding folded into this rule finding
+                        // is recorded under its own id and title, and lends
+                        // its axis to the merged finding's row, so a verdict
+                        // on the merged finding reaches the rule and the axis.
+                        let axis = f.folded.first();
+                        let merged = review_log::FindingMeta {
+                            skill_name: f
+                                .originating_skill
+                                .clone()
+                                .or_else(|| axis.and_then(|a| a.originating_skill.clone())),
+                            skill_version: f
+                                .skill_version
+                                .clone()
+                                .or_else(|| axis.and_then(|a| a.skill_version.clone())),
+                            manifest_sha256: f
+                                .manifest_sha256
+                                .clone()
+                                .or_else(|| axis.and_then(|a| a.manifest_sha256.clone())),
+                            ..finding_meta_for(f, &fr.file_path)
+                        };
+                        std::iter::once(merged)
+                            .chain(f.folded.iter().map(|a| finding_meta_for(a, &fr.file_path)))
                     })
+                    .collect::<Vec<_>>()
             })
             .collect();
 
