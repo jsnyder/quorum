@@ -139,7 +139,7 @@ quorum review src/*.py --json | jq '[.[].findings[] | select(.severity == "criti
 |----------|-----------|---------------|-----------------|
 | Rust | .rs | unsafe, unwrap, complexity (with `--complexity-threshold N`) | clippy |
 | Python | .py | eval, secrets, SQL injection, mutable defaults, open() encoding, bare except | ruff |
-| TypeScript | .ts .js .mjs .cjs | eval, innerHTML, secrets, any type, empty catch, sync-in-async | eslint |
+| TypeScript | .ts .js .mjs .cjs | eval, innerHTML, secrets, any type, empty catch | eslint |
 | TSX/JSX | .tsx .jsx | same as TypeScript | eslint |
 | YAML | .yaml .yml | HA automations, secrets, duplicate keys, Jinja2 | yamllint |
 | Bash | .sh .bash .zsh | eval, curl\|bash, set -e, secrets, chmod 777 | shellcheck |

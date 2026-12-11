@@ -878,10 +878,11 @@ pub async fn review_file(
             ast_ctx.language,
             pipeline_config.complexity_threshold,
         ));
-        local_findings.extend(analysis::analyze_insecure_patterns(
+        local_findings.extend(analysis::analyze_insecure_patterns_at(
             ast_ctx.tree,
             source,
             ast_ctx.language,
+            &file_str,
         ));
         tracing::info!(
             phase = "local_ast",
@@ -4385,6 +4386,88 @@ mod tests {
         assert_eq!(
             result.judge_metrics.withheld_no_judge, 1,
             "string-byte-slice should match the #197 shape and be withheld"
+        );
+    }
+
+    /// Rule ids a default (no judge) review reports for `source` at `path`,
+    /// with the count of speculative findings it withheld.
+    async fn unjudged_rule_ids(path: &str, source: &str, language: Language) -> (Vec<String>, u32) {
+        let tree = parser::parse(source, language).unwrap();
+        let ast_ctx = AstContext {
+            tree: &tree,
+            language,
+        };
+        let result = review_file(
+            Path::new(path),
+            source,
+            Some(ast_ctx),
+            None,
+            &PipelineConfig::default(),
+        )
+        .await
+        .unwrap();
+        let rules = result
+            .findings
+            .iter()
+            .filter_map(|f| f.rule_id.clone())
+            .collect();
+        (rules, result.judge_metrics.withheld_no_judge)
+    }
+
+    const TS_846_SOURCE: &str = "import * as fs from 'fs';\n\
+        export async function load(): Promise<unknown> {\n\
+        \x20 const raw = fs.readFileSync('x');\n\
+        \x20 console.log(raw);\n\
+        \x20 return raw as any;\n\
+        }\n";
+
+    /// #846: as-any-cast, sync-in-async and console-log-non-test were 0 of 38
+    /// real on eval/real. Without a judge all three are withheld, and counted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn typescript_846_rules_are_withheld_without_a_judge() {
+        let (rules, withheld) =
+            unjudged_rule_ids("src/load.ts", TS_846_SOURCE, Language::TypeScript).await;
+        // By suffix, not full id: the local-AST checks that duplicated
+        // sync-in-async and console.log (`local-ast:typescript/...`) emitted
+        // unjudgeable copies that the tag could not withhold, so they were
+        // deleted; this goes red if one comes back.
+        for suffix in ["/as-any-cast", "/sync-in-async", "/console-log"] {
+            assert!(
+                !rules.iter().any(|r| r.contains(suffix)),
+                "{suffix} must not reach output unjudged: {rules:?}"
+            );
+        }
+        // Positive control: all three matched and were withheld, rather than
+        // failing to load or match.
+        assert_eq!(withheld, 3, "rules: {rules:?}");
+    }
+
+    /// #846: in a test file, as-any-cast and console-log-non-test do not fire
+    /// at all (25 of the 29 as-any-cast findings were test stubs), so they cost
+    /// no judge call; sync-in-async still matches and is withheld.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn as_any_cast_and_console_log_skip_test_files() {
+        let (rules, withheld) =
+            unjudged_rule_ids("src/load.test.ts", TS_846_SOURCE, Language::TypeScript).await;
+        assert_eq!(withheld, 1, "only sync-in-async should match: {rules:?}");
+    }
+
+    /// #846: `unwrap-in-non-test` was 0 tp / 35 fp, every fp in `tests/*.rs`
+    /// (integration-test helpers, which have no `#[test]` or `#[cfg(test)]`
+    /// ancestor). A test path drops it; a source path still reports it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn unwrap_check_skips_test_paths() {
+        const UNWRAP: &str = "local-ast:rust/unwrap-in-non-test";
+        let source = "pub fn helper(x: Option<u8>) -> u8 {\n    x.unwrap()\n}\n";
+        let (in_tests, _) = unjudged_rule_ids("tests/support/mod.rs", source, Language::Rust).await;
+        assert!(
+            !in_tests.iter().any(|r| r == UNWRAP),
+            "unwrap in a test path must not be reported: {in_tests:?}"
+        );
+        let (in_src, _) = unjudged_rule_ids("src/lib.rs", source, Language::Rust).await;
+        assert!(
+            in_src.iter().any(|r| r == UNWRAP),
+            "unwrap outside tests must still be reported: {in_src:?}"
         );
     }
 

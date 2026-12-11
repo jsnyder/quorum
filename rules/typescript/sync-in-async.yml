@@ -2,19 +2,31 @@ id: sync-in-async
 language: TypeScript
 severity: warning
 message: Synchronous Node.js API used inside async function blocks the event loop. Use fs/promises instead.
-note: "Feedback: 13 confirmed true positives"
+note: "Feedback: 13 confirmed true positives. eval/real 2026-12 (#846): 0 of 5 shown findings real. Withheld unless --judge confirms it in context. Also covers the bare call (`import { readFileSync }`) and stops at the nearest enclosing function, as the local-AST check it replaced did."
+metadata:
+  precision: speculative
+  judge: required
 rule:
   kind: call_expression
-  pattern: $OBJ.$METHOD($$$ARGS)
+  any:
+    - pattern: $OBJ.$METHOD($$$ARGS)
+    - pattern: $METHOD($$$ARGS)
   inside:
-    stopBy: end
+    # The nearest enclosing function decides: stopBy is inclusive, so the
+    # search ends at the first function-like ancestor, which must be async.
+    # A sync callback inside an async function is not flagged.
+    stopBy:
+      any:
+        - kind: function_declaration
+        - kind: function_expression
+        - kind: arrow_function
+        - kind: method_definition
     any:
       - kind: function_declaration
-        regex: "^async "
+      - kind: function_expression
       - kind: arrow_function
-        regex: "^async "
       - kind: method_definition
-        regex: "^async "
+    regex: "^((public|private|protected|static|override)\\s+)*async\\b"
 constraints:
   METHOD:
     regex: "^(readFileSync|writeFileSync|mkdirSync|existsSync|readdirSync|unlinkSync|appendFileSync|copyFileSync|renameSync|statSync|accessSync)$"

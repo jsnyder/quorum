@@ -81,9 +81,9 @@ quorum review src/auth.py --diff-file changes.patch --pr-description-file pr.txt
 
 | Language | Extensions | AST Patterns | Advises |
 |----------|-----------|-------------|--------|
-| Rust | .rs | unsafe, unwrap; complexity with `--complexity-threshold N` | clippy |
+| Rust | .rs | unsafe, unwrap (not in test files); complexity with `--complexity-threshold N` | clippy |
 | Python | .py | secrets, eval, SQL injection, mutable defaults, open() encoding, bare except:pass, blocking .result() in async | ruff |
-| TypeScript | .ts, .js, .mjs, .cjs | eval, innerHTML, secrets, any type, empty catch, sync-in-async, .length>=0 | eslint |
+| TypeScript | .ts, .js, .mjs, .cjs | eval, innerHTML, secrets, any type, empty catch, .length>=0 | eslint |
 | TSX/JSX | .tsx, .jsx | same as TypeScript | eslint |
 | YAML | .yaml, .yml | HA automations, secrets, duplicate keys, ESPHome, Jinja2 | yamllint |
 | Bash | .sh, .bash, .zsh, .bats | eval, curl\|bash, set -e, secrets, chmod 777, shebang | shellcheck |
