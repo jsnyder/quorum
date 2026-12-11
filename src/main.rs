@@ -2206,21 +2206,21 @@ fn review_view_for(
     )
 }
 
-/// Bridges the binary-side `OpenAiClient` (which implements `pipeline::LlmReviewer`)
-/// to the lib-side `skill_executor::LlmReviewer` trait.
-///
-/// The axes path's model calls all go through here, so this is where they
-/// take a permit from the run's `--parallel` semaphore (#849): each call,
-/// including a fallback model's, holds one while it is in flight. The #847
-/// warm-up gate sits outside it: the first cell takes a permit like any
-/// other, and the cells waiting on the gate hold none.
-struct SkillLlmAdapter {
+/// The `OpenAiClient` bounded by the run's `--parallel` semaphore (#849),
+/// for the paths that call the model synchronously: the axes (bridged to
+/// the lib-side `skill_executor::LlmReviewer` trait) and `--deep`
+/// (`agent::AgentReviewer`). Each model call, a fallback model's or one
+/// agent turn, holds a permit while it is in flight; nothing is held
+/// between calls. The #847 warm-up gate sits outside it: the first cell
+/// takes a permit like any other, and the cells waiting on the gate hold
+/// none.
+struct BoundedClient {
     client: std::sync::Arc<llm_client::OpenAiClient>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
-impl SkillLlmAdapter {
-    /// An adapter bounded by `cfg`'s semaphore, the one the run's Context7
+impl BoundedClient {
+    /// A client bounded by `cfg`'s semaphore, the one the run's Context7
     /// searches and single-prompt calls share.
     fn new(client: std::sync::Arc<llm_client::OpenAiClient>, cfg: &PipelineConfig) -> Self {
         Self {
@@ -2228,17 +2228,34 @@ impl SkillLlmAdapter {
             permits: cfg.semaphore.clone(),
         }
     }
+
+    /// One call's permit. A closed semaphore degrades to none, as
+    /// `pipeline::acquire_llm_permit` does.
+    fn permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        llm_client::block_on_async(self.permits.clone().acquire_owned()).ok()
+    }
 }
 
-impl quorum::skill_executor::LlmReviewer for SkillLlmAdapter {
+impl agent::AgentReviewer for BoundedClient {
+    fn chat_turn(
+        &self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+        model: &str,
+    ) -> anyhow::Result<llm_client::LlmTurnResult> {
+        let _permit = self.permit();
+        agent::AgentReviewer::chat_turn(&*self.client, messages, tools, model)
+    }
+}
+
+impl quorum::skill_executor::LlmReviewer for BoundedClient {
     fn review(
         &self,
         prompt: &str,
         model: &str,
         system_prompt: &str,
     ) -> anyhow::Result<quorum::skill_executor::LlmResponse> {
-        // A closed semaphore degrades to no permit, as `acquire_llm_permit`.
-        let _permit = llm_client::block_on_async(self.permits.clone().acquire_owned()).ok();
+        let _permit = self.permit();
         let resp = pipeline::LlmReviewer::review(&*self.client, prompt, model, system_prompt)?;
         let usage = resp.usage.map(|u| quorum::skill_executor::TokenUsage {
             prompt_tokens: u.prompt_tokens,
@@ -3946,10 +3963,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
         // parallel even here, and `--parallel 1` means one request at a time.
-        // Build skill executor infrastructure when axes are resolved AND LLM is available.
-        let skill_adapter: Option<SkillLlmAdapter> = llm_client
+        // The model client for the axes and `--deep`, under the semaphore.
+        let skill_adapter: Option<BoundedClient> = llm_client
             .as_ref()
-            .map(|c| SkillLlmAdapter::new(c.clone(), &pipeline_cfg));
+            .map(|c| BoundedClient::new(c.clone(), &pipeline_cfg));
         let parse_cache = cache::ParseCache::new(128);
         let progress = progress::ProgressReporter::detect();
 
@@ -3982,7 +3999,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
             // Deep review: agent loop with tool calling
             if opts.deep
-                && let Some(client) = llm_client.as_deref()
+                && let Some(client) = skill_adapter.as_ref()
             {
                 let project_root = deep_tool_root(file_path);
                 let tool_reg = tools::ToolRegistry::new(&project_root);
@@ -4393,6 +4410,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
                 // Deep review path
                 if deep && let Some(ref client) = llm_client {
+                    // #849: every agent turn takes a permit of the run's semaphore.
+                    let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
                     let agent_cfg = agent::AgentConfig {
@@ -4416,7 +4435,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         code,
                         &file_display,
                         view_meta.as_ref(),
-                        &**client as &dyn agent::AgentReviewer,
+                        &client as &dyn agent::AgentReviewer,
                         model,
                         &tool_reg,
                         &agent_cfg,
@@ -4519,7 +4538,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     file = %file_str,
                                 ).entered();
 
-                                let adapter = SkillLlmAdapter::new(client.clone(), &pipeline_cfg);
+                                let adapter = BoundedClient::new(client.clone(), &pipeline_cfg);
                                 let exec_cfg = quorum::skill_executor::SkillExecutorConfig {
                                     run_id: run_id.clone(),
                                     axis_selection_source: selection_source,

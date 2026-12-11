@@ -1,24 +1,33 @@
-//! #849: `--parallel N` bounds every model call and every Context7 search
-//! of the axes path, on every review path: the per-file fan-out of a
-//! multi-file run, and a single-file or `--parallel 1` run, which used to
-//! have no semaphore at all.
+//! #849: `--parallel N` bounds every model call and every Context7 search,
+//! on every review path: the per-file fan-out of a multi-file run (axes and
+//! `--deep`), and a single-file or `--parallel 1` run, which used to have no
+//! semaphore at all.
+//!
+//! The stubs count requests in flight themselves ([`support::InFlightStub`]),
+//! so the upper bound is exact rather than inferred from arrival times. The
+//! lower bound ("still parallel") holds each reply for `HOLD`, long enough
+//! that two requests released together overlap even on a loaded runner.
 
 mod support;
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// The most requests in flight at once, given each one's arrival time and
-/// that the mock holds every response for `hold`. A request is in flight
-/// from its arrival until its response leaves the mock (arrival + `hold`);
-/// the client releases its permit only after that, so a bounded request
-/// arrives strictly after the one whose permit it took.
-fn peak_in_flight(arrivals: &[Duration], hold: Duration) -> usize {
-    arrivals
-        .iter()
-        .map(|&t| arrivals.iter().filter(|&&s| s <= t && t < s + hold).count())
-        .max()
-        .unwrap_or(0)
+/// As in tests/cache_warmup.rs: a loaded CI runner can stall a thread, and
+/// only the "still parallel" check depends on this margin.
+const HOLD: Duration = Duration::from_millis(1500);
+
+fn small_files(dir: &std::path::Path, n: usize) -> Vec<std::path::PathBuf> {
+    (0..n)
+        .map(|i| {
+            let p = dir.join(format!("f{i}.rs"));
+            std::fs::write(
+                &p,
+                "fn changed(text: &str) -> i32 {\n    text.len() as i32\n}\n",
+            )
+            .unwrap();
+            p
+        })
+        .collect()
 }
 
 /// A source with a library hint (`sqlx`, declared and imported), so every
@@ -41,24 +50,12 @@ fn write_file_with_library_hint(dir: &std::path::Path, name: &str) -> std::path:
 
 #[test]
 fn parallel_two_over_six_files_never_has_more_than_two_model_calls_in_flight() {
-    const HOLD: Duration = Duration::from_millis(1000);
     let tmp = tempfile::tempdir().unwrap();
-    let files: Vec<_> = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"]
-        .iter()
-        .map(|n| {
-            let p = tmp.path().join(n);
-            std::fs::write(
-                &p,
-                "fn changed(text: &str) -> i32 {\n    text.len() as i32\n}\n",
-            )
-            .unwrap();
-            p
-        })
-        .collect();
+    let files = small_files(tmp.path(), 6);
     let home = tempfile::tempdir().unwrap();
 
-    let (out, sent) =
-        support::with_cassette_timed(home.path(), "rust_unwrap_finding", HOLD, |mut cmd| {
+    let (out, stub) =
+        support::with_cassette_in_flight(home.path(), "rust_unwrap_finding", HOLD, |mut cmd| {
             cmd.args([
                 "review",
                 "--json",
@@ -76,57 +73,60 @@ fn parallel_two_over_six_files_never_has_more_than_two_model_calls_in_flight() {
         matches!(out.status.code(), Some(0..=2)),
         "review failed: {stderr}"
     );
-    assert_eq!(sent.len(), 6, "one correctness call per file: {stderr}");
-
-    let at: Vec<Duration> = sent.iter().map(|(t, _)| *t).collect();
-    let peak = peak_in_flight(&at, HOLD);
+    assert_eq!(stub.total(), 6, "one correctness call per file: {stderr}");
+    let peak = stub.max_in_flight();
     assert!(
         peak <= 2,
-        "--parallel 2 had {peak} model calls in flight at once: arrivals {at:?}"
+        "--parallel 2 had {peak} model calls in flight at once"
     );
     // Bounded, not serialised: after the warm-up (#847), two run together.
-    assert_eq!(
-        peak, 2,
-        "the calls after the warm-up ran one at a time: {at:?}"
+    assert!(peak >= 2, "the calls after the warm-up ran one at a time");
+}
+
+#[test]
+fn deep_parallel_two_over_four_files_never_has_more_than_two_model_calls_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = small_files(tmp.path(), 4);
+    let home = tempfile::tempdir().unwrap();
+
+    let (out, stub) =
+        support::with_cassette_in_flight(home.path(), "rust_unwrap_finding", HOLD, |mut cmd| {
+            cmd.args(["review", "--json", "--skip-context7", "--deep"])
+                .args(["--parallel", "2"])
+                .args(&files)
+                .output()
+                .unwrap()
+        });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "review failed: {stderr}"
     );
+    assert!(
+        stub.total() >= 4,
+        "at least one agent turn per file, got {}: {stderr}",
+        stub.total()
+    );
+    let peak = stub.max_in_flight();
+    assert!(
+        peak <= 2,
+        "--deep --parallel 2 had {peak} model calls in flight at once"
+    );
+    assert!(peak >= 2, "--deep files ran one at a time");
 }
 
 #[test]
 fn a_single_file_parallel_one_run_sends_its_context7_searches_one_at_a_time() {
-    const HOLD: Duration = Duration::from_millis(500);
     let proj = tempfile::tempdir().unwrap();
     let subject = write_file_with_library_hint(proj.path(), "a.rs");
     let home = tempfile::tempdir().unwrap();
 
-    // The Context7 stub: every search answers "no documentation" (an
-    // answer, not a failure) after HOLD, and its arrival time is logged.
-    struct Timed {
-        start: Instant,
-        log: Arc<Mutex<Vec<Duration>>>,
-    }
-    impl wiremock::Respond for Timed {
-        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
-            self.log.lock().unwrap().push(self.start.elapsed());
-            wiremock::ResponseTemplate::new(404)
-                .set_body_string(r#"{"error":"no_documentation_found"}"#)
-                .set_delay(HOLD)
-        }
-    }
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let context7 = rt.block_on(async {
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/v3/search"))
-            .respond_with(Timed {
-                start: Instant::now(),
-                log: log.clone(),
-            })
-            .mount(&server)
-            .await;
-        server
-    });
-
+    // Every search answers "no documentation" (an answer, not a failure).
+    let context7 = support::InFlightStub::start(
+        404,
+        r#"{"error":"no_documentation_found"}"#.to_owned(),
+        Duration::from_millis(300),
+    );
     let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
         cmd.args(["review", "--json", "--axes", "audit", "--parallel", "1"])
             .arg(&subject)
@@ -138,25 +138,20 @@ fn a_single_file_parallel_one_run_sends_its_context7_searches_one_at_a_time() {
             .output()
             .unwrap()
     });
-    drop(context7);
-    drop(rt);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         matches!(out.status.code(), Some(0..=2)),
         "review failed: {stderr}"
     );
-
-    let mut at = std::mem::take(&mut *log.lock().unwrap());
-    at.sort();
     assert!(
-        at.len() >= 2,
+        context7.total() >= 2,
         "the audit axes each ask Context7 a question; got {} searches: {stderr}",
-        at.len()
+        context7.total()
     );
-    let peak = peak_in_flight(&at, HOLD);
+    let peak = context7.max_in_flight();
     assert_eq!(
         peak, 1,
-        "--parallel 1 had {peak} Context7 searches in flight at once: arrivals {at:?}"
+        "--parallel 1 had {peak} Context7 searches in flight at once"
     );
 }
 
