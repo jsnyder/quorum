@@ -139,6 +139,84 @@ pub fn parse(source: &str, lang: Language) -> anyhow::Result<tree_sitter::Tree> 
         .ok_or_else(|| anyhow::anyhow!("tree-sitter parse failed"))
 }
 
+/// Every node of `root`'s subtree, `root` first, in the order a recursive
+/// pre-order walk visits them (a node, then each child's subtree in turn).
+///
+/// The one way to walk a syntax tree in this crate (#784). A walk that
+/// recurses once per nesting level overflows the stack on a deeply nested
+/// file (generated or minified code, or a hostile file in a reviewed PR):
+/// the debug build died at 30,000-40,000 levels on the main thread and
+/// 7,500-10,000 on a 2 MiB tokio worker, aborting the whole review. This one
+/// keeps its position in a `TreeCursor`, whose stack lives on the heap, so
+/// depth costs memory rather than call frames. `tests/ast_walk_guard.rs`
+/// fails if a function that walks a tree calls itself again.
+///
+/// The cursor starts at `root` and cannot leave it, so a walk of a subtree
+/// never visits the subtree's siblings or ancestors.
+pub fn preorder(root: tree_sitter::Node<'_>) -> Preorder<'_> {
+    Preorder {
+        cursor: root.walk(),
+        state: PreorderState::Start,
+    }
+}
+
+/// Iterator returned by [`preorder`].
+pub struct Preorder<'tree> {
+    cursor: tree_sitter::TreeCursor<'tree>,
+    state: PreorderState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreorderState {
+    /// `root` not yet yielded.
+    Start,
+    /// The last node yielded; its children come next.
+    Descend,
+    /// The last node yielded, with its children skipped.
+    SkipChildren,
+    Done,
+}
+
+impl Preorder<'_> {
+    /// Do not visit the children of the node `next` returned last: the
+    /// recursive walk's early `return` before it recurses.
+    pub fn skip_children(&mut self) {
+        if self.state == PreorderState::Descend {
+            self.state = PreorderState::SkipChildren;
+        }
+    }
+}
+
+impl<'tree> Iterator for Preorder<'tree> {
+    type Item = tree_sitter::Node<'tree>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self.state {
+            PreorderState::Done => return None,
+            PreorderState::Start => {
+                self.state = PreorderState::Descend;
+                return Some(self.cursor.node());
+            }
+            PreorderState::Descend if self.cursor.goto_first_child() => {
+                return Some(self.cursor.node());
+            }
+            PreorderState::Descend | PreorderState::SkipChildren => {}
+        }
+        // No child to enter: the next sibling of the nearest node that has
+        // one, climbing no higher than `root`.
+        loop {
+            if self.cursor.goto_next_sibling() {
+                self.state = PreorderState::Descend;
+                return Some(self.cursor.node());
+            }
+            if !self.cursor.goto_parent() {
+                self.state = PreorderState::Done;
+                return None;
+            }
+        }
+    }
+}
+
 pub struct FunctionInfo {
     pub name: String,
     pub line_start: u32,
@@ -673,6 +751,99 @@ mod tests {
         let fns = extract_functions(&tree, source, Language::Go);
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["Serve", "Stop"]);
+    }
+
+    // -- preorder (#784) --
+
+    /// The recursive walk `preorder` replaced, kept here as the oracle.
+    fn recursive_preorder<'t>(node: tree_sitter::Node<'t>, out: &mut Vec<tree_sitter::Node<'t>>) {
+        out.push(node);
+        for i in 0..node.child_count() {
+            recursive_preorder(node.child(i as u32).unwrap(), out);
+        }
+    }
+
+    const WALKED: &str = "fn a(x: u32) -> u32 { if x > 0 { (x + 1) * 2 } else { b(x) } }\n\
+                          struct S { f: Vec<Option<u8>> }\n\
+                          fn b(y: u32) -> u32 { y }\n";
+
+    #[test]
+    fn preorder_visits_nodes_in_recursive_preorder() {
+        let tree = parse(WALKED, Language::Rust).unwrap();
+        let mut want = Vec::new();
+        recursive_preorder(tree.root_node(), &mut want);
+        let got: Vec<_> = preorder(tree.root_node()).collect();
+        assert!(want.len() > 50, "fixture too small to mean anything");
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn preorder_of_a_subtree_stays_inside_it() {
+        let tree = parse(WALKED, Language::Rust).unwrap();
+        // The struct: it has siblings on both sides.
+        let item = tree.root_node().child(1).unwrap();
+        assert_eq!(item.kind(), "struct_item");
+        let mut want = Vec::new();
+        recursive_preorder(item, &mut want);
+        let got: Vec<_> = preorder(item).collect();
+        assert_eq!(got, want);
+        // A leaf is its own whole walk.
+        let leaf = preorder(item).find(|n| n.child_count() == 0).unwrap();
+        assert_eq!(preorder(leaf).collect::<Vec<_>>(), vec![leaf]);
+    }
+
+    #[test]
+    fn preorder_skip_children_prunes_only_that_subtree() {
+        let tree = parse(WALKED, Language::Rust).unwrap();
+        let mut walk = preorder(tree.root_node());
+        let mut got = Vec::new();
+        while let Some(node) = walk.next() {
+            got.push(node);
+            if node.kind() == "block" {
+                walk.skip_children();
+            }
+        }
+        // The oracle with the same early return.
+        fn pruned<'t>(node: tree_sitter::Node<'t>, out: &mut Vec<tree_sitter::Node<'t>>) {
+            out.push(node);
+            if node.kind() == "block" {
+                return;
+            }
+            for i in 0..node.child_count() {
+                pruned(node.child(i as u32).unwrap(), out);
+            }
+        }
+        let mut want = Vec::new();
+        pruned(tree.root_node(), &mut want);
+        assert_eq!(got, want);
+        assert!(
+            got.iter().any(|n| n.kind() == "struct_item"),
+            "siblings after a pruned subtree are still visited"
+        );
+        assert!(
+            !got.iter().any(|n| n.kind() == "if_expression"),
+            "the pruned subtree is not"
+        );
+    }
+
+    /// Depth costs heap, not stack: a walk of a tree far deeper than a
+    /// 256 KiB thread could recurse through completes on one.
+    #[test]
+    fn preorder_walks_a_deep_tree_on_a_small_stack() {
+        let depth = 50_000;
+        let source = format!(
+            "fn main() {{ let x = {}1{}; }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let tree = parse(&source, Language::Rust).unwrap();
+        let count = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || preorder(tree.root_node()).count())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(count > depth, "visited {count} nodes");
     }
 }
 

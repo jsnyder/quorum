@@ -102,11 +102,15 @@ fn collect_nodes_by_kind(
 
 pub fn cyclomatic_complexity(node: &tree_sitter::Node, source: &str) -> u32 {
     let mut complexity = 1u32; // baseline path
-    count_decisions(node, source, &mut complexity);
+    for n in crate::parser::preorder(*node) {
+        count_decision(&n, source, &mut complexity);
+    }
     complexity
 }
 
-fn count_decisions(node: &tree_sitter::Node, source: &str, complexity: &mut u32) {
+/// The decision point `node` itself adds; [`cyclomatic_complexity`] visits
+/// the subtree (#784: no recursion per nesting level).
+fn count_decision(node: &tree_sitter::Node, source: &str, complexity: &mut u32) {
     let kind = node.kind();
 
     match kind {
@@ -144,13 +148,6 @@ fn count_decisions(node: &tree_sitter::Node, source: &str, complexity: &mut u32)
         }
 
         _ => {}
-    }
-
-    // Recurse into children
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            count_decisions(&child, source, complexity);
-        }
     }
 }
 
@@ -199,30 +196,29 @@ pub fn analyze_insecure_patterns_at(
     findings
 }
 
+/// Every node under `root`, in pre-order, through the language's per-node
+/// checks (#784: iterative, so nesting depth cannot overflow the stack).
 fn scan_insecure_nodes(
-    node: &tree_sitter::Node,
+    root: &tree_sitter::Node,
     source: &str,
     lang: Language,
     findings: &mut Vec<Finding>,
 ) {
-    match lang {
-        Language::Rust => scan_insecure_rust(node, source, findings),
-        Language::Python => scan_insecure_python(node, source, findings),
-        Language::TypeScript | Language::Tsx => scan_insecure_typescript(node, source, findings),
-        Language::Yaml => scan_insecure_yaml(node, source, findings),
-        Language::Bash => scan_insecure_bash(node, source, findings),
-        Language::Dockerfile => scan_insecure_dockerfile(node, source, findings),
-        Language::Terraform => scan_insecure_terraform(node, source, findings),
+    let scan: fn(&tree_sitter::Node, &str, &mut Vec<Finding>) = match lang {
+        Language::Rust => scan_insecure_rust,
+        Language::Python => scan_insecure_python,
+        Language::TypeScript | Language::Tsx => scan_insecure_typescript,
+        Language::Yaml => scan_insecure_yaml,
+        Language::Bash => scan_insecure_bash,
+        Language::Dockerfile => scan_insecure_dockerfile,
+        Language::Terraform => scan_insecure_terraform,
         Language::Go => return,
         // Phase 1 is LLM-only by design (#482): no AST checks ship yet, so the
         // measurement of the unaided model path is not confounded by rules.
         Language::Cpp => return,
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            scan_insecure_nodes(&child, source, lang, findings);
-        }
+    };
+    for node in crate::parser::preorder(*root) {
+        scan(&node, source, findings);
     }
 }
 
@@ -652,75 +648,50 @@ fn scan_insecure_python(node: &tree_sitter::Node, source: &str, findings: &mut V
 fn has_mutating_call(node: &tree_sitter::Node, source: &str, target: &str) -> bool {
     let mutating_methods = ["append", "remove", "pop", "insert", "extend", "clear"];
 
-    if node.kind() == "call"
-        && let Some(func) = node.child_by_field_name("function")
-        && func.kind() == "attribute"
-        && let Some(obj) = func.child_by_field_name("object")
-        && obj.kind() == "identifier"
-        && &source[obj.byte_range()] == target
-        && let Some(attr) = func.child_by_field_name("attribute")
-    {
-        let method = &source[attr.byte_range()];
-        if mutating_methods.contains(&method) {
-            return true;
-        }
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32)
-            && has_mutating_call(&child, source, target)
+    crate::parser::preorder(*node).any(|node| {
+        if node.kind() == "call"
+            && let Some(func) = node.child_by_field_name("function")
+            && func.kind() == "attribute"
+            && let Some(obj) = func.child_by_field_name("object")
+            && obj.kind() == "identifier"
+            && &source[obj.byte_range()] == target
+            && let Some(attr) = func.child_by_field_name("attribute")
         {
-            return true;
+            return mutating_methods.contains(&&source[attr.byte_range()]);
         }
-    }
-    false
+        false
+    })
 }
 
 /// Check if an except_clause contains a return statement that exposes the exception variable.
 fn has_exception_in_return(node: &tree_sitter::Node, source: &str, var_name: &str) -> bool {
-    if node.kind() == "return_statement" {
+    let str_pattern = format!("str({})", var_name);
+    let repr_pattern = format!("repr({})", var_name);
+    // Also check for f-string interpolation like {e} or {e!r}
+    let fstring_pattern = format!("{{{}}}", var_name);
+    crate::parser::preorder(*node).any(|node| {
+        if node.kind() != "return_statement" {
+            return false;
+        }
         let text = &source[node.byte_range()];
-        let str_pattern = format!("str({})", var_name);
-        let repr_pattern = format!("repr({})", var_name);
-        // Also check for f-string interpolation like {e} or {e!r}
-        let fstring_pattern = format!("{{{}}}", var_name);
-        if text.contains(&str_pattern)
+        text.contains(&str_pattern)
             || text.contains(&repr_pattern)
             || text.contains(&fstring_pattern)
-        {
-            return true;
-        }
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32)
-            && has_exception_in_return(&child, source, var_name)
-        {
-            return true;
-        }
-    }
-    false
+    })
 }
 
 /// Check if a function body contains a .result() call.
 fn has_result_call(node: &tree_sitter::Node, source: &str) -> bool {
-    if node.kind() == "call"
-        && let Some(func) = node.child_by_field_name("function")
-        && func.kind() == "attribute"
-        && let Some(attr) = func.child_by_field_name("attribute")
-        && &source[attr.byte_range()] == "result"
-    {
-        return true;
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32)
-            && has_result_call(&child, source)
+    crate::parser::preorder(*node).any(|node| {
+        if node.kind() == "call"
+            && let Some(func) = node.child_by_field_name("function")
+            && func.kind() == "attribute"
+            && let Some(attr) = func.child_by_field_name("attribute")
         {
-            return true;
+            return &source[attr.byte_range()] == "result";
         }
-    }
-    false
+        false
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,21 +1025,17 @@ fn find_value_mapping<'a>(
     None
 }
 
-/// Recursively find a block_mapping inside a value node (through block_node wrappers).
+/// Find a block_mapping inside a value node (through block_node wrappers):
+/// the first in pre-order, descending below the value node only through
+/// block_node children.
 fn find_block_mapping_in<'a>(node: &tree_sitter::Node<'a>) -> Option<tree_sitter::Node<'a>> {
-    if node.kind() == "block_mapping" {
-        return Some(*node);
-    }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            if child.kind() == "block_mapping" {
-                return Some(child);
-            }
-            if child.kind() == "block_node"
-                && let Some(found) = find_block_mapping_in(&child)
-            {
-                return Some(found);
-            }
+    let mut walk = crate::parser::preorder(*node);
+    while let Some(n) = walk.next() {
+        if n.kind() == "block_mapping" {
+            return Some(n);
+        }
+        if n != *node && n.kind() != "block_node" {
+            walk.skip_children();
         }
     }
     None
@@ -2307,15 +2274,21 @@ fn check_required_providers(rp_body: tree_sitter::Node, source: &str, findings: 
     }
 }
 
-/// Recursively walk an expression node looking for object keys named "source" and "version".
+/// Walk an expression node looking for object keys named "source" and "version".
 /// In HCL AST, object_elem has structure: expression(variable_expr(identifier)) = expression
+/// An object_elem's own subtree (its value) is not searched for further keys.
 fn walk_for_object_keys(
     node: tree_sitter::Node,
     source: &str,
     has_source: &mut bool,
     has_version: &mut bool,
 ) {
-    if node.kind() == "object_elem" {
+    let mut walk = crate::parser::preorder(node);
+    while let Some(node) = walk.next() {
+        if node.kind() != "object_elem" {
+            continue;
+        }
+        walk.skip_children();
         // The key is the first child: expression > variable_expr > identifier
         if let Some(key_expr) = node.child(0) {
             let key_name = extract_identifier_from_expr(key_expr, source);
@@ -2328,29 +2301,15 @@ fn walk_for_object_keys(
                 }
             }
         }
-        return;
-    }
-
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32) {
-            walk_for_object_keys(child, source, has_source, has_version);
-        }
     }
 }
 
-/// Extract identifier text from an expression node (expression > variable_expr > identifier).
+/// Extract identifier text from an expression node (expression > variable_expr > identifier):
+/// the first identifier in pre-order.
 fn extract_identifier_from_expr<'a>(node: tree_sitter::Node, source: &'a str) -> Option<&'a str> {
-    if node.kind() == "identifier" {
-        return Some(&source[node.byte_range()]);
-    }
-    for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32)
-            && let Some(result) = extract_identifier_from_expr(child, source)
-        {
-            return Some(result);
-        }
-    }
-    None
+    crate::parser::preorder(node)
+        .find(|n| n.kind() == "identifier")
+        .map(|n| &source[n.byte_range()])
 }
 
 fn analyze_dockerfile_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<Finding> {
@@ -4516,6 +4475,84 @@ resource "aws_instance" "web" {
             f.rule_id.as_ref().unwrap().starts_with("local-ast:python/"),
             "rule_id should start with local-ast:python/, got {:?}",
             f.rule_id
+        );
+    }
+
+    /// #784: the local-AST findings and complexity of an ordinarily nested
+    /// file, pinned on the recursive walks before they were made iterative.
+    /// Order matters: findings are emitted in walk order.
+    #[test]
+    fn nested_python_findings_and_complexity_are_unchanged() {
+        let source = "\
+import os
+
+def handler(items, cache={}):
+    for item in items:
+        if item:
+            try:
+                with open(item) as fh:
+                    data = eval(fh.read())
+                    if data and (data.get('x') or data.get('y')):
+                        items.append(data)
+            except Exception as e:
+                return {'error': str(e)}
+    return None
+
+class Worker:
+    async def run(self, fut):
+        while True:
+            if fut.done():
+                return fut.result()
+            for x in [1, 2]:
+                pass
+
+def outer():
+    def inner(seen=[]):
+        for s in seen:
+            seen.remove(s)
+    return inner
+";
+        let tree = parse(source, Language::Python).unwrap();
+        let got: Vec<(String, u32)> = analyze_insecure_patterns(&tree, source, Language::Python)
+            .into_iter()
+            .map(|f| (f.rule_id.unwrap_or_default(), f.line_start))
+            .collect();
+        let want: Vec<(String, u32)> = [
+            ("local-ast:python/mutable-default-arg", 3),
+            ("local-ast:python/mutation-during-iteration", 4),
+            ("local-ast:python/open-no-encoding", 7),
+            ("local-ast:python/eval-exec", 8),
+            ("local-ast:python/exception-disclosure", 11),
+            ("local-ast:python/blocking-in-async", 16),
+            ("local-ast:python/mutable-default-arg", 24),
+            ("local-ast:python/mutation-during-iteration", 25),
+        ]
+        .into_iter()
+        .map(|(r, l)| (r.to_string(), l))
+        .collect();
+        assert_eq!(got, want);
+
+        let complexity: Vec<(String, u32)> = analyze_complexity(&tree, source, Language::Python, 1)
+            .into_iter()
+            .map(|f| (f.title, f.line_start))
+            .collect();
+        assert_eq!(
+            complexity,
+            vec![
+                (
+                    "Function `handler` has cyclomatic complexity 5".to_string(),
+                    3
+                ),
+                ("Function `run` has cyclomatic complexity 4".to_string(), 16),
+                (
+                    "Function `outer` has cyclomatic complexity 2".to_string(),
+                    23
+                ),
+                (
+                    "Function `inner` has cyclomatic complexity 2".to_string(),
+                    24
+                ),
+            ]
         );
     }
 }
