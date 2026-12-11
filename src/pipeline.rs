@@ -1337,8 +1337,8 @@ pub fn calibrate_findings(
 /// is dropped or re-ranked here. Skipped for prose reviews, and a no-op
 /// under `QUORUM_DISABLE_AST_GROUNDING`.
 ///
-/// Callers: the single-prompt review ([`review_file`]), the axes route
-/// after integration ([`finish_integrated_findings`]) and `--deep`.
+/// Callers: the single-prompt review ([`review_file`]), and the axes route
+/// and `--deep` through [`finish_integrated_findings`].
 pub fn ground_findings(
     findings: Vec<Finding>,
     source: &str,
@@ -1368,15 +1368,18 @@ pub fn ground_findings(
     grounded
 }
 
-/// The axes route's integrated findings, made equal to the single-prompt
-/// review's (#693): grounded against the file and the axes' hydration,
-/// stamped with `in_diff`, then calibrated. Same order as [`review_file`]:
-/// grounding first, so its outcome is there for everything downstream, and
-/// `in_diff` before calibration, which reads it.
+/// Model findings that did not come through [`review_file`], made equal to
+/// its own: the axes route's integrated findings (#693) and `--deep`'s
+/// agent findings (#838). Grounded against the file and `hydration` (the
+/// axes'; `--deep` builds none), stamped with `in_diff`, then calibrated, so
+/// P(real) disputes them as it does the single-prompt review's. Same order
+/// as [`review_file`]: grounding first, so its outcome is there for
+/// everything downstream, and `in_diff` before calibration, which reads it.
 ///
-/// Their confidence is already final (the integrator's fused value), so the
-/// calibrator's decision scales it instead of `compute_confidence`
-/// recomputing it. Returns the kept findings and the suppressed count.
+/// Their confidence is already final (the integrator's fused value, or the
+/// agent's stated one), so the calibrator's decision scales it instead of
+/// `compute_confidence` recomputing it. Returns the kept findings and the
+/// suppressed count.
 pub fn finish_integrated_findings(
     findings: Vec<Finding>,
     source: &str,
