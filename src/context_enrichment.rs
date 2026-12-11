@@ -623,17 +623,7 @@ fn plan_search(
         plan.labels.push(dep.name.clone());
         plan.budget += budget;
         versions.push(dep.version.clone());
-        for imp in imports {
-            let from_dep = normalize_import_to_dep_names(imp).contains(&dep.name)
-                || match_go_import_to_dep(imp, deps).is_some_and(|d| d.name == dep.name);
-            if from_dep
-                && let Some(symbol) = imported_symbol(imp)
-                && is_plain_symbol(&symbol)
-                && !plan.symbols.contains(&symbol)
-            {
-                plan.symbols.push(symbol);
-            }
-        }
+        collect_symbols(&mut plan.symbols, imports, deps, &[dep.name.as_str()]);
     }
     for fw in curated_frameworks {
         if plan.hints.len() >= MAX_LIBRARY_HINTS {
@@ -654,11 +644,54 @@ fn plan_search(
         plan.labels.push(label);
         plan.budget += FRAMEWORK_BUDGET;
         versions.push(None);
+        // A framework on the skip-list (express, next) never reached the
+        // dependency loop's symbols; its hint still names what the file
+        // imports from it.
+        collect_symbols(&mut plan.symbols, imports, deps, framework_packages(fw));
     }
     if let [only] = versions.as_slice() {
         plan.version = only.clone().filter(|v| is_version_like(v));
     }
     plan
+}
+
+/// The package names a detected framework is imported under, where they
+/// differ from its name (`domain::detect_domain` maps `next` to `nextjs`).
+fn framework_packages(framework: &str) -> &[&str] {
+    match framework {
+        "nextjs" => &["next"],
+        "express" => &["express"],
+        "react" => &["react"],
+        "vue" => &["vue"],
+        "fastify" => &["fastify"],
+        "fastapi" => &["fastapi"],
+        "django" => &["django"],
+        "flask" => &["flask"],
+        _ => &[],
+    }
+}
+
+/// Add the names `imports` bring in from any of `packages` to `symbols`,
+/// in import order, without repeats.
+fn collect_symbols(
+    symbols: &mut Vec<String>,
+    imports: &[String],
+    deps: &[crate::dep_manifest::Dependency],
+    packages: &[&str],
+) {
+    for imp in imports {
+        let names = normalize_import_to_dep_names(imp);
+        let from_package = packages.iter().any(|p| names.iter().any(|n| n == p))
+            || match_go_import_to_dep(imp, deps)
+                .is_some_and(|d| packages.contains(&d.name.as_str()));
+        if from_package
+            && let Some(symbol) = imported_symbol(imp)
+            && is_plain_symbol(&symbol)
+            && !symbols.contains(&symbol)
+        {
+            symbols.push(symbol);
+        }
+    }
 }
 
 /// A manifest version the API accepts as one: an optional range operator,
@@ -1611,6 +1644,43 @@ primary = "Review it."
             question_symbols(&[], &ha, triggers),
             ["state trigger", "time trigger"]
         );
+    }
+
+    #[test]
+    fn a_framework_hint_names_what_the_file_imports_from_it() {
+        let dep = |name: &str| crate::dep_manifest::Dependency {
+            name: name.into(),
+            language: "javascript".into(),
+            version: Some("^4.18.0".into()),
+        };
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        // express and next are on the mainstream skip-list: the dependency
+        // gets no budget, and the framework hint carries the imports.
+        for (deps, framework, import, symbol) in [
+            (
+                vec![dep("express")],
+                "express",
+                "Router: import { Router } from 'express'",
+                "Router",
+            ),
+            (
+                vec![dep("next")],
+                "nextjs",
+                "Link: import Link from 'next/link'",
+                "Link",
+            ),
+        ] {
+            let frameworks = [framework.to_string()];
+            let imports = [import.to_string()];
+            let plan = plan_search(&deps, &frameworks, &imports, &policy);
+            let q = render_question(
+                quorum::skill_manifest::GENERAL_CONTEXT7_QUESTION,
+                &plan.labels,
+                &question_symbols(&plan.symbols, &frameworks, ""),
+                "javascript",
+            );
+            assert!(q.contains(symbol), "{framework}: {symbol} not named: {q}");
+        }
     }
 
     // --- #843 seam 2: the budget trim ---
