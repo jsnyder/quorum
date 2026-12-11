@@ -10,8 +10,9 @@ use std::time::Duration;
 
 /// How long the mock holds each response. Long enough that calls started
 /// together are visibly in flight together, and that one started after
-/// another completed is visibly later.
-const DELAY: Duration = Duration::from_millis(600);
+/// another completed is visibly later. 1.5 s, not less: the overlap check's
+/// only margin is this hold, and a loaded CI runner can stall a thread.
+const DELAY: Duration = Duration::from_millis(1500);
 
 #[test]
 fn the_first_axis_call_completes_before_the_rest_fan_out_in_parallel() {
