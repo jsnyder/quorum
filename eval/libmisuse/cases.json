@@ -1,0 +1,255 @@
+[
+ {
+  "id": "quorum-fe3960d-max-tokens",
+  "repo": "jsnyder/quorum",
+  "pr": 321,
+  "commit": "fe3960d692654e732cec988f2fb2f2b0de7a03d0",
+  "base": "33f42e10cadeabc90b3d46be898c4f7d9795d379",
+  "fixed_by": "0983c8a8e1e8c5f0f6876b1ef6a7116da4067149",
+  "library": "OpenAI Chat Completions API",
+  "misuse": "deprecated parameter: max_tokens is deprecated and rejected by reasoning models; max_completion_tokens replaces it",
+  "defects": [
+   {
+    "path": "src/llm_client.rs",
+    "start_line": 779,
+    "line": 779,
+    "url": "https://github.com/jsnyder/quorum/commit/0983c8a8e1e8c5f0f6876b1ef6a7116da4067149",
+    "title": "Judge request sends the deprecated max_tokens parameter.",
+    "bug": "judge_completion sends \"max_tokens\": 2048; current OpenAI models reject max_tokens with a 400 (\"use max_completion_tokens instead\"), so every judge batch fails (#739).",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "quorum-f298921-redirect-policy",
+  "repo": "jsnyder/quorum",
+  "pr": 0,
+  "commit": "f29892175be3b54503df9e49475a1c7b7cb1a3cd",
+  "base": "0dca123a452c00dd62ae989c0f21dd1550ed6817",
+  "fixed_by": "806ef1e4b74cf7e875568f89667fed63ecc56f9c",
+  "library": "reqwest",
+  "misuse": "wrong default: reqwest::Client follows up to 10 redirects by default (redirect::Policy::limited(10)), so a URL validated once at construction is not what the request reaches",
+  "defects": [
+   {
+    "path": "src/llm_client.rs",
+    "start_line": 484,
+    "line": 489,
+    "url": "https://github.com/jsnyder/quorum/pull/576",
+    "title": "SSRF guard bypassed by reqwest's default redirect policy.",
+    "bug": "validate_base_url checks the base URL once, then the client is built with no .redirect(...) policy, so reqwest's default follows up to 10 redirects to destinations nothing validated (e.g. a 302 to 169.254.169.254), defeating the private-IP/allowlist guard this commit adds (#570).",
+    "difficulty": "hard",
+    "needs_other_files": false,
+    "category": "security"
+   }
+  ]
+ },
+ {
+  "id": "quorum-3a7884f-redirect-previous",
+  "repo": "jsnyder/quorum",
+  "pr": 744,
+  "commit": "3a7884f649fbefb3ad2c568feca52a65bb6f40d7",
+  "base": "cfc83dfef689879dc165915acb2334729af777c4",
+  "fixed_by": "f42afbb1b4fd59d37903eb877e25f394b532e433",
+  "library": "reqwest",
+  "misuse": "API semantics: redirect::Attempt::previous() includes the original request URL, so Policy::limited(n)'s bound is previous().len() > n",
+  "defects": [
+   {
+    "path": "src/main.rs",
+    "start_line": 5299,
+    "line": 5299,
+    "url": "https://github.com/jsnyder/quorum/commit/f42afbb1b4fd59d37903eb877e25f394b532e433",
+    "title": "Custom redirect policy allows only two hops, not three.",
+    "bug": "The custom policy replacing Policy::limited(3) errors when a.previous().len() >= 3; previous() already contains the original URL, so only 2 redirects are followed. reqwest's own limited() uses > max.",
+    "difficulty": "hard",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "quorum-f06fbeb-is-request-retry",
+  "repo": "jsnyder/quorum",
+  "pr": 0,
+  "commit": "f06fbebeb602d52cc8079f971a43532ca7ba71c7",
+  "base": "a97b4e1f78bec180d701bd6dee439bd8ef03aca6",
+  "fixed_by": "38d5e9f4f236b17b44d08551afc514a6e8f995cc",
+  "library": "reqwest",
+  "misuse": "API semantics: reqwest::Error::is_request() is a catch-all 'request kind' predicate, true for decode/body/redirect errors, not a transient-network signal",
+  "defects": [
+   {
+    "path": "src/llm_client.rs",
+    "start_line": 675,
+    "line": 675,
+    "url": "https://github.com/jsnyder/quorum/pull/165",
+    "title": "Retry treats every is_request() error as transient.",
+    "bug": "send_with_retry classifies e.is_timeout() || e.is_connect() || e.is_request() as transient; is_request() is also true for non-recoverable errors (decode, body, redirect), so they are retried until the deadline (#146).",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "quorum-0a391f6-handle-block-on",
+  "repo": "jsnyder/quorum",
+  "pr": 70,
+  "commit": "0a391f6560d969c3f53ce4198aa2c340cc76c866",
+  "base": "e1c0dda9b62d551f1a03ce82da66e9eae157e1ff",
+  "fixed_by": "d1689e5565d8e162a0038e49ff4edc14f448771d",
+  "library": "tokio",
+  "misuse": "lifecycle contract: Handle::block_on panics when called from within an asynchronous execution context; try_current() succeeding means exactly that case",
+  "defects": [
+   {
+    "path": "src/pipeline.rs",
+    "start_line": 91,
+    "line": 92,
+    "url": "https://github.com/jsnyder/quorum/pull/74",
+    "title": "Handle::block_on panics when called inside the runtime.",
+    "bug": "acquire_llm_permit gets Handle::try_current() and calls handle.block_on(sem.acquire_owned()); when a runtime exists the caller is inside it, and tokio panics (\"Cannot start a runtime from within a runtime\") (#71).",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-69396c8-flapping-last-changed",
+  "repo": "jsnyder/home_assistant",
+  "pr": 0,
+  "commit": "69396c8b65332a9599ef1abb7b2f557eed0fadf0",
+  "base": "e4a27d12d413f70c794e8b3e3792052d1cf36b7b",
+  "fixed_by": "86f1ca950246a1d9507363edcffd35ba922b8f31",
+  "library": "Home Assistant (automation trigger / state object)",
+  "misuse": "framework semantics: when a state trigger with to: 'on' fires, the entity's last_changed has just been set to now; the previous state's timestamp is trigger.from_state.last_changed",
+  "defects": [
+   {
+    "path": "packages/smart_pet_behavior_monitoring.yaml",
+    "start_line": 729,
+    "line": 730,
+    "url": "https://github.com/jsnyder/home_assistant/commit/86f1ca950246a1d9507363edcffd35ba922b8f31",
+    "title": "Rapid-flapping condition is always true.",
+    "bug": "The condition computes now() - states[sensor].last_changed right after the to:'on' trigger fired, which is ~0, so time_diff < 5 is always true and the Escape Artist automation fires on every detection.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-b13f753-trigger-from-state-duration",
+  "repo": "jsnyder/home_assistant",
+  "pr": 0,
+  "commit": "b13f753d70033d928d4910b6a1ff692ef03585d3",
+  "base": "7285ca9f710618730edeabd2ea417bf0b6e8833b",
+  "fixed_by": "29540822c5e9dd8e7330d8006b1ec31d755b6650",
+  "library": "Home Assistant (automation trigger variables)",
+  "misuse": "framework semantics: trigger.from_state is the old state; its last_changed is when the entity entered the old state, not how long it has been in the new one",
+  "defects": [
+   {
+    "path": "packages/smart_pet_behavior_monitoring.yaml",
+    "start_line": 344,
+    "line": 348,
+    "url": "https://github.com/jsnyder/home_assistant/commit/29540822c5e9dd8e7330d8006b1ec31d755b6650",
+    "title": "Door-request duration measures the old state.",
+    "bug": "The notification reports (now() - trigger.from_state.last_changed) as the presence duration for an off->on trigger with for: 30s; that is how long the sensor had been off, not how long it has been on (should be trigger.to_state.last_changed).",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-a0d2e9e-jinja-set-scope",
+  "repo": "jsnyder/home_assistant",
+  "pr": 0,
+  "commit": "a0d2e9ede5cceb5c6ff83c2849020809e8627f4b",
+  "base": "1db7163de9585e088fdf5bdf88f5ef3715955721",
+  "fixed_by": "44f9f79119ad918a9e000e67e76611c9469004b1",
+  "library": "Jinja2 (Home Assistant templates)",
+  "misuse": "template scoping: {% set %} inside a block does not modify the outer variable; accumulation needs namespace()",
+  "defects": [
+   {
+    "path": "packages/refrigerator_temperature_monitoring.yaml",
+    "start_line": 358,
+    "line": 368,
+    "url": "https://github.com/jsnyder/home_assistant/commit/44f9f79119ad918a9e000e67e76611c9469004b1",
+    "title": "alert_count is always 0.",
+    "bug": "alert_count does {% set count = count + 1 %} inside {% if %} blocks; Jinja scoping keeps the outer count at 0, so the attribute never reports an alert.",
+    "difficulty": "easy",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-b438e83-jinja-null",
+  "repo": "jsnyder/home_assistant",
+  "pr": 57,
+  "commit": "b438e832cd7baba2f207d78cf55d7bcd8c9bfe3a",
+  "base": "a3f53f6d90c638ec3a254a6da2d0756b09478178",
+  "fixed_by": "53de4b4044bdbcc1a84b375ebf73539be3d7a279",
+  "library": "Jinja2 (Home Assistant templates: as_timestamp)",
+  "misuse": "template semantics: Jinja's null literal is none (== null compares to an undefined name); HA's as_timestamp returns None on bad input unless given a default",
+  "defects": [
+   {
+    "path": "packages/donetick_plants.yaml",
+    "start_line": 398,
+    "line": 398,
+    "url": "https://github.com/jsnyder/home_assistant/commit/53de4b4044bdbcc1a84b375ebf73539be3d7a279",
+    "title": "Cooldown check uses == null and an unguarded as_timestamp.",
+    "bug": "{{ cooldown == null or as_timestamp(now()) > as_timestamp(cooldown) + 86400 }}: null is not a Jinja literal (none is), and as_timestamp(cooldown) returns None for a malformed value, so None + 86400 raises and breaks the condition.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-7d3e87c-float-zero-fallback",
+  "repo": "jsnyder/home_assistant",
+  "pr": 0,
+  "commit": "7d3e87ce85b409c45d352a1c529b04330e693c6b",
+  "base": "e70e4cadb94dc4d8d082e02ba8b3dd2c2acc8ec9",
+  "fixed_by": "d003e433a50dd35e1a78b75ecd34921ff120225c",
+  "library": "Home Assistant templates (states(), float filter)",
+  "misuse": "wrong default: states() returns 'unavailable'/'unknown' as strings and float(0) turns them into a real 0 reading",
+  "defects": [
+   {
+    "path": "packages/bathroom_fan_co2_control.yaml",
+    "start_line": 150,
+    "line": 151,
+    "url": "https://github.com/jsnyder/home_assistant/commit/d003e433a50dd35e1a78b75ecd34921ff120225c",
+    "title": "Unavailable CO2 sensor turns the fan off.",
+    "bug": "The off condition is states(co2) | float(0) < off_threshold; when the CO2 sensor is unavailable float(0) yields 0, 0 < 950 is true, and the fan turns off exactly when telemetry is missing.",
+    "difficulty": "easy",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ },
+ {
+  "id": "ha-4a23338-state-trigger-from-only",
+  "repo": "jsnyder/home_assistant",
+  "pr": 0,
+  "commit": "4a2333844e9501639e523262738f54f8dac7e03a",
+  "base": "4e63dc5e2c8e4d40984eb20f2a7717f8cfa7baf8",
+  "fixed_by": "a23777f232995e047777842ecebb63e2bef152d3",
+  "library": "Home Assistant (state trigger)",
+  "misuse": "framework semantics: a state trigger with only from: matches every transition out of that state, including to unknown/unavailable",
+  "defects": [
+   {
+    "path": "packages/dog_outing_tracking.yaml",
+    "start_line": 75,
+    "line": 79,
+    "url": "https://github.com/jsnyder/home_assistant/commit/a23777f232995e047777842ecebb63e2bef152d3",
+    "title": "Outing start trigger matches home -> unavailable.",
+    "bug": "The start trigger is from: \"home\" with no to:, so a tracker going home->unknown/unavailable (lost GPS) also starts an outing; it should be constrained to to: not_home.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "correctness"
+   }
+  ]
+ }
+]
