@@ -1082,33 +1082,6 @@ impl OpenAiClient {
         })
     }
 
-    /// #748: one `POST {base}/decisions` call (LiteLLM and OpenAI serve it)
-    /// with the given named questions; returns the response JSON for
-    /// `decision_evidence::parse_answers`. Opt-in via
-    /// `quorum calibrate --decision-model`; a failure is an error.
-    pub async fn decide(
-        &self,
-        model: &str,
-        input: &str,
-        questions: serde_json::Value,
-    ) -> anyhow::Result<serde_json::Value> {
-        let body = serde_json::json!({"model": model, "input": input, "questions": questions});
-        let url = format!("{}/decisions", self.base_url);
-        let resp = self
-            .send_with_retry(self.post_json(&url, body), "Decision API Error")
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let text = read_capped_error_body(resp).await;
-            return Err(http_error("Decision API Error", status, &text));
-        }
-        let json = read_json(resp).await?;
-        match error_in_ok_body("Decision API Error", status, &json) {
-            Some(e) => Err(e),
-            None => Ok(json),
-        }
-    }
-
     /// The single point where a request body becomes an outbound request.
     ///
     /// Every LLM path must cross this to reach the network, and redaction
@@ -3018,55 +2991,6 @@ mod tests {
         assert!(
             body.get("temperature").is_none(),
             "gpt-6 rejects temperature"
-        );
-    }
-
-    #[tokio::test]
-    async fn decide_posts_the_named_questions_and_returns_the_answers() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let answers = serde_json::json!({"answers": [{"name": "real", "type": "predicate", "probability": 0.73}]});
-        Mock::given(method("POST"))
-            .and(path("/decisions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(answers.clone()))
-            .mount(&server)
-            .await;
-        let client = build_test_client(&server.uri());
-        let questions =
-            serde_json::json!([{"name": "real", "type": "predicate", "instructions": "real?"}]);
-        let got = client
-            .decide("luna", "Finding: x", questions.clone())
-            .await
-            .unwrap();
-        assert_eq!(got, answers);
-        let reqs = server.received_requests().await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
-        assert_eq!(body["model"], "luna");
-        assert_eq!(body["input"], "Finding: x");
-        assert_eq!(body["questions"], questions);
-    }
-
-    #[tokio::test]
-    async fn decide_reports_the_status_and_provider_message() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(404).set_body_string("model gpt-x does not exist"))
-            .mount(&server)
-            .await;
-        let client = build_test_client(&server.uri());
-        let e = client
-            .decide("luna", "x", serde_json::json!([]))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("Decision API Error (404)") && e.contains("does not exist"),
-            "{e}"
         );
     }
 

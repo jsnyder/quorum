@@ -38,12 +38,20 @@ pub struct RealScoreModel {
     pub weights: BTreeMap<String, f64>,
     /// Disputed when P(real) is below this.
     pub threshold: f64,
-    /// Present when `calibrate --decision-model` fitted a stacker: the
-    /// decision model's probability is combined with P(real) and the
-    /// stacker's threshold decides instead of `threshold`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision: Option<crate::decision_evidence::DecisionStacker>,
+    /// `[real_score.decision]`, the decision-model stacker that releases
+    /// before the 2026-12-10 removal could fit (#748). Read only so a model
+    /// file that carries one still loads and the review can say it is
+    /// ignored ([`RETIRED_STACKER_NOTE`]); never written, so the next
+    /// `quorum calibrate` drops it from the file.
+    #[serde(default, rename = "decision", skip_serializing)]
+    pub retired_decision: Option<serde::de::IgnoredAny>,
 }
+
+/// Printed once per review whose model file still has `[real_score.decision]`,
+/// unless the calibrator is disabled.
+pub const RETIRED_STACKER_NOTE: &str = "note: calibrator_model.toml has a decision stacker \
+     ([real_score.decision]); the decision stacker was removed in this version and is ignored, \
+     findings are scored by P(real) alone. Run `quorum calibrate` to drop it from the model file.";
 
 /// What the score sees about a live finding.
 pub fn input_from_finding(f: &crate::finding::Finding, file_path: &str) -> Input {
@@ -222,7 +230,7 @@ pub fn train(entries: &[FeedbackEntry], now: &str) -> Option<RealScoreModel> {
         }
     }
     let mut model = RealScoreModel {
-        decision: None,
+        retired_decision: None,
         computed_at: now.to_string(),
         n_samples: rows.len(),
         n_false,
@@ -466,7 +474,7 @@ mod tests {
     #[test]
     fn model_round_trips_through_toml() {
         let m = RealScoreModel {
-            decision: None,
+            retired_decision: None,
             computed_at: "now".into(),
             n_samples: 1,
             n_false: 0,
@@ -476,5 +484,35 @@ mod tests {
         };
         let back: RealScoreModel = toml::from_str(&toml::to_string(&m).unwrap()).unwrap();
         assert_eq!(back, m);
+    }
+
+    /// The stacker was removed (#748, 2026-12-10). A model file that still
+    /// has one, in any of the shapes releases wrote (prompt v1 and v2), loads
+    /// with the same P(real), is marked so the review can say so, and is
+    /// written back without it.
+    #[test]
+    fn a_retired_stacker_section_loads_and_is_not_written_back() {
+        let base = "computed_at = \"now\"\nn_samples = 1\nn_false = 0\nintercept = 0.5\n\
+                    threshold = 0.3\n[weights]\n\"src=llm\" = 1.25\n";
+        let plain: RealScoreModel = toml::from_str(base).unwrap();
+        assert!(plain.retired_decision.is_none());
+        for stacker in [
+            "model = \"luna\"\nprompt_version = 2\nn_samples = 400\nw_real = 0.1\n\
+             w_dec_real = 0.9\nw_dec_act = 0.3\nintercept = 0.0\nthreshold = 0.4\n",
+            "model = \"luna\"\nn_samples = 400\nw_real = 0.1\nw_decision = 0.9\n\
+             intercept = 0.0\nthreshold = 0.4\n",
+        ] {
+            let text = format!("{base}[decision]\n{stacker}");
+            let m: RealScoreModel = toml::from_str(&text).unwrap();
+            assert!(m.retired_decision.is_some(), "not marked: {text}");
+            let input = Input {
+                model: Some("m".into()),
+                ..Input::default()
+            };
+            assert!((m.score(&input) - plain.score(&input)).abs() < 1e-12);
+            assert!((m.threshold - plain.threshold).abs() < 1e-12);
+            let written = toml::to_string(&m).unwrap();
+            assert!(!written.contains("decision"), "written back: {written}");
+        }
     }
 }

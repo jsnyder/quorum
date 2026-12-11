@@ -115,8 +115,9 @@ impl CalibratorModel {
     }
 
     /// Check the values that decide "disputed" are usable (#813): the
-    /// `real_score` threshold (and a stacker's) is finite and in [0, 1], and
-    /// every intercept and weight is finite. A threshold of 2.0 or NaN would
+    /// `real_score` threshold is finite and in [0, 1], and its intercept and
+    /// every weight are finite. A removed decision stacker
+    /// (`[real_score.decision]`, #748) is ignored, so it is not checked. A threshold of 2.0 or NaN would
     /// otherwise dispute every non-security finding without a word.
     ///
     /// # Errors
@@ -144,13 +145,6 @@ impl CalibratorModel {
         finite("real_score.intercept", rs.intercept)?;
         for (key, w) in &rs.weights {
             finite(&format!("real_score.weights.\"{key}\""), *w)?;
-        }
-        if let Some(d) = &rs.decision {
-            unit("real_score.decision.threshold", d.threshold)?;
-            finite("real_score.decision.intercept", d.intercept)?;
-            finite("real_score.decision.w_real", d.w_real)?;
-            finite("real_score.decision.w_dec_real", d.w_dec_real)?;
-            finite("real_score.decision.w_dec_act", d.w_dec_act)?;
         }
         Ok(())
     }
@@ -569,8 +563,9 @@ rust = 0.33
         assert_eq!(parsed.language_fp_rate.len(), 1);
     }
 
-    /// A minimal model with a `real_score` (and a stacker) whose fields are
-    /// the given TOML values, so bad numbers reach the real parse path.
+    /// A minimal model with a `real_score` (and a removed stacker, as older
+    /// releases wrote it) whose fields are the given TOML values, so bad
+    /// numbers reach the real parse path.
     fn real_score_toml(
         threshold: &str,
         intercept: &str,
@@ -656,8 +651,6 @@ threshold = {stacker_threshold}
                 "0.5",
                 "real_score.weights.\"src=llm\"",
             ),
-            ("0.5", "0.0", "1.0", "1.5", "real_score.decision.threshold"),
-            ("0.5", "0.0", "1.0", "nan", "real_score.decision.threshold"),
         ];
         for (t, i, w, st, field) in cases {
             let err = load_str(&real_score_toml(t, i, w, st)).unwrap_err();
@@ -666,28 +659,30 @@ threshold = {stacker_threshold}
             assert!(msg.contains("calibrator_model.toml"), "{msg}");
             assert!(msg.contains(field), "{field}: {msg}");
         }
+    }
+
+    /// #748: the stacker was removed and its section is ignored, so values
+    /// in it that #813 used to reject no longer block loading the model.
+    #[test]
+    fn a_removed_stacker_is_not_validated() {
+        for st in ["nan", "1.5"] {
+            let m = load_str(&real_score_toml("0.5", "0.25", "1.0", st))
+                .unwrap_or_else(|e| panic!("{st}: {e}"))
+                .unwrap();
+            assert!(m.real_score.unwrap().retired_decision.is_some());
+        }
         let ok = real_score_toml("0.5", "0.25", "1.0", "0.5");
-        for (from, to, field) in [
-            ("w_real = 1.0", "w_real = nan", "real_score.decision.w_real"),
-            (
-                "w_dec_real = 1.0",
-                "w_dec_real = inf",
-                "real_score.decision.w_dec_real",
-            ),
-            (
-                "w_dec_act = 1.0",
-                "w_dec_act = -inf",
-                "real_score.decision.w_dec_act",
-            ),
-            (
-                "intercept = 0.0\nthreshold",
-                "intercept = nan\nthreshold",
-                "real_score.decision.intercept",
-            ),
+        for (from, to) in [
+            ("w_real = 1.0", "w_real = nan"),
+            ("w_dec_real = 1.0", "w_dec_real = inf"),
+            ("w_dec_act = 1.0", "w_dec_act = -inf"),
+            ("intercept = 0.0\nthreshold", "intercept = nan\nthreshold"),
         ] {
             assert!(ok.contains(from), "{from}");
-            let msg = load_str(&ok.replacen(from, to, 1)).unwrap_err().to_string();
-            assert!(msg.contains(field), "{field}: {msg}");
+            let m = load_str(&ok.replacen(from, to, 1))
+                .unwrap_or_else(|e| panic!("{to}: {e}"))
+                .unwrap();
+            assert!(m.real_score.unwrap().retired_decision.is_some());
         }
     }
 }
