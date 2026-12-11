@@ -846,7 +846,9 @@ pub async fn review_file(
         None
     };
 
-    let mut hydration_text = String::new();
+    // What grounding may also accept a cited symbol from (#693: the axes
+    // route passes its own file context's).
+    let mut grounding_hydration: Option<crate::hydration::HydrationContext> = None;
 
     // Derive language string: from AST when available, from file extension otherwise.
     let lang_str = match &ast {
@@ -1009,11 +1011,7 @@ pub async fn review_file(
             enrichment_metrics = file_ctx.enrichment_metrics;
             context_telemetry = file_ctx.context_telemetry;
 
-            hydration_text = file_ctx
-                .hydration_context
-                .as_ref()
-                .map(render_hydration_for_grounding)
-                .unwrap_or_default();
+            grounding_hydration = file_ctx.hydration_context.clone();
 
             // #767: under --diff-file this prompt (--ensemble, --mode
             // plan|docs, a run without axes) gets the axes' diff view, so
@@ -1164,28 +1162,12 @@ pub async fn review_file(
         result
     };
 
-    // Grounding: verify LLM-cited symbols exist in source (skipped for prose reviews)
-    let merged = if pipeline_config.mode.is_prose() {
-        merged
-    } else {
-        let raw = std::env::var("QUORUM_DISABLE_AST_GROUNDING").ok();
-        let grounding_disabled = grounding::grounding_disabled_by(raw.as_deref());
-        let grounded =
-            grounding::apply_grounding(merged, source, grounding_disabled, &hydration_text);
-        let gc = grounding::count_grounding_outcomes(&grounded);
-        tracing::info!(
-            phase = "grounding",
-            verified = gc.verified,
-            verified_elsewhere = gc.verified_elsewhere,
-            symbol_not_found = gc.symbol_not_found,
-            line_out_of_range = gc.line_out_of_range,
-            not_checked = gc.not_checked,
-            "grounding pass complete"
-        );
-        grounded
-    };
-
-    let mut merged = merged;
+    let mut merged = ground_findings(
+        merged,
+        source,
+        grounding_hydration.as_ref(),
+        pipeline_config,
+    );
     if let Some(ref diff_ranges) = pipeline_config.diff_ranges {
         classify_findings_for_file(&mut merged, file_path, diff_ranges);
     }
@@ -1303,14 +1285,65 @@ pub fn calibrate_findings(
     }
 }
 
-/// [`calibrate_findings`] for findings whose confidence is already final
-/// (the integrator's fused value on the axes route, #693): the calibrator's
-/// decision scales it instead of `compute_confidence` recomputing it.
-pub fn calibrate_integrated_findings(
+/// Grounding for one file's model findings, the one place it runs (#693):
+/// checks that each LLM finding's cited lines exist in `source` and its
+/// backticked symbols appear near them (or in `hydration`, what the model
+/// was shown about callees, types and callers), and records the outcome in
+/// `grounding_status` / `grounding_confidence`. It annotates only: nothing
+/// is dropped or re-ranked here. Skipped for prose reviews, and a no-op
+/// under `QUORUM_DISABLE_AST_GROUNDING`.
+///
+/// Callers: the single-prompt review ([`review_file`]), the axes route
+/// after integration ([`finish_integrated_findings`]) and `--deep`.
+pub fn ground_findings(
     findings: Vec<Finding>,
+    source: &str,
+    hydration: Option<&crate::hydration::HydrationContext>,
+    pipeline_config: &PipelineConfig,
+) -> Vec<Finding> {
+    if pipeline_config.mode.is_prose() {
+        return findings;
+    }
+    let raw = std::env::var("QUORUM_DISABLE_AST_GROUNDING").ok();
+    let grounding_disabled = grounding::grounding_disabled_by(raw.as_deref());
+    let hydration_text = hydration
+        .map(render_hydration_for_grounding)
+        .unwrap_or_default();
+    let grounded =
+        grounding::apply_grounding(findings, source, grounding_disabled, &hydration_text);
+    let gc = grounding::count_grounding_outcomes(&grounded);
+    tracing::info!(
+        phase = "grounding",
+        verified = gc.verified,
+        verified_elsewhere = gc.verified_elsewhere,
+        symbol_not_found = gc.symbol_not_found,
+        line_out_of_range = gc.line_out_of_range,
+        not_checked = gc.not_checked,
+        "grounding pass complete"
+    );
+    grounded
+}
+
+/// The axes route's integrated findings, made equal to the single-prompt
+/// review's (#693): grounded against the file and the axes' hydration,
+/// stamped with `in_diff`, then calibrated. Same order as [`review_file`]:
+/// grounding first, so its outcome is there for everything downstream, and
+/// `in_diff` before calibration, which reads it.
+///
+/// Their confidence is already final (the integrator's fused value), so the
+/// calibrator's decision scales it instead of `compute_confidence`
+/// recomputing it. Returns the kept findings and the suppressed count.
+pub fn finish_integrated_findings(
+    findings: Vec<Finding>,
+    source: &str,
+    hydration: Option<&crate::hydration::HydrationContext>,
     pipeline_config: &PipelineConfig,
     file_str: &str,
 ) -> (Vec<Finding>, usize) {
+    let mut findings = ground_findings(findings, source, hydration, pipeline_config);
+    if let Some(ref diff_ranges) = pipeline_config.diff_ranges {
+        classify_findings_for_file(&mut findings, Path::new(file_str), diff_ranges);
+    }
     let (mut kept, suppressed) = calibrate_findings(findings, pipeline_config, file_str, None);
     for f in &mut kept {
         f.apply_calibration_to_confidence();

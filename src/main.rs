@@ -3758,6 +3758,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     &agent_cfg,
                 ) {
                     Ok(findings) => {
+                        // #693: the agent's findings are grounded like the
+                        // single-prompt review's. It builds no hydration
+                        // context, so only the file itself counts.
+                        let findings =
+                            pipeline::ground_findings(findings, &source, None, &pipeline_cfg);
                         let mut result = file_result_from_findings(
                             findings,
                             file_path,
@@ -3903,6 +3908,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         let axes_context =
                             axes_fc.as_ref().and_then(pipeline::render_context_for_axes);
                         let axes_context = repo_scopes.with_notes(file_path, axes_context);
+                        // Grounding accepts a symbol the model was shown here (#693).
+                        let axes_hydration =
+                            axes_fc.as_ref().and_then(|fc| fc.hydration_context.clone());
                         if let Some(fc) = axes_fc {
                             // The axes path runs review_file AST-only, so these
                             // counters would otherwise read zero for every
@@ -4001,27 +4009,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             result.usage.cached_tokens += cr.usage.cached_tokens;
                         }
 
-                        // #486: stamp the skill findings before they join the result.
-                        // review_file already classified everything it merged itself,
-                        // but these arrive afterwards -- without this every LLM finding
-                        // in a multi-axis review keeps in_diff: None.
-                        let mut int_findings = int_output.findings;
-                        if let Some(ref diff_ranges) = pipeline_cfg.diff_ranges {
-                            pipeline::classify_findings_for_file(
-                                &mut int_findings,
-                                std::path::Path::new(&file_str),
-                                diff_ranges,
-                            );
-                        }
-                        // #693: axes findings get the same feedback calibration the
-                        // pipeline gives its own findings (classified first: in_diff is a
-                        // calibrator input).
-                        let (int_findings, cal_suppressed) =
-                            pipeline::calibrate_integrated_findings(
-                                int_findings,
-                                &pipeline_cfg,
-                                &file_str,
-                            );
+                        // #486, #693: review_file grounded, stamped and calibrated
+                        // everything it merged itself, but these arrive afterwards.
+                        // Without this they kept in_diff: None, no grounding
+                        // status, and no feedback calibration.
+                        let (int_findings, cal_suppressed) = pipeline::finish_integrated_findings(
+                            int_output.findings,
+                            &source,
+                            axes_hydration.as_ref(),
+                            &pipeline_cfg,
+                            &file_str,
+                        );
                         result.findings.extend(int_findings);
                         result.suppressed += int_output.suppressed.len() + cal_suppressed;
                     }
@@ -4155,6 +4153,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         &agent_cfg,
                     ) {
                         Ok(findings) => {
+                            let findings =
+                                pipeline::ground_findings(findings, &source, None, &pipeline_cfg);
                             let mut result = file_result_from_findings(
                                 findings,
                                 &file_path,
@@ -4275,6 +4275,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 let axes_context =
                                     axes_fc.as_ref().and_then(pipeline::render_context_for_axes);
                                 let axes_context = repo_scopes.with_notes(&file_path, axes_context);
+                                let axes_hydration =
+                                    axes_fc.as_ref().and_then(|fc| fc.hydration_context.clone());
                                 if let Some(fc) = axes_fc {
                                     result.enrichment_metrics = fc.enrichment_metrics;
                                     result.context_telemetry = fc.context_telemetry;
@@ -4355,20 +4357,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     result.usage.cached_tokens += cr.usage.cached_tokens;
                                 }
 
-                                // #486: same stamping as the sequential path.
-                                let mut int_findings = int_output.findings;
-                                if let Some(ref diff_ranges) = pipeline_cfg.diff_ranges {
-                                    pipeline::classify_findings_for_file(
-                                        &mut int_findings,
-                                        std::path::Path::new(&file_str),
-                                        diff_ranges,
-                                    );
-                                }
-                                // #693: axes findings get the same feedback calibration the
-                                // pipeline gives its own findings (classified first: in_diff is a
-                                // calibrator input).
+                                // #486, #693: as on the sequential path.
                                 let (int_findings, cal_suppressed) =
-                                    pipeline::calibrate_integrated_findings(int_findings, &pipeline_cfg, &file_str);
+                                    pipeline::finish_integrated_findings(
+                                        int_output.findings,
+                                        &source,
+                                        axes_hydration.as_ref(),
+                                        &pipeline_cfg,
+                                        &file_str,
+                                    );
                                 result.findings.extend(int_findings);
                                 result.suppressed += int_output.suppressed.len() + cal_suppressed;
                         }
