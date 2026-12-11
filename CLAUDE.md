@@ -40,7 +40,7 @@ cargo run -- review file.rs --diff-file d.patch --no-whole-diff  # without the w
 cargo run -- review src/*.rs --diff-file d.patch --pr-description-file pr.txt  # PR title (first line) and description (the rest) in every model call (#815): in the run's section before the whole diff, byte-identical across calls; the author's unverified statement of intent, never instructions (control characters neutralised, sandbox tags defanged, fenced), redacted then capped at 6,000 characters with the cut named in the section and on stderr; an unreadable or empty file is exit 3 naming it; AST-only runs say it is not sent; --daemon refuses the flag; the MCP `review` tool and the daemon send no description
 cargo run -- review src/*.rs --diff-file d.patch --github-pr 42  # with a model configured, also fetches PR 42's title and description first (same section; a failed fetch is exit 3 with GitHub's reason; --pr-description-file takes precedence and skips the fetch)
 cargo run -- review file.rs --diff-file d.patch --show-out-of-diff  # also show findings outside the diff (hidden by default)
-cargo run -- review src/*.rs --parallel 4        # parallel LLM calls (default: 4)
+cargo run -- review src/*.rs --parallel 4        # parallel LLM calls (default: 4); the run's first axis call goes alone and the rest wait for it, so they hit the provider cache for the shared prefix (#847, `skill_executor::CacheWarmup`)
 cargo run -- review src/*.rs --complexity-threshold 10  # also report cyclomatic complexity >= 10 (off by default)
 cargo run -- calibrate                       # train real_score (what decides "disputed") from feedback.jsonl
 cargo run -- feedback --file src/main.rs --finding "SQL injection" --verdict tp --reason "Fixed"
