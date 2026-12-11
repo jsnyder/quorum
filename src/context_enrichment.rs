@@ -386,7 +386,7 @@ fn home_assistant_constructs(source: &str) -> Vec<String> {
         });
     let mut found: Vec<(usize, String)> = Vec::new();
     for (re, label) in PATTERNS.iter() {
-        if let Some(c) = re.captures(source) {
+        for c in re.captures_iter(source) {
             let at = c.get(0).map_or(0, |m| m.start());
             let name = c.get(1).map_or(String::new(), |m| m.as_str().to_owned());
             found.push((at, label.replace("{}", &name)));
@@ -398,15 +398,10 @@ fn home_assistant_constructs(source: &str) -> Vec<String> {
         static PLATFORM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(r"(?m)^[ \t-]*platform:[ \t]*([a-z_]+)").expect("static pattern")
         });
-        if let Some(c) = PLATFORM
-            .captures_iter(&source[trigger_at..])
-            .next()
-            .and_then(|c| {
-                c.get(1)
-                    .map(|m| (trigger_at + m.start(), m.as_str().to_owned()))
-            })
-        {
-            found.push((c.0, format!("{} trigger", c.1)));
+        for c in PLATFORM.captures_iter(&source[trigger_at..]) {
+            if let Some(m) = c.get(1) {
+                found.push((trigger_at + m.start(), format!("{} trigger", m.as_str())));
+            }
         }
     }
     found.sort_by_key(|(at, _)| *at);
@@ -609,18 +604,21 @@ fn plan_search(
     policy: &crate::enrichment_policy::EnrichmentPolicy,
 ) -> SearchPlan {
     let mut plan = SearchPlan::default();
-    let mut considered: Vec<&str> = Vec::new();
+    // Names already hinted. A dependency the policy leaves out is not in it,
+    // so a detected framework of the same name is still searched: the
+    // framework bypasses the policy.
+    let mut included: Vec<&str> = Vec::new();
     let mut versions: Vec<Option<String>> = Vec::new();
     for dep in import_matched_deps(deps, imports) {
         if plan.hints.len() >= MAX_LIBRARY_HINTS {
             break;
         }
-        considered.push(&dep.name);
         let budget = policy.token_budget_for(&dep.name, &dep.language, imports);
         if budget == 0 {
             plan.skipped_popular += 1;
             continue;
         }
+        included.push(&dep.name);
         plan.hints.push(dep.name.clone());
         plan.labels.push(dep.name.clone());
         plan.budget += budget;
@@ -641,10 +639,10 @@ fn plan_search(
         if plan.hints.len() >= MAX_LIBRARY_HINTS {
             break;
         }
-        if considered.contains(&fw.as_str()) {
+        if included.contains(&fw.as_str()) {
             continue;
         }
-        considered.push(fw);
+        included.push(fw);
         let (hint, label) = match fw.as_str() {
             "home-assistant" => (
                 HOME_ASSISTANT_LIBRARY_ID.to_owned(),
@@ -1497,6 +1495,35 @@ primary = "Review it."
     }
 
     #[tokio::test]
+    async fn a_detected_framework_is_searched_when_the_policy_skips_its_dependency() {
+        let server = stub_answering(200, search_answer(&[(1, "EXPRESS-DOC")])).await;
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"dependencies": {"express": "^4.18.0"}}"#,
+        )
+        .unwrap();
+        // express is on the mainstream skip-list, so the dependency gets no
+        // budget; as a detected framework it bypasses that policy.
+        let result = enrich_for_review_in_project(
+            project.path(),
+            &["Router: import { Router } from 'express'".to_string()],
+            &["express".to_string()],
+            "javascript",
+            "",
+            &builtin_questions(&["security"]),
+            stub_fetcher(&server),
+            None,
+        )
+        .await;
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1, "the framework is searched");
+        assert_eq!(params(&sent[0], "library"), ["express"]);
+        assert_eq!(result.metrics.skipped_popular, 1);
+        assert!(result.docs.contains_key("security"));
+    }
+
+    #[tokio::test]
     async fn a_404_no_documentation_found_is_no_docs_and_no_error() {
         let server = stub_answering(
             404,
@@ -1568,6 +1595,21 @@ primary = "Review it."
             question_symbols(&["PgPool".into()], &ha, automation),
             ["PgPool"],
             "import-derived symbols win"
+        );
+    }
+
+    #[test]
+    fn every_distinct_home_assistant_trigger_is_named_in_order() {
+        let ha = ["home-assistant".to_string()];
+        let platforms = "automation:\n  - trigger:\n      - platform: state\n        entity_id: binary_sensor.door\n      - platform: time\n        at: '07:00'\n      - platform: state\n        entity_id: binary_sensor.window\n";
+        assert_eq!(
+            question_symbols(&[], &ha, platforms),
+            ["state trigger", "time trigger"]
+        );
+        let triggers = "automation:\n  - triggers:\n      - trigger: state\n        entity_id: binary_sensor.door\n      - trigger: time\n        at: '07:00'\n";
+        assert_eq!(
+            question_symbols(&[], &ha, triggers),
+            ["state trigger", "time trigger"]
         );
     }
 

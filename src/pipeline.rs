@@ -1572,16 +1572,21 @@ pub async fn build_file_context(
         // Any other failed search is said once, where the user can see it,
         // and the file is reviewed without that question's docs.
         for (key, err) in &result.errors {
-            if let crate::context_enrichment::SearchError::Failed(msg) = err {
-                let asked_by = if key.is_empty() {
-                    String::new()
-                } else {
-                    format!(" for the {key} axis")
-                };
-                eprintln!(
-                    "Note: Context7 search{asked_by} failed for {}: {msg}. Reviewing without those docs (--skip-context7 turns enrichment off).",
-                    quorum::redact::for_log(&file_str, 512)
-                );
+            match err {
+                crate::context_enrichment::SearchError::Failed(msg) => {
+                    let asked_by = if key.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" for the {key} axis")
+                    };
+                    eprintln!(
+                        "Note: Context7 search{asked_by} failed for {}: {msg}. Reviewing without those docs (--skip-context7 turns enrichment off).",
+                        quorum::redact::for_log(&file_str, 512)
+                    );
+                }
+                // No key is the documented default for an optional input:
+                // the review goes on without docs, and says so once.
+                crate::context_enrichment::SearchError::NoApiKey => announce_no_context7_key(),
             }
         }
         let mut docs = result.docs;
@@ -1701,6 +1706,18 @@ pub async fn build_file_context(
         enrichment_metrics,
         context_telemetry,
     })
+}
+
+/// Say on stderr, once per process (one run for the CLI), that library docs
+/// were wanted but there is no Context7 key (#843). Once, not per file or
+/// axis: it is one fact about the run.
+fn announce_no_context7_key() {
+    static ANNOUNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!(
+            "Note: Context7: no API key; reviewing without library docs. Set CONTEXT7_API_KEY or ~/.context7_key, or pass --skip-context7."
+        );
+    }
 }
 
 /// Whose questions Context7 is asked for a file (#843).
