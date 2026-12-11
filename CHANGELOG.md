@@ -2,13 +2,47 @@
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-10
+
+**Every review call under `--diff-file` now sees the PR's whole diff** (#806), not only the file it is reviewing. This is the recall gain the #763 spike measured and v0.37.0 did not ship. It costs more input tokens; `--no-whole-diff` turns it off. The release also continues v0.37.0's hardening: several more silent degradations now exit 3 with the reason. **Read "Behaviour changes" before upgrading scripts or CI.**
+
+### Added
+
+- **Whole-PR-diff context** (#806, #800). Under `--diff-file`, every model call (the axes, single-prompt and `--ensemble`, and `--deep`) gets the PR's whole diff as one `<whole_diff>` reference section at the top of the system message. It is built once per run from each changed file redacted whole, and it is byte-identical across calls, so the provider's prompt cache serves it after the first call. Source files come first, then other files, then tests, fixtures, snapshots, lockfiles and generated files, capped at 40,000 bytes. Omitted files are listed in the section and on stderr with the reason: deleted in this change, kept from the model by `.quorum/review.toml`, cut, over the cap, not on disk, or over 2 MiB. The section includes the file under review, so its own hunks appear twice. On eval/real (gpt-6.1-terra, no proxy cache) it found 22 of 39 against 15 with `--no-whole-diff`, and 11 of 23 cross-file cases against 6. Input tokens went from 3.48M to 8.02M, 55% of it served from cache, so uncached input roughly doubles; median call latency is unchanged. **`--no-whole-diff`** opts out. Not sent: to the judge (cost), on `--daemon` (a note on stderr says so), for a one-file diff, or for `review --github-pr N` without `--diff-file`. A git root that cannot be resolved exits 3 and names `--no-whole-diff`; a run spanning repositories is announced on stderr.
+- **The bundled Go rules run on `.go` files** (#828, #694). All 18 were unreachable because `.go` mapped to no language, so a Go file got `AST-only: 0 finding(s)` and exit 0.
+- **Axes and `--deep` findings are grounded like single-prompt findings** (#839, #693). Each LLM finding now carries `grounding_status` and `grounding_confidence`, and human output adds a `[grounding: N]` line. Annotation only: nothing is dropped or re-scored. `--deep` is grounded against the file alone, since it builds no hydration context.
+
 ### Behaviour changes
 
+- **The bundled rules are compiled into the binary** (#821, #604). Before, the 88 bundled rules were read at run time from the build checkout, so a downloaded or copied binary, which since #731 means every release binary, had none and said nothing. Release binaries now report rule findings. A rule edit in a checkout no longer changes an installed binary until it is rebuilt. Project and user rules still load from disk, unchanged.
+- **A rule and an axis that flag the same defect post one finding, not two** (#840, #829). An axis finding whose lines lie within a rule finding's, and which the integrator judges the same defect, is folded into the rule finding: the rule's id, title and lines are kept, severity is the higher of the two, confidence is combined, and the description gains an "Also flagged by:" trailer. The fold runs after suppression, so a suppression naming either finding behaves as before, and a rule finding outside the diff is never folded into. Feedback on the merged finding is attributed to both the rule and the axis.
+- **An unparseable `.quorum/suppress.toml` exits 3** (#837, #803), naming the file and the parse error, before any review or model call. So does an unknown key in a suppression rule (in `suppress.toml` or a `review.toml` `[[suppress]]`, e.g. `fiel = "x"`) or an unknown top-level table in `suppress.toml` (e.g. `[[suppression]]`). Before, a broken file warned and the review ran with none of its rules, and a misspelt key was ignored, so findings meant to be hidden were shown.
+- **More failed model calls exit 3** (#823; #809, #810, #811), with the failure kind, the provider's message on stderr once, and the file in `_meta.incomplete.files_failed`:
+  - single-prompt and `--ensemble`: a failed or unparseable model call used to print a warning and could exit 0; completed findings are still kept;
+  - `--deep`: the fallback to a standard review (a second paid call) is removed; the file is marked failed;
+  - `--github-pr`: any failed step of posting exits 3, after the review output is written;
+  - the daemon's `POST /review` answers 502 with the reason instead of a 200 with fewer findings, and the MCP `review` tool returns an error;
+  - the summary line says "with all model calls failed" instead of "AST-only" when every model call failed.
+- **An invalid rule metadata value fails to load** (#825, #820), naming the file and the value (`unknown variant ...`), and the run exits 3. Before, a value such as `judge: suppress_if_matched` was silently replaced by the default. This applies to bundled, project and user rules; the one bundled rule affected, `rust/unwrap-after-infallible`, now says `judge: skip`, the value it was already getting. Unknown metadata keys in project and user rules are still ignored.
+- **A calibrator model file with an out-of-range threshold or a non-finite weight fails to load** (#824, #813). Thresholds must be finite and within [0, 1], and the intercept and every weight finite; otherwise the review exits 3 naming the file and the field, as a damaged file has since #757. Before, a threshold such as `2.0` or `NaN` loaded and disputed every non-security finding.
+- **`review --daemon` applies project suppressions** (#804, #793): `.quorum/suppress.toml` and `review.toml` `[[suppress]]` rules, as the CLI path does, with "N suppressed" on stderr. An invalid `review.toml` now exits 3 on `--daemon` as well.
+- **`review --provenance` is removed** (#808, #797). It was parsed and read by nothing; passing it is now a usage error (exit 2). `feedback --provenance` is a different flag and is unchanged.
 - **A failed `--judge` call exits 3** (#801). It is named with its failure kind (`file: judge/<model> (provider_budget)`, ...) in `_meta.incomplete.judge_failed` and the PR review, and on stderr with the provider's message. So is a judge answer that will not parse (`empty`, `not_json`, `wrong_schema`, with a redacted excerpt on stderr) or that leaves requested findings without a verdict (`incomplete`). Before, both were a hidden `tracing::warn!` and the run could exit 0. The findings it was to rule on keep their pre-judge disposition: shown for a `judge: optional` rule, withheld for a `judge: required` one.
 
 ### Removed
 
 - **The decision-model stacker** (#748, maintainer decision 2026-12-10). `quorum calibrate --decision-model`, the review-time `POST {base}/decisions` call per non-security finding, `src/decision_evidence.rs` (prompt v2), the `decision_p` / `decision_act` trace fields, and the refusal and "refit" paths are gone; P(real) (`real_score`) alone decides "disputed", with its threshold, security never disputed and the shadow logistic unchanged. A live comparison on #748 found no extra false positives removed at the operating point, for one paid call per finding whose usage was not counted and whose failure failed the review. The LLM client is provider-agnostic again. **Existing model files keep working:** a `calibrator_model.toml` with `[real_score.decision]` loads, is scored by P(real) alone, and the review prints one note per run; the next `quorum calibrate` writes the file without the section. `--decision-model` is now an unknown argument. #812 (decision usage uncounted) is obsolete with this removal.
+
+### Fixed
+
+- **CI review reviews the commit it checked out** (#805). The workflow now checks out the PR head and builds the diff with `git diff base...head`, instead of the merge commit with main and `gh pr diff` (which returns the PR's diff at call time, so a push during the run made it disagree with the files and, since #767, exit 3). A review that stops before writing findings now fails the analyze job with quorum's reason; before, `|| true` passed it and the report job failed parsing an empty file.
+
+### Not fixed in this release
+
+- #838: `--deep` findings are not calibrated.
+- The judge does not get the whole-diff section, and `--daemon` does not send it (#806).
+- Unknown metadata keys in project and user rules are still ignored (#825).
+- `quorum calibrate` does not validate a model before writing it (#824).
 
 ## [0.37.0] - 2026-12-10
 
