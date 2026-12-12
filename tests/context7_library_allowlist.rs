@@ -54,7 +54,9 @@ fn only_sections_from_the_requested_libraries_reach_the_prompt() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let context7 = rt.block_on(async {
         let server = wiremock::MockServer::start().await;
+        // Only searches get the answer, so `searches` below counts searches.
         wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path_regex(r"/v3/search$"))
             .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(answer))
             .mount(&server)
             .await;
@@ -76,7 +78,11 @@ fn only_sections_from_the_requested_libraries_reach_the_prompt() {
         matches!(out.status.code(), Some(0..=2)),
         "review failed: {stderr}"
     );
-    let searches = rt.block_on(async { context7.received_requests().await.unwrap().len() });
+    let requests = rt.block_on(async { context7.received_requests().await.unwrap() });
+    let searches = requests
+        .iter()
+        .filter(|r| r.url.path().ends_with("/v3/search"))
+        .count();
     assert!(searches > 0, "no Context7 search was sent: {stderr}");
     assert!(!sent.is_empty(), "no model request was sent: {stderr}");
 
