@@ -51,7 +51,7 @@ impl std::error::Error for FutureSchemaVersion {}
 /// nothing could compare an on-disk version against "what this build knows".
 /// `run_migrations` needs exactly that comparison to reject a database written
 /// by a newer binary, so the constant is now real.
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 
 /// Open (or create) the quorum SQLite database and run any pending
 /// migrations. Returns a shared connection handle ready for use.
@@ -258,6 +258,9 @@ fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
     if version < 7 {
         migrate_v6_to_v7(conn).context("schema migration v6 -> v7 failed")?;
     }
+    if version < 8 {
+        migrate_v7_to_v8(conn).context("schema migration v7 -> v8 failed")?;
+    }
 
     Ok(())
 }
@@ -444,6 +447,19 @@ fn migrate_v6_to_v7(conn: &Connection) -> anyhow::Result<()> {
         )?;
     }
     tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v8 (#864): `telemetry.context7_sections_off_library`, Context7 answer
+/// sections dropped because they came from a library the file did not ask
+/// for.
+fn migrate_v7_to_v8(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE telemetry ADD COLUMN context7_sections_off_library INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    tx.pragma_update(None, "user_version", 8)?;
     tx.commit()?;
     Ok(())
 }

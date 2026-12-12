@@ -39,6 +39,7 @@ pub const TELEMETRY_CONSUMED_FIELDS: &[&str] = &[
     "context7_resolve_failed",
     "context7_query_failed",
     "context7_skipped_popular",
+    "context7_sections_off_library",
     "fp_kind_utilization_rate", // Feedback Health: "FP kinds tagged"
     // Judge block, emitted when the judge ran at all.
     "judge_calls",
@@ -72,6 +73,7 @@ pub struct TelemetryCounters {
     pub context7_resolve_failed: u64,
     pub context7_query_failed: u64,
     pub context7_skipped_popular: u64,
+    pub context7_sections_off_library: u64,
     pub judge_calls: u64,
     pub judge_approved: u64,
     pub judge_rejected: u64,
@@ -93,6 +95,7 @@ impl TelemetryCounters {
             | self.context7_resolve_failed
             | self.context7_query_failed
             | self.context7_skipped_popular
+            | self.context7_sections_off_library
             != 0
     }
 
@@ -113,6 +116,7 @@ impl TelemetryCounters {
             c.context7_resolve_failed += u64::from(e.context7_resolve_failed);
             c.context7_query_failed += u64::from(e.context7_query_failed);
             c.context7_skipped_popular += u64::from(e.context7_skipped_popular);
+            c.context7_sections_off_library += u64::from(e.context7_sections_off_library);
             c.judge_calls += u64::from(e.judge_calls);
             c.judge_approved += u64::from(e.judge_approved);
             c.judge_rejected += u64::from(e.judge_rejected);
@@ -649,6 +653,12 @@ fn format_counter_blocks(c: &TelemetryCounters, style: &Style) -> String {
             "  Skipped (popular): {}\n",
             c.context7_skipped_popular,
         ));
+        if c.context7_sections_off_library > 0 {
+            out.push_str(&format!(
+                "  Sections from other libraries dropped: {}\n",
+                c.context7_sections_off_library,
+            ));
+        }
     }
 
     if c.any_judge() {
@@ -1023,6 +1033,10 @@ pub fn format_compact(report: &StatsReport) -> String {
         ("context7_resolve_failed", c.context7_resolve_failed),
         ("context7_query_failed", c.context7_query_failed),
         ("context7_skipped_popular", c.context7_skipped_popular),
+        (
+            "context7_sections_off_library",
+            c.context7_sections_off_library,
+        ),
         ("judge_calls", c.judge_calls),
         ("judge_approved", c.judge_approved),
         ("judge_rejected", c.judge_rejected),
@@ -1699,6 +1713,7 @@ mod tests {
             judge_skipped: 0,
             judge_cache_hits: 0,
             judge_latency_ms: 0,
+            context7_sections_off_library: 0,
         }
     }
 
@@ -2050,6 +2065,7 @@ mod tests {
             judge_skipped: 1,
             judge_cache_hits: 1,
             judge_latency_ms: 1,
+            context7_sections_off_library: 1,
         };
 
         let value = serde_json::to_value(&entry).expect("TelemetryEntry serializes");
