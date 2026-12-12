@@ -113,6 +113,21 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
 
     let db_path = quorum_home.join("quorum.db");
 
+    // Two processes opening an old database at once both read its version
+    // and both migrate; the second fails (a duplicate column), and the
+    // recovery below would then move a healthy database aside (#868 review).
+    // Opening and migrating hold this lock, so the second opener reads the
+    // migrated version. Released when `_migration_lock` drops.
+    let _migration_lock = {
+        use fs2::FileExt;
+        let path = crate::file_util::sidecar_lock_path(&db_path);
+        let f = std::fs::File::create(&path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+        f.lock_exclusive()
+            .with_context(|| format!("failed to lock {}", path.display()))?;
+        f
+    };
+
     let conn = match open_and_migrate(&db_path) {
         Ok(conn) => conn,
         // #551: a future schema version is NOT corruption. Falling through to
@@ -1440,6 +1455,29 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    /// #868 review: two processes opening a v7 database at once both read
+    /// version 7 and both ran the v8 `ALTER`; the second failed on the
+    /// duplicate column, and a failed migration is treated as corruption
+    /// (the database is moved to `quorum.db.corrupt`). Opening and migrating
+    /// waits for `quorum.db.lock`, so the second opener sees version 8.
+    #[test]
+    fn initialize_waits_for_another_process_holding_the_migration_lock() {
+        use fs2::FileExt;
+        let dir = TempDir::new().unwrap();
+        let lock_path = crate::file_util::sidecar_lock_path(&dir.path().join("quorum.db"));
+        let lock_file = std::fs::File::create(&lock_path).unwrap();
+        lock_file.lock_exclusive().unwrap();
+        let home = dir.path().to_path_buf();
+        let opener = std::thread::spawn(move || initialize(&home).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !opener.is_finished(),
+            "initialize opened the database while another process held the migration lock"
+        );
+        FileExt::unlock(&lock_file).unwrap();
+        opener.join().unwrap().unwrap();
     }
 
     /// A database stamped v6 by the intermediate #620 build lacks `model`;

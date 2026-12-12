@@ -106,10 +106,8 @@ fn only_sections_from_the_requested_libraries_reach_the_prompt() {
     let stats = support::quorum(home.path()).arg("stats").output().unwrap();
     let text = String::from_utf8_lossy(&stats.stdout);
     assert!(
-        text.contains(&format!(
-            "Sections from other libraries dropped: {}",
-            3 * searches
-        )),
+        text.lines().any(|l| l.trim()
+            == format!("Sections from other libraries dropped: {}", 3 * searches)),
         "the dropped sections are not in `quorum stats`:\n{text}"
     );
 }
