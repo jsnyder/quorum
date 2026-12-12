@@ -46,6 +46,10 @@ pub struct TelemetryEntry {
     pub judge_cache_hits: u32,
     #[serde(default)]
     pub judge_latency_ms: u64,
+    /// #864: Context7 answer sections dropped because they came from a
+    /// library the file did not ask for.
+    #[serde(default)]
+    pub context7_sections_off_library: u32,
 }
 
 /// Structured per-line parse failure surfaced by `load_all_with_stats`.
@@ -105,6 +109,7 @@ struct RawTelemetryRow {
     judge_skipped: i64,
     judge_cache_hits: i64,
     judge_latency_ms: i64,
+    context7_sections_off_library: i64,
 }
 
 impl RawTelemetryRow {
@@ -149,6 +154,7 @@ impl RawTelemetryRow {
             judge_skipped: self.judge_skipped as u32,
             judge_cache_hits: self.judge_cache_hits as u32,
             judge_latency_ms: self.judge_latency_ms as u64,
+            context7_sections_off_library: self.context7_sections_off_library as u32,
         };
         Ok(entry)
     }
@@ -419,7 +425,8 @@ impl TelemetryStore {
                 fp_kind_utilization_rate,
                 judge_calls, judge_approved, judge_rejected,
                 judge_uncertain, judge_skipped, judge_cache_hits,
-                judge_latency_ms
+                judge_latency_ms,
+                context7_sections_off_library
             ) VALUES (
                 ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8,
@@ -428,7 +435,8 @@ impl TelemetryStore {
                 ?13,
                 ?14, ?15, ?16,
                 ?17, ?18, ?19,
-                ?20
+                ?20,
+                ?21
             )",
             params![
                 ts,
@@ -451,6 +459,7 @@ impl TelemetryStore {
                 i64::from(entry.judge_skipped),
                 i64::from(entry.judge_cache_hits),
                 entry.judge_latency_ms as i64,
+                i64::from(entry.context7_sections_off_library),
             ],
         )?;
 
@@ -492,7 +501,8 @@ impl TelemetryStore {
                 fp_kind_utilization_rate,
                 judge_calls, judge_approved, judge_rejected,
                 judge_uncertain, judge_skipped, judge_cache_hits,
-                judge_latency_ms
+                judge_latency_ms,
+                context7_sections_off_library
             FROM telemetry
             ORDER BY ts ASC",
         )?;
@@ -520,6 +530,7 @@ impl TelemetryStore {
                     judge_skipped: row.get(17)?,
                     judge_cache_hits: row.get(18)?,
                     judge_latency_ms: row.get(19)?,
+                    context7_sections_off_library: row.get(20)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -549,7 +560,8 @@ impl TelemetryStore {
                 fp_kind_utilization_rate,
                 judge_calls, judge_approved, judge_rejected,
                 judge_uncertain, judge_skipped, judge_cache_hits,
-                judge_latency_ms
+                judge_latency_ms,
+                context7_sections_off_library
             FROM telemetry
             WHERE ts >= ?1
             ORDER BY ts ASC",
@@ -578,6 +590,7 @@ impl TelemetryStore {
                     judge_skipped: row.get(17)?,
                     judge_cache_hits: row.get(18)?,
                     judge_latency_ms: row.get(19)?,
+                    context7_sections_off_library: row.get(20)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -620,6 +633,7 @@ mod tests {
             judge_skipped: 0,
             judge_cache_hits: 0,
             judge_latency_ms: 0,
+            context7_sections_off_library: 0,
         }
     }
 
@@ -1012,6 +1026,7 @@ mod tests {
             judge_skipped: 0,
             judge_cache_hits: 0,
             judge_latency_ms: 0,
+            context7_sections_off_library: 0,
         }
     }
 
@@ -1060,6 +1075,7 @@ mod tests {
             judge_skipped: 3,
             judge_cache_hits: 5,
             judge_latency_ms: 850,
+            context7_sections_off_library: 6,
         };
 
         store.record(&entry).unwrap();
@@ -1091,6 +1107,10 @@ mod tests {
         assert_eq!(got.judge_skipped, entry.judge_skipped);
         assert_eq!(got.judge_cache_hits, entry.judge_cache_hits);
         assert_eq!(got.judge_latency_ms, entry.judge_latency_ms);
+        assert_eq!(
+            got.context7_sections_off_library,
+            entry.context7_sections_off_library
+        );
     }
 
     #[test]

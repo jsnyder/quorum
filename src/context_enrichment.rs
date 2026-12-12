@@ -54,6 +54,19 @@ pub fn context7_base_url_from_env() -> anyhow::Result<String> {
 /// the docs site).
 const HOME_ASSISTANT_LIBRARY_ID: &str = "/home-assistant/home-assistant.io";
 
+/// The Context7 libraries a detected framework's documentation may come
+/// from: its own docs, under every id Context7 indexes them. `library` is a
+/// hint, not a filter, so an answer also carries sections from other
+/// libraries (#864: integration-developer docs and ESPHome for a Home
+/// Assistant search). Empty for a framework with no list.
+fn framework_libraries(framework: &str) -> &'static [&'static str] {
+    match framework {
+        "home-assistant" => &[HOME_ASSISTANT_LIBRARY_ID, "/websites/home-assistant_io"],
+        "esphome" => &["/esphome/esphome.io", "/websites/esphome_io"],
+        _ => &[],
+    }
+}
+
 /// The API takes at most four `library` hints.
 const MAX_LIBRARY_HINTS: usize = 4;
 
@@ -118,6 +131,9 @@ pub struct EnrichmentMetrics {
     pub searches_failed: u32,
     /// Import-matched dependencies the policy left out.
     pub skipped_popular: u32,
+    /// Answer sections dropped because they came from a library the file
+    /// did not ask for (#864).
+    pub sections_off_library: u32,
 }
 
 /// A question to ask for one file: `key` names who asks (a skill name, or
@@ -490,13 +506,31 @@ const CHARS_PER_TOKEN: usize = 4;
 /// `budget_tokens`. The API has no `tokens` parameter, so the budget is
 /// enforced here: sections are kept whole, in rank order, when they fit; a
 /// section that does not fit is skipped (a later, shorter one may still
-/// fit), and the text ends with a line naming how many were cut. `Ok(None)`
-/// when no section fits or the answer has none. The answer is untrusted:
-/// missing or mistyped fields are skipped, never trusted for size.
-pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<Option<String>> {
+/// fit), and the text ends with a line naming how many were cut. With
+/// `allowed`, a section whose `libraryId` is not in it is dropped before the
+/// budget (#864); the second value counts them. The text is `None` when no
+/// section fits or the answer has none. The answer is untrusted: missing or
+/// mistyped fields are skipped, never trusted for size.
+pub fn render_search_answer(
+    body: &str,
+    budget_tokens: usize,
+    allowed: Option<&[&str]>,
+) -> anyhow::Result<(Option<String>, u32)> {
     let json: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| anyhow::anyhow!("Context7 answer is not JSON: {e}"))?;
     let mut sections: Vec<DocSection> = Vec::new();
+    let mut off_library: u32 = 0;
+    let mut from_allowed = |s: &serde_json::Value| {
+        let ok = allowed.is_none_or(|ids| {
+            s.get("libraryId")
+                .and_then(|id| id.as_str())
+                .is_some_and(|id| ids.contains(&id))
+        });
+        if !ok {
+            off_library += 1;
+        }
+        ok
+    };
     let str_of = |v: &serde_json::Value, k: &str| -> String {
         v.get(k)
             .and_then(|s| s.as_str())
@@ -514,7 +548,7 @@ pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<
             .map(|c| str_of(c, "code"))
             .filter(|c| !c.is_empty())
             .collect();
-        if code.is_empty() {
+        if code.is_empty() || !from_allowed(s) {
             continue;
         }
         let mut text = format!(
@@ -535,7 +569,7 @@ pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<
     }
     for s in json["infoSnippets"].as_array().into_iter().flatten() {
         let content = str_of(s, "content");
-        if content.is_empty() {
+        if content.is_empty() || !from_allowed(s) {
             continue;
         }
         let title = Some(str_of(s, "breadcrumb"))
@@ -565,7 +599,7 @@ pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<
         kept += 1;
     }
     if kept == 0 {
-        return Ok(None);
+        return Ok((None, off_library));
     }
     if kept < total {
         out.push_str(&format!(
@@ -573,7 +607,7 @@ pub fn render_search_answer(body: &str, budget_tokens: usize) -> anyhow::Result<
             total - kept
         ));
     }
-    Ok(Some(out))
+    Ok((Some(out), off_library))
 }
 
 /// What one file's searches ask about: the library hints, how the question
@@ -587,6 +621,11 @@ struct SearchPlan {
     version: Option<String>,
     budget: usize,
     skipped_popular: u32,
+    /// The libraries an answer's sections may come from, when every hint
+    /// has a list ([`framework_libraries`]). `None` with a dependency hint:
+    /// it is sent as a name, and no answer says which library Context7
+    /// resolved it to, so there is no id to hold its sections to.
+    allowed: Option<Vec<&'static str>>,
 }
 
 /// Import-matched dependencies, in import order, deduplicated.
@@ -635,6 +674,8 @@ fn plan_search(
     // imported under, so a dependency is not hinted twice.
     let mut included: Vec<&str> = Vec::new();
     let mut versions: Vec<Option<String>> = Vec::new();
+    let mut allowed: Vec<&'static str> = Vec::new();
+    let mut every_hint_listed = true;
     // Detected frameworks claim hints first (they bypass the policy and
     // are what the HA bail protects); dependencies fill the rest.
     for fw in curated_frameworks {
@@ -656,6 +697,9 @@ fn plan_search(
         plan.hints.push(hint);
         plan.labels.push(label);
         plan.budget += FRAMEWORK_BUDGET;
+        let libraries = framework_libraries(fw);
+        every_hint_listed &= !libraries.is_empty();
+        allowed.extend(libraries);
         versions.push(framework_versions.get(fw.as_str()).cloned());
         // A framework on the skip-list (express, next) never reached the
         // dependency loop's symbols; its hint still names what the file
@@ -680,11 +724,13 @@ fn plan_search(
         plan.labels.push(dep.name.clone());
         plan.budget += budget;
         versions.push(dep.version.clone());
+        every_hint_listed = false;
         collect_symbols(&mut plan.symbols, imports, deps, &[dep.name.as_str()]);
     }
     if let [only] = versions.as_slice() {
         plan.version = only.clone().filter(|v| is_version_like(v));
     }
+    plan.allowed = every_hint_listed.then_some(allowed);
     plan
 }
 
@@ -797,6 +843,7 @@ pub async fn enrich_for_review_in_project(
     }
 
     let label = plan.labels.join(", ");
+    let allowed = plan.allowed.as_deref();
     while let Some(joined) = searches.join_next().await {
         let (key, outcome) = match joined {
             Ok(done) => done,
@@ -811,8 +858,9 @@ pub async fn enrich_for_review_in_project(
         };
         match outcome {
             Ok(None) => result.metrics.searches_without_docs += 1,
-            Ok(Some(body)) => match render_search_answer(&body, plan.budget) {
-                Ok(Some(content)) => {
+            Ok(Some(body)) => match render_search_answer(&body, plan.budget, allowed) {
+                Ok((Some(content), off_library)) => {
+                    result.metrics.sections_off_library += off_library;
                     result.metrics.searches_with_docs += 1;
                     result.docs.insert(
                         key,
@@ -822,7 +870,10 @@ pub async fn enrich_for_review_in_project(
                         },
                     );
                 }
-                Ok(None) => result.metrics.searches_without_docs += 1,
+                Ok((None, off_library)) => {
+                    result.metrics.sections_off_library += off_library;
+                    result.metrics.searches_without_docs += 1;
+                }
                 Err(e) => {
                     result.metrics.searches_failed += 1;
                     result.errors.push((
@@ -1753,6 +1804,45 @@ primary = "Review it."
         assert_eq!(both.version, None);
     }
 
+    /// #864: a search whose hints are all listed frameworks keeps only
+    /// their libraries; a dependency hint is a name with no known id, so a
+    /// search that has one is not filtered.
+    #[test]
+    fn the_allowed_libraries_are_the_listed_frameworks_own() {
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        let frameworks = ["home-assistant".to_string(), "esphome".to_string()];
+        let plan = plan_search(&[], &frameworks, &BTreeMap::new(), &[], &policy);
+        assert_eq!(
+            plan.allowed.as_deref(),
+            Some(
+                &[
+                    HOME_ASSISTANT_LIBRARY_ID,
+                    "/websites/home-assistant_io",
+                    "/esphome/esphome.io",
+                    "/websites/esphome_io",
+                ][..]
+            )
+        );
+
+        let deps = [crate::dep_manifest::Dependency {
+            name: "alpha".into(),
+            language: "python".into(),
+            version: None,
+        }];
+        let imports = ["a: from alpha import a".to_string()];
+        let with_dep = plan_search(&deps, &frameworks, &BTreeMap::new(), &imports, &policy);
+        assert_eq!(with_dep.hints.len(), 3, "{:?}", with_dep.hints);
+        assert_eq!(with_dep.allowed, None);
+        let express = plan_search(
+            &[],
+            &["express".to_string()],
+            &BTreeMap::new(),
+            &[],
+            &policy,
+        );
+        assert_eq!(express.allowed, None, "a framework with no list");
+    }
+
     #[test]
     fn a_manifest_value_that_is_not_a_version_is_not_sent() {
         let policy = crate::enrichment_policy::EnrichmentPolicy;
@@ -1865,8 +1955,9 @@ primary = "Review it."
         .unwrap();
         // Rank 1 is an info snippet (odd rank); make it ~2,500 tokens.
         answer["infoSnippets"][0]["content"] = "x ".repeat(5000).into();
-        let docs = render_search_answer(&answer.to_string(), 250)
+        let docs = render_search_answer(&answer.to_string(), 250, None)
             .expect("the answer parses")
+            .0
             .expect("later sections fit");
         assert!(
             !docs.contains("x x x"),
@@ -1893,8 +1984,9 @@ primary = "Review it."
             (2, "SECTION-B"),
         ]);
         // Room for two ~110-token sections, not three.
-        let docs = render_search_answer(&answer, 250)
+        let docs = render_search_answer(&answer, 250, None)
             .expect("the answer parses")
+            .0
             .expect("two sections fit");
 
         let a = docs.find("SECTION-A begins").expect("rank 1 kept");

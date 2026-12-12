@@ -5051,6 +5051,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 .iter()
                 .map(|r| r.judge_metrics.latency_ms)
                 .sum(),
+            context7_sections_off_library: file_results
+                .iter()
+                .map(|r| r.enrichment_metrics.sections_off_library)
+                .sum(),
         };
         if let Err(e) = telem_store.record(&telem_entry) {
             tracing::warn!("Failed to record telemetry: {e}");

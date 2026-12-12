@@ -51,7 +51,7 @@ impl std::error::Error for FutureSchemaVersion {}
 /// nothing could compare an on-disk version against "what this build knows".
 /// `run_migrations` needs exactly that comparison to reject a database written
 /// by a newer binary, so the constant is now real.
-const SCHEMA_VERSION: u32 = 7;
+const SCHEMA_VERSION: u32 = 8;
 
 /// Open (or create) the quorum SQLite database and run any pending
 /// migrations. Returns a shared connection handle ready for use.
@@ -112,6 +112,21 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
         .with_context(|| format!("failed to create quorum home: {}", quorum_home.display()))?;
 
     let db_path = quorum_home.join("quorum.db");
+
+    // Two processes opening an old database at once both read its version
+    // and both migrate; the second fails (a duplicate column), and the
+    // recovery below would then move a healthy database aside (#868 review).
+    // Opening and migrating hold this lock, so the second opener reads the
+    // migrated version. Released when `_migration_lock` drops.
+    let _migration_lock = {
+        use fs2::FileExt;
+        let path = crate::file_util::sidecar_lock_path(&db_path);
+        let f = std::fs::File::create(&path)
+            .with_context(|| format!("failed to create {}", path.display()))?;
+        f.lock_exclusive()
+            .with_context(|| format!("failed to lock {}", path.display()))?;
+        f
+    };
 
     let conn = match open_and_migrate(&db_path) {
         Ok(conn) => conn,
@@ -257,6 +272,9 @@ fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
     }
     if version < 7 {
         migrate_v6_to_v7(conn).context("schema migration v6 -> v7 failed")?;
+    }
+    if version < 8 {
+        migrate_v7_to_v8(conn).context("schema migration v7 -> v8 failed")?;
     }
 
     Ok(())
@@ -444,6 +462,19 @@ fn migrate_v6_to_v7(conn: &Connection) -> anyhow::Result<()> {
         )?;
     }
     tx.pragma_update(None, "user_version", 7)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v8 (#864): `telemetry.context7_sections_off_library`, Context7 answer
+/// sections dropped because they came from a library the file did not ask
+/// for.
+fn migrate_v7_to_v8(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE telemetry ADD COLUMN context7_sections_off_library INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    tx.pragma_update(None, "user_version", 8)?;
     tx.commit()?;
     Ok(())
 }
@@ -1424,6 +1455,29 @@ mod tests {
                 String::new()
             )
         );
+    }
+
+    /// #868 review: two processes opening a v7 database at once both read
+    /// version 7 and both ran the v8 `ALTER`; the second failed on the
+    /// duplicate column, and a failed migration is treated as corruption
+    /// (the database is moved to `quorum.db.corrupt`). Opening and migrating
+    /// waits for `quorum.db.lock`, so the second opener sees version 8.
+    #[test]
+    fn initialize_waits_for_another_process_holding_the_migration_lock() {
+        use fs2::FileExt;
+        let dir = TempDir::new().unwrap();
+        let lock_path = crate::file_util::sidecar_lock_path(&dir.path().join("quorum.db"));
+        let lock_file = std::fs::File::create(&lock_path).unwrap();
+        lock_file.lock_exclusive().unwrap();
+        let home = dir.path().to_path_buf();
+        let opener = std::thread::spawn(move || initialize(&home).map(|_| ()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !opener.is_finished(),
+            "initialize opened the database while another process held the migration lock"
+        );
+        FileExt::unlock(&lock_file).unwrap();
+        opener.join().unwrap().unwrap();
     }
 
     /// A database stamped v6 by the intermediate #620 build lacks `model`;
