@@ -2,7 +2,9 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "quorum", about = "Multi-source code review")]
+// `version` only registers `-V`/`--version`; main prints the same line as the
+// `version` subcommand instead of clap's bare `quorum <version>`.
+#[command(name = "quorum", about = "Multi-source code review", version)]
 pub struct Args {
     #[command(subcommand)]
     pub command: Command,

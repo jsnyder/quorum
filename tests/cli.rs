@@ -182,6 +182,33 @@ fn version_reports_build_provenance() {
     );
 }
 
+/// #636: `--version` and `-V` print exactly what the `version` subcommand
+/// prints, so the flag cannot drift into clap's bare `quorum <version>`.
+#[test]
+fn version_flag_matches_version_subcommand() {
+    let (_home, mut cmd) = quorum();
+    let expected = cmd
+        .arg("version")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(!expected.is_empty(), "`quorum version` printed nothing");
+
+    for flag in ["--version", "-V"] {
+        let (_home, mut cmd) = quorum();
+        let assert = cmd.arg(flag).assert().success();
+        let out = assert.get_output();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&expected),
+            "`quorum {flag}` differs from `quorum version`"
+        );
+        assert!(out.stderr.is_empty(), "`quorum {flag}` wrote to stderr");
+    }
+}
+
 /// With `--diff-file`, findings outside the changed lines are hidden by
 /// default and the summary line says how many; `--show-out-of-diff` restores
 /// them. Corpus precision on out-of-diff findings is 7% against 88% inside,

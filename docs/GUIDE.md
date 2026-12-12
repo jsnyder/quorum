@@ -15,7 +15,7 @@ cargo install --path . --locked
 ### Verify
 
 ```bash
-quorum version
+quorum version    # or: quorum --version, quorum -V
 # quorum 0.9.2
 ```
 

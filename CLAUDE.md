@@ -15,6 +15,7 @@ cargo test --lib               # lib target only: ast_grep, calibrator, feedback
 cargo test --bin quorum        # bin target only: main.rs, cli, pipeline, judge, output, review_log (~1,800 tests). Does NOT run lib tests (#545)
 cargo build --release          # release build (31MB binary)
 cargo run -- version           # check version
+cargo run -- --version         # same line as `version` (also -V)
 cargo run -- review src/main.rs              # review a file
 cargo run -- review src/*.rs --json          # JSON output (grouped by file)
 cargo run -- review src/*.rs --ensemble      # cross-model ensemble review

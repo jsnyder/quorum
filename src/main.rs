@@ -309,6 +309,20 @@ fn run_integrator_view(quorum_home: &std::path::Path, opts: &cli::StatsOpts) -> 
     std::process::exit(0);
 }
 
+/// What `quorum version`, `quorum --version` and `quorum -V` print (#636).
+fn print_version() {
+    println!(
+        "{}",
+        version_line(
+            env!("CARGO_PKG_VERSION"),
+            env!("QUORUM_BUILD_SHA"),
+            env!("QUORUM_BUILD_DIRTY"),
+            env!("QUORUM_COMMIT_DATE"),
+            env!("QUORUM_BUILD_DATE"),
+        )
+    );
+}
+
 /// Render the `version` line from provenance baked in at build time (#517).
 ///
 /// Pure in its inputs so the dirty and unavailable shapes are testable without
@@ -349,7 +363,13 @@ const PROVENANCE_UNAVAILABLE: &str = "unavailable";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = cli::Args::parse();
+    let args = cli::Args::try_parse().unwrap_or_else(|e| {
+        if e.kind() == clap::error::ErrorKind::DisplayVersion {
+            print_version();
+            std::process::exit(0);
+        }
+        e.exit()
+    });
     // A relative QUORUM_HOME is a tool error for every command, reported
     // before anything reads or writes state (#716).
     if let Err(e) = quorum::state_dir::quorum_dir() {
@@ -741,18 +761,7 @@ async fn main() -> anyhow::Result<()> {
             let exit_code = run_report(opts).await;
             std::process::exit(exit_code);
         }
-        cli::Command::Version => {
-            println!(
-                "{}",
-                version_line(
-                    env!("CARGO_PKG_VERSION"),
-                    env!("QUORUM_BUILD_SHA"),
-                    env!("QUORUM_BUILD_DIRTY"),
-                    env!("QUORUM_COMMIT_DATE"),
-                    env!("QUORUM_BUILD_DATE"),
-                )
-            );
-        }
+        cli::Command::Version => print_version(),
     }
     Ok(())
 }
