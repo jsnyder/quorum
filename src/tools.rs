@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 const MAX_OUTPUT_CHARS: usize = 8000;
 const MAX_GREP_RESULTS: usize = 20;
+/// Bytes of the `read_file` budget held back for its truncation notice.
+const READ_NOTICE_RESERVE: usize = 160;
 
 struct AccumulatorState<'a> {
     results: &'a mut Vec<String>,
@@ -47,7 +49,7 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "read_file".into(),
                 description:
-                    "Read file contents. Use start_line/end_line to read a specific range.".into(),
+                    "Read file contents with line numbers. Use start_line/end_line to read a specific range; output that exceeds the budget ends with a note naming the line to continue from.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -137,32 +139,86 @@ impl ToolRegistry {
             .ok_or_else(|| anyhow::anyhow!("path required"))?;
         let resolved = self.resolve_path(path_str)?;
 
-        let file = std::fs::File::open(&resolved)?;
-        let read_limit = (max_output_bytes as u64).saturating_add(1);
+        let to_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        let start = args["start_line"].as_u64().map_or(1, to_usize).max(1);
+        let end = args["end_line"].as_u64().map(to_usize);
+        if let Some(end) = end
+            && end < start
+        {
+            return Ok(format!(
+                "[end_line {end} is before start_line {start}; nothing read]"
+            ));
+        }
+
+        // Stream by lines: the budget applies to the selected output, not to a
+        // prefix of the file, so a late range is as readable as an early one
+        // (#871). Lines before `start` are skipped without being buffered.
+        let mut reader = std::io::BufReader::new(std::fs::File::open(&resolved)?);
+        let mut line_no = 0usize; // lines consumed so far
+        while line_no + 1 < start && skip_line(&mut reader)? {
+            line_no += 1;
+        }
+
+        // Reserve room for the notice so body + notice fits the budget.
+        let body_budget = max_output_bytes.saturating_sub(READ_NOTICE_RESERVE);
+        let mut out = String::new();
         let mut buf = Vec::new();
-        use std::io::Read;
-        file.take(read_limit).read_to_end(&mut buf)?;
-        let valid_len = match std::str::from_utf8(&buf) {
-            Ok(_) => buf.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        let limited = String::from_utf8_lossy(&buf[..valid_len]).into_owned();
+        let mut overflow_at = None;
+        while line_no + 1 >= start && end.is_none_or(|e| line_no < e) {
+            buf.clear();
+            // Read at most one byte past the room left, so a huge line is
+            // never allocated whole.
+            let room = body_budget.saturating_sub(out.len()) as u64;
+            let n = std::io::BufRead::read_until(
+                &mut std::io::Read::take(&mut reader, room.saturating_add(1)),
+                b'\n',
+                &mut buf,
+            )?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            if buf.ends_with(b"\n") {
+                buf.pop();
+                if buf.ends_with(b"\r") {
+                    buf.pop();
+                }
+            }
+            let sep = if out.is_empty() { "" } else { "\n" };
+            let entry = format!("{sep}{line_no:>4} | {}", String::from_utf8_lossy(&buf));
+            if out.len() + entry.len() > body_budget {
+                if out.is_empty() {
+                    // A single line longer than the budget: show what fits.
+                    out.push_str(&entry[..entry.floor_char_boundary(body_budget)]);
+                }
+                overflow_at = Some(line_no);
+                break;
+            }
+            out.push_str(&entry);
+        }
 
-        let start = args["start_line"].as_u64().map(|n| n as usize).unwrap_or(1);
-        let end = args["end_line"].as_u64().map(|n| n as usize);
-
-        let lines: Vec<&str> = limited.lines().collect();
-        let start_idx = start.saturating_sub(1).min(lines.len());
-        let end_idx = end.unwrap_or(lines.len()).min(lines.len()).max(start_idx);
-
-        let selected: String = lines[start_idx..end_idx]
-            .iter()
-            .enumerate()
-            .map(|(i, line)| format!("{:>4} | {}", start_idx + i + 1, line))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Ok(truncate(&selected, max_output_bytes))
+        if line_no < start {
+            // Never return a silent empty: say why there is nothing.
+            return Ok(if line_no == 0 {
+                "[file is empty]".to_string()
+            } else {
+                format!("[start_line {start} is past end of file ({line_no} lines)]")
+            });
+        }
+        if let Some(n) = overflow_at {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let notice = if n == start {
+                format!("[truncated: line {n} is longer than the output budget]")
+            } else {
+                format!(
+                    "[truncated at line {n}: output budget reached; request start_line {n} with a narrower range]"
+                )
+            };
+            out.push_str(&notice);
+        }
+        Ok(out)
     }
 
     fn exec_grep(
@@ -339,6 +395,29 @@ impl ToolRegistry {
             }
         }
         Ok(())
+    }
+}
+
+/// Consume one line (through its `\n`, or to EOF) without buffering it.
+/// Returns `false` when the reader was already at EOF.
+fn skip_line(reader: &mut impl std::io::BufRead) -> std::io::Result<bool> {
+    let mut consumed_any = false;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(consumed_any);
+        }
+        consumed_any = true;
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(true);
+        }
+        let len = buf.len();
+        reader.consume(len);
     }
 }
 
@@ -627,6 +706,11 @@ mod tests {
             .execute("read_file", &serde_json::json!({"path": "huge.txt"}), 500)
             .unwrap();
         assert!(result.len() <= 500);
+        assert!(result.starts_with("   1 | yyy"), "got: {result}");
+        assert!(
+            result.ends_with("\n[truncated: line 1 is longer than the output budget]"),
+            "got: {result}"
+        );
     }
 
     #[test]
@@ -652,6 +736,101 @@ mod tests {
             .execute("list_files", &serde_json::json!({}), 300)
             .unwrap();
         assert!(result.len() <= 300);
+    }
+
+    /// A 5,000-line file of ~60 bytes per line (~300 KB), far past any
+    /// prefix the old implementation read.
+    fn setup_long_file() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let content: String = (1..=5000)
+            .map(|i| format!("let value_{i:05} = compute_something_long_enough({i});\n"))
+            .collect();
+        std::fs::write(dir.path().join("long.rs"), content).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_file_late_range_returns_those_lines_numbered() {
+        // #871: the range used to be selected from the first max_output_bytes
+        // of the file, so a late range came back as an empty string.
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 4800, "end_line": 4850}),
+                50_000,
+            )
+            .unwrap();
+        let lines: Vec<&str> = result.lines().collect();
+        assert_eq!(lines.len(), 51, "expected 51 lines, got: {result}");
+        assert_eq!(
+            lines[0],
+            "4800 | let value_04800 = compute_something_long_enough(4800);"
+        );
+        assert_eq!(
+            lines[50],
+            "4850 | let value_04850 = compute_something_long_enough(4850);"
+        );
+        assert!(!result.contains("truncated"), "got: {result}");
+    }
+
+    #[test]
+    fn read_file_range_past_eof_says_so() {
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 6000, "end_line": 6010}),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(result, "[start_line 6000 is past end of file (5000 lines)]");
+    }
+
+    #[test]
+    fn read_file_oversized_range_reports_truncation_line() {
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path());
+        let budget = 2_000;
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 3000, "end_line": 4000}),
+                budget,
+            )
+            .unwrap();
+        assert!(result.len() <= budget, "{} > {budget}", result.len());
+        assert!(
+            result.starts_with("3000 | let value_03000"),
+            "got: {result}"
+        );
+        let last = result.lines().last().unwrap();
+        let shown = result.lines().filter(|l| l.contains(" | ")).count();
+        let next = 3000 + shown;
+        assert_eq!(
+            last,
+            format!(
+                "[truncated at line {next}: output budget reached; request start_line {next} with a narrower range]"
+            )
+        );
+        // The line the notice names really is the first one not shown.
+        assert!(!result.contains(&format!("{next} | ")));
+    }
+
+    #[test]
+    fn read_file_end_before_start_says_so() {
+        let dir = setup_repo();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "main.py", "start_line": 4, "end_line": 2}),
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(result, "[end_line 2 is before start_line 4; nothing read]");
     }
 
     #[test]
