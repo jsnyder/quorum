@@ -107,6 +107,24 @@ pub fn parse_chat_response(json: &serde_json::Value) -> anyhow::Result<LlmTurnRe
     Ok(LlmTurnResult::FinalContent(content.to_string()))
 }
 
+/// The text an assistant message carried beside its tool calls, if any
+/// (prototype, `QUORUM_DEEP_CANDIDATES`). `parse_chat_response` keeps only
+/// the calls; this is the rest, so the agent can keep the model's notes in
+/// the history. `None` for a message without tool calls (its text is the
+/// final content) and for blank text.
+pub fn tool_call_text(json: &serde_json::Value) -> Option<String> {
+    let message = json.get("choices")?.get(0)?.get("message")?;
+    let has_calls = message
+        .get("tool_calls")
+        .and_then(|tc| tc.as_array())
+        .is_some_and(|tc| !tc.is_empty());
+    if !has_calls {
+        return None;
+    }
+    let text = message.get("content")?.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_string())
+}
+
 pub fn parse_usage(json: &serde_json::Value) -> Option<TokenUsage> {
     let usage = json.get("usage")?;
     // Chat Completions uses `prompt_tokens`/`completion_tokens`. Responses API
@@ -1500,6 +1518,7 @@ impl OpenAiClient {
         Ok(ChatTurn {
             result: parse_chat_response(&json),
             usage: parse_usage(&json),
+            text: tool_call_text(&json),
         })
     }
 
@@ -1690,6 +1709,9 @@ pub enum LlmTurnResult {
 pub struct ChatTurn {
     pub result: anyhow::Result<LlmTurnResult>,
     pub usage: Option<TokenUsage>,
+    /// Text the model wrote beside its tool calls ([`tool_call_text`]).
+    /// Only the `QUORUM_DEEP_CANDIDATES` prototype reads it.
+    pub text: Option<String>,
 }
 
 #[cfg(test)]
@@ -1699,6 +1721,7 @@ impl From<LlmTurnResult> for ChatTurn {
         Self {
             result: Ok(result),
             usage: None,
+            text: None,
         }
     }
 }
@@ -2787,6 +2810,25 @@ mod tests {
             err.to_string().contains("tool_calls[1]") && err.to_string().contains("arguments"),
             "expected error pointing at malformed entry; got: {err}"
         );
+    }
+
+    #[test]
+    fn tool_call_text_keeps_the_notes_beside_tool_calls() {
+        let with_calls = |content: serde_json::Value| {
+            serde_json::json!({"choices": [{"message": {
+                "content": content,
+                "tool_calls": [{"id": "t", "function": {"name": "grep", "arguments": "{}"}}]
+            }}]})
+        };
+        assert_eq!(
+            tool_call_text(&with_calls(serde_json::json!("suspect line 4"))).as_deref(),
+            Some("suspect line 4")
+        );
+        assert_eq!(tool_call_text(&with_calls(serde_json::Value::Null)), None);
+        assert_eq!(tool_call_text(&with_calls(serde_json::json!("  "))), None);
+        // A final answer is not a note: its text is the content.
+        let final_answer = serde_json::json!({"choices": [{"message": {"content": "[]"}}]});
+        assert_eq!(tool_call_text(&final_answer), None);
     }
 
     // -- parse_usage --
