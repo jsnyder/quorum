@@ -1156,9 +1156,7 @@ pub async fn review_file(
                             .map(|u| (u.prompt_tokens, u.completion_tokens, u.cached_tokens))
                             .unwrap_or((0, 0, 0));
                         if let Some(u) = &resp.usage {
-                            total_usage.prompt_tokens += u.prompt_tokens;
-                            total_usage.completion_tokens += u.completion_tokens;
-                            total_usage.cached_tokens += u.cached_tokens;
+                            total_usage.accumulate(u);
                         }
                         match review::parse_llm_response(&resp.content, model) {
                             Ok(mut findings) => {
