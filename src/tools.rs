@@ -251,8 +251,11 @@ impl ToolRegistry {
                     "[truncated at line {n}: it does not fit in this read; continue with start_line {n}, or start_line {} to skip it]",
                     n + 1
                 );
+                // A follow-up read holds back the notice reserve and prefixes
+                // the line number, so it shows content only past both.
                 let left = max_output_bytes.saturating_sub(out.len() + advice.len());
-                if left > READ_NOTICE_RESERVE {
+                let prefix = format!("{n:>4} | ").len();
+                if left > READ_NOTICE_RESERVE + prefix {
                     advice
                 } else {
                     format!(
@@ -923,6 +926,51 @@ mod tests {
             )
             .unwrap();
         assert!(follow_up.starts_with("   2 | xxx"), "got: {follow_up}");
+    }
+
+    #[test]
+    fn read_file_continuation_advice_needs_room_for_a_line_of_content() {
+        // CodeRabbit on #872: the advice must leave room for the follow-up
+        // read's notice reserve, the line-number prefix, and one content byte.
+        let budget = 2_000;
+        let advice = "[truncated at line 2: it does not fit in this read; continue with start_line 2, or start_line 3 to skip it]";
+        let prefix = "   2 | ".len();
+        for (spare, advised) in [(0usize, false), (1, true)] {
+            // left after this result = READ_NOTICE_RESERVE + prefix + spare
+            let left = READ_NOTICE_RESERVE + prefix + spare;
+            let first_len = budget - left - advice.len() - "   1 | ".len() - 1;
+            let dir = TempDir::new().unwrap();
+            let content = format!("{}\n{}\n", "a".repeat(first_len), "x".repeat(5_000));
+            std::fs::write(dir.path().join("edge.txt"), content).unwrap();
+            let reg = ToolRegistry::new(dir.path());
+            let result = reg
+                .execute(
+                    "read_file",
+                    &serde_json::json!({"path": "edge.txt"}),
+                    budget,
+                )
+                .unwrap();
+            let tail = &result[result.floor_char_boundary(result.len().saturating_sub(160))..];
+            assert_eq!(
+                result.contains("continue with"),
+                advised,
+                "spare {spare}: ...{tail}"
+            );
+            if advised {
+                // At the boundary the follow-up shows exactly one content byte.
+                let follow_up = reg
+                    .execute(
+                        "read_file",
+                        &serde_json::json!({"path": "edge.txt", "start_line": 2}),
+                        budget - result.len(),
+                    )
+                    .unwrap();
+                assert!(
+                    follow_up.starts_with("   2 | x\n[truncated"),
+                    "advice given but the follow-up shows no content: {follow_up}"
+                );
+            }
+        }
     }
 
     #[test]
