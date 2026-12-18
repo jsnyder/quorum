@@ -3289,6 +3289,106 @@ mod skill_integration_tests {
         let total_prompt: u64 = results.iter().map(|r| r.usage.prompt_tokens).sum();
         assert!(total_prompt > 0, "token usage should be tracked");
     }
+
+    /// One answer carrying the two mastra-30384 findings (#886): one range
+    /// contains the other and the titles share "fails".
+    struct TwoDefectsInOneAnswer;
+    impl skill_executor::LlmReviewer for TwoDefectsInOneAnswer {
+        fn review(
+            &self,
+            _prompt: &str,
+            _model: &str,
+            _system_prompt: &str,
+        ) -> anyhow::Result<skill_executor::LlmResponse> {
+            let finding = |title: &str, severity, end| {
+                let f = quorum::finding::FindingBuilder::new()
+                    .title(title)
+                    .severity(severity)
+                    .category(quorum::category::Category::Correctness)
+                    .source(quorum::finding::Source::Llm("test-model".into()))
+                    .lines(4647, end)
+                    .build();
+                serde_json::to_string(&f).unwrap()
+            };
+            Ok(skill_executor::LlmResponse {
+                content: format!(
+                    "[{},{}]",
+                    finding(
+                        "End the workflow span when the early ownership claim fails",
+                        quorum::finding::Severity::Medium,
+                        4647,
+                    ),
+                    finding(
+                        "Release the lease if snapshot preparation fails",
+                        quorum::finding::Severity::High,
+                        4660,
+                    ),
+                ),
+                usage: None,
+            })
+        }
+    }
+
+    #[test]
+    fn two_findings_in_one_answer_reach_the_output_as_two() {
+        // #886, through the executor: the integrator tells one cell's
+        // findings apart by the call id the executor stamps on them, so the
+        // rule holds only while that stamp is there.
+        let skills = vec![mock_loaded_skill("correctness")];
+        let exec_cfg = skill_executor::SkillExecutorConfig {
+            run_id: "test-same-cell".into(),
+            axis_selection_source: skill_audit::AxisSelectionSource::ExplicitAxes,
+            global_models: vec!["test-model".into()],
+            ensemble_pool: vec![],
+            ensemble: false,
+            max_tokens_per_review: 100_000,
+            max_calls_per_review: 10,
+            audit_writer: None,
+            whole_diff: None,
+            warmup: std::sync::Arc::default(),
+        };
+        let files = vec![quorum::skill_executor::ReviewFile::whole(
+            "workflow.ts".into(),
+            "abc123".into(),
+            "export {}".into(),
+        )];
+        let results =
+            skill_executor::execute_matrix(&skills, &files, &TwoDefectsInOneAnswer, &exec_cfg);
+        assert_eq!(results.len(), 1, "one cell");
+
+        let tagged: Vec<_> = results[0]
+            .findings
+            .iter()
+            .map(|f| skill_integrator::TaggedFinding {
+                file_path: "workflow.ts".into(),
+                finding: f.clone(),
+            })
+            .collect();
+        let output =
+            skill_integrator::integrate(tagged, &skill_integrator::IntegratorConfig::default());
+
+        let mut got: Vec<_> = output
+            .findings
+            .iter()
+            .map(|f| (f.title.as_str(), f.severity.clone(), f.line_end))
+            .collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "End the workflow span when the early ownership claim fails",
+                    quorum::finding::Severity::Medium,
+                    4647
+                ),
+                (
+                    "Release the lease if snapshot preparation fails",
+                    quorum::finding::Severity::High,
+                    4660
+                ),
+            ]
+        );
+    }
 }
 
 /// #757: pass a calibrator state file result through, or print the error

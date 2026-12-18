@@ -3,7 +3,8 @@
 //! Takes findings from all skill-matrix cells, clusters them by composite
 //! key, merges overlapping findings within each cluster using noisy-or
 //! confidence fusion, suppresses below a confidence floor, and produces
-//! a deterministically sorted output.
+//! a deterministically sorted output. Two findings from one cell are never
+//! clustered together (#886).
 //!
 //! **No LLM calls** -- this module is pure, deterministic Rust.
 
@@ -192,8 +193,10 @@ fn range_contains(a: (u32, u32), b: (u32, u32)) -> bool {
 ///
 /// ponytail: the known cost is that two unrelated defects bracketing the
 /// same lines and sharing one content word ("parser") will merge, keeping
-/// only the higher-confidence body. Tighten by weighting tokens with corpus
-/// IDF if the audit log shows that actually happening.
+/// only the higher-confidence body. The audit log showed it happening
+/// inside one model answer (#886), which [`same_cell`] now rules out. Across
+/// cells it stands: tighten by weighting tokens with corpus IDF if the log
+/// shows it there.
 fn findings_share_topic(a: &str, a_range: (u32, u32), b: &str, b_range: (u32, u32)) -> bool {
     if titles_share_topic(a, b) {
         return true;
@@ -500,12 +503,14 @@ pub fn integrate(
 /// Form merge clusters within a primary-key group based on line-range overlap
 /// or shared canonical_pattern.
 ///
-/// Uses a greedy single-pass approach: for each finding, try to merge into an
-/// existing cluster. A finding joins a cluster if:
-/// - It shares an identical `canonical_pattern` with any finding in the cluster
-///   (short-circuits line check), OR
-/// - Its line range overlaps at least 50% of the shorter range with any finding
-///   in the cluster.
+/// Uses a greedy single-pass approach: each finding joins the first existing
+/// cluster whose seed (its first member) is the [`same_defect`], and starts
+/// its own otherwise.
+///
+/// A finding never joins a cluster that already holds one from its own cell
+/// ([`same_cell`]), whatever the pattern, lines or titles say (#886). It can
+/// still join a later cluster or start one, so no cluster ever holds two
+/// findings from one model answer.
 ///
 /// Returns a Vec of clusters, each containing references to the TaggedFindings.
 fn form_line_clusters(group: &[TaggedFinding]) -> Vec<Vec<&TaggedFinding>> {
@@ -538,7 +543,14 @@ fn form_line_clusters(group: &[TaggedFinding]) -> Vec<Vec<&TaggedFinding>> {
             // would let A~B and B~C chain A and C together even when A and
             // C share nothing -- silently dropping one of two unrelated
             // defects, which is the failure this whole gate exists to stop.
-            if should_merge_into_cluster(tf, cluster[0]) {
+            // The cell check is against every member: a finding from
+            // another cell can match a seed whose cluster already took one
+            // of its cell's findings.
+            if should_merge_into_cluster(tf, cluster[0])
+                && !cluster
+                    .iter()
+                    .any(|member| same_cell(&member.finding, &tf.finding))
+            {
                 merged_into = Some(ci);
                 break;
             }
@@ -565,8 +577,31 @@ fn should_merge_into_cluster(tf: &TaggedFinding, seed: &TaggedFinding) -> bool {
     same_defect(&tf.finding, &seed.finding)
 }
 
+/// Whether two findings came out of the same cell: one skill run on one file
+/// by one model, a single model answer.
+///
+/// A model does not report one defect twice in one answer, so two findings
+/// from one cell are two defects and are never merged (#886). Merging them
+/// kept one description, the union of the ranges and the higher severity:
+/// in the eval, "End the workflow span when the ownership claim fails" was
+/// shown at `high` in place of "Release the lease if snapshot preparation
+/// fails".
+///
+/// The cell is identified by `skill_run_id`, the ULID `execute_cell` mints
+/// per call and `tag_findings` stamps on every finding of that call. Skill
+/// name and model are not enough: they do not say which call. Under
+/// `--ensemble` each model is its own call with its own id, so the same
+/// skill on two models still merges. A finding with no id (anything not
+/// produced by a cell) is in no cell.
+fn same_cell(a: &Finding, b: &Finding) -> bool {
+    matches!(
+        (a.skill_run_id.as_deref(), b.skill_run_id.as_deref()),
+        (Some(ra), Some(rb)) if !ra.is_empty() && ra == rb
+    )
+}
+
 /// Whether two findings in one file describe the same defect: the test the
-/// integrator clusters by.
+/// integrator clusters by, for findings that are not from the [`same_cell`].
 ///
 /// An identical `canonical_pattern` is enough on its own, whatever the
 /// lines: the integrator then widens the merged finding to the bounding
@@ -1819,6 +1854,279 @@ mod tests {
         assert!(titles.iter().any(|t| t.contains("TLS")));
     }
 
+    // =========================================================================
+    // Same cell: two findings from one model answer are two defects
+    // =========================================================================
+
+    /// One cell's model call, as `skill_executor::tag_findings` stamps it.
+    const CORRECTNESS_CALL: &str = "01MA3VW6D1GTXGR6EVRBAXXKMF";
+    const SECURITY_CALL: &str = "01MA3VWMJ0WJTY1MWT33FCBGG4";
+
+    /// The mastra-30384 pair from the eval audit log: one `correctness`
+    /// call (`skill_run_id` 01MA3VW6...) emitted both. The log keeps only
+    /// the merged range, 4647-4660; the two ranges here are an assignment
+    /// consistent with it and with the run where the pair did not merge
+    /// (span 4645-4647, lease 4647-4655).
+    fn span_finding() -> Finding {
+        FindingBuilder::new()
+            .id("01MA3VWMHYFXEA9Q61CW00SVPM")
+            .title("End the workflow span when the early ownership claim fails")
+            .description("The span opened before the claim is never ended on this path.")
+            .category(Category::Correctness)
+            .severity(Severity::Medium)
+            .lines(4647, 4647)
+            .originating_skill("correctness")
+            .skill_run_id(CORRECTNESS_CALL)
+            .build()
+    }
+
+    fn lease_finding() -> Finding {
+        FindingBuilder::new()
+            .id("01MA3VWMHYNNJFMFT1M5A31J3V")
+            .title("Release the lease if snapshot preparation fails")
+            .description("A throw during snapshot preparation never releases the lease.")
+            .category(Category::Correctness)
+            .severity(Severity::High)
+            .lines(4647, 4660)
+            .originating_skill("correctness")
+            .skill_run_id(CORRECTNESS_CALL)
+            .build()
+    }
+
+    const WORKFLOW_TS: &str = "packages/core/src/workflows/workflow.ts";
+
+    #[test]
+    fn two_findings_from_one_cell_stay_separate_with_their_own_severity_and_body() {
+        // The titles share one topic token ("fails") and one range contains
+        // the other, which is all `findings_share_topic` asks for. A model
+        // does not report one defect twice in one answer, so these are two.
+        let output = integrate(
+            vec![
+                tagged(WORKFLOW_TS, span_finding()),
+                tagged(WORKFLOW_TS, lease_finding()),
+            ],
+            &default_config(),
+        );
+
+        let mut got: Vec<(&str, &Severity, (u32, u32), &str)> = output
+            .findings
+            .iter()
+            .map(|f| {
+                (
+                    f.title.as_str(),
+                    &f.severity,
+                    (f.line_start, f.line_end),
+                    f.description.as_str(),
+                )
+            })
+            .collect();
+        got.sort_by_key(|g| g.0);
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "End the workflow span when the early ownership claim fails",
+                    &Severity::Medium,
+                    (4647, 4647),
+                    "The span opened before the claim is never ended on this path.",
+                ),
+                (
+                    "Release the lease if snapshot preparation fails",
+                    &Severity::High,
+                    (4647, 4660),
+                    "A throw during snapshot preparation never releases the lease.",
+                ),
+            ]
+        );
+        assert!(output.suppressed.is_empty());
+    }
+
+    #[test]
+    fn one_cell_split_keeps_the_decision_log_one_record_per_finding() {
+        let output = integrate(
+            vec![
+                tagged(WORKFLOW_TS, span_finding()),
+                tagged(WORKFLOW_TS, lease_finding()),
+            ],
+            &default_config(),
+        );
+
+        // Each record: decision, its one input, that input's own title,
+        // severity and range, and the output finding it points at.
+        let mut got: Vec<_> = output
+            .decisions
+            .iter()
+            .map(|d| {
+                (
+                    d.input_titles.clone(),
+                    d.decision.clone(),
+                    d.input_finding_ids.clone(),
+                    d.input_severities.clone(),
+                    d.severity_post_clamp.clone(),
+                    d.cluster_key.line_range,
+                    d.originating_skills.clone(),
+                )
+            })
+            .collect();
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        let s = |v: &str| v.to_owned();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    vec![s(
+                        "End the workflow span when the early ownership claim fails"
+                    )],
+                    IntegratorDecision::PassThrough,
+                    vec![s("01MA3VWMHYFXEA9Q61CW00SVPM")],
+                    vec![s("medium")],
+                    s("medium"),
+                    (4647, 4647),
+                    vec![s("correctness")],
+                ),
+                (
+                    vec![s("Release the lease if snapshot preparation fails")],
+                    IntegratorDecision::PassThrough,
+                    vec![s("01MA3VWMHYNNJFMFT1M5A31J3V")],
+                    vec![s("high")],
+                    s("high"),
+                    (4647, 4660),
+                    vec![s("correctness")],
+                ),
+            ]
+        );
+
+        // Every record names the finding that was actually emitted for it.
+        for d in &output.decisions {
+            let out = output
+                .findings
+                .iter()
+                .find(|f| Some(&f.id) == d.output_finding_id.as_ref())
+                .expect("record points at an emitted finding");
+            assert_eq!(vec![out.title.clone()], d.input_titles);
+        }
+    }
+
+    #[test]
+    fn two_cells_on_one_defect_still_merge() {
+        // mastra-30401, `correctness` + `security` on runner.ts, merged in
+        // the eval at 2733-2742. The titles share one token ("output"), so
+        // this is the containment bar the same-cell rule must leave alone.
+        // The log does not say which axis wrote which title.
+        let a = FindingBuilder::new()
+            .id("A")
+            .title("Later processors receive stale model output")
+            .severity(Severity::Medium)
+            .lines(2733, 2742)
+            .originating_skill("correctness")
+            .skill_run_id(CORRECTNESS_CALL)
+            .build();
+        let b = FindingBuilder::new()
+            .id("B")
+            .title("Pass the current mapped output to each processor")
+            .severity(Severity::Medium)
+            .lines(2735, 2740)
+            .originating_skill("security")
+            .skill_run_id(SECURITY_CALL)
+            .build();
+
+        let output = integrate(
+            vec![tagged("runner.ts", a), tagged("runner.ts", b)],
+            &default_config(),
+        );
+
+        assert_eq!(output.findings.len(), 1);
+        assert_eq!(output.decisions[0].decision, IntegratorDecision::Merged);
+        assert_eq!(
+            output.decisions[0].originating_skills,
+            vec!["correctness".to_owned(), "security".to_owned()]
+        );
+        assert!(
+            output.findings[0]
+                .description
+                .contains("Also flagged by: security")
+        );
+    }
+
+    #[test]
+    fn a_cluster_never_takes_a_second_finding_from_a_cell_it_already_holds() {
+        // The seed is from `security`; both `correctness` findings match
+        // it (contained range, "lease" in common). The first joins. The
+        // second matches the seed too, but the cluster already holds its
+        // cell's other finding, so it stays its own finding.
+        let seed = FindingBuilder::new()
+            .id("SEC")
+            .title("Lease stays held after a failed preparation")
+            .severity(Severity::Medium)
+            .lines(4640, 4670)
+            .originating_skill("security")
+            .skill_run_id(SECURITY_CALL)
+            .build();
+        let mut renew = lease_finding();
+        renew.id = "RENEW".to_owned();
+        renew.title = "Renew the lease before the long snapshot write".to_owned();
+        renew.severity = Severity::Low;
+        renew.line_start = 4662;
+        renew.line_end = 4668;
+
+        let output = integrate(
+            vec![
+                tagged(WORKFLOW_TS, seed),
+                tagged(WORKFLOW_TS, lease_finding()),
+                tagged(WORKFLOW_TS, renew),
+            ],
+            &default_config(),
+        );
+
+        assert_eq!(
+            partition_of(&output),
+            vec![
+                vec!["01MA3VWMHYNNJFMFT1M5A31J3V".to_owned(), "SEC".to_owned()],
+                vec!["RENEW".to_owned()],
+            ]
+        );
+        let renew_out = output
+            .findings
+            .iter()
+            .find(|f| f.title.starts_with("Renew"))
+            .unwrap();
+        assert_eq!(renew_out.severity, Severity::Low);
+        assert_eq!((renew_out.line_start, renew_out.line_end), (4662, 4668));
+    }
+
+    #[test]
+    fn one_cell_never_merges_even_on_a_shared_canonical_pattern_or_title() {
+        // The strongest merge signals there are: identical title, identical
+        // range, identical canonical pattern. Same call, so still two.
+        let mut a = lease_finding();
+        a.canonical_pattern = Some("lease-not-released".to_owned());
+        let mut b = a.clone();
+        b.id = "SECOND".to_owned();
+
+        let output = integrate(
+            vec![tagged(WORKFLOW_TS, a), tagged(WORKFLOW_TS, b)],
+            &default_config(),
+        );
+        assert_eq!(output.findings.len(), 2);
+    }
+
+    #[test]
+    fn findings_without_a_call_id_are_in_no_cell() {
+        // Not produced by a cell (or an empty id): the cell rule does not
+        // apply, and the same pair merges as before.
+        for id in [None, Some(String::new())] {
+            let mut a = span_finding();
+            let mut b = lease_finding();
+            a.skill_run_id = id.clone();
+            b.skill_run_id = id.clone();
+            let output = integrate(
+                vec![tagged(WORKFLOW_TS, a), tagged(WORKFLOW_TS, b)],
+                &default_config(),
+            );
+            assert_eq!(output.findings.len(), 1, "skill_run_id {id:?}");
+        }
+    }
+
     #[test]
     fn two_findings_different_files_not_merged() {
         let f1 = FindingBuilder::new()
@@ -1929,7 +2237,8 @@ mod tests {
     #[test]
     fn ensemble_same_skill_collapsed_before_merge() {
         // 3 findings from "security" on different models should count as 1
-        // source in noisy-or (max confidence among them).
+        // source in noisy-or (max confidence among them). Each model is its
+        // own call, so they are three cells and still merge (#886).
         let f1 = FindingBuilder::new()
             .id("F001")
             .title("SQL Injection")
@@ -1937,6 +2246,7 @@ mod tests {
             .severity(Severity::High)
             .lines(10, 20)
             .originating_skill("security")
+            .skill_run_id("call-gpt")
             .source(Source::Llm("gpt-5.4".into()))
             .build();
         let f2 = FindingBuilder::new()
@@ -1946,6 +2256,7 @@ mod tests {
             .severity(Severity::High)
             .lines(10, 20)
             .originating_skill("security")
+            .skill_run_id("call-gemini")
             .source(Source::Llm("gemini-2.5-pro".into()))
             .build();
         let f3 = FindingBuilder::new()
@@ -1955,6 +2266,7 @@ mod tests {
             .severity(Severity::Medium)
             .lines(10, 20)
             .originating_skill("security")
+            .skill_run_id("call-claude")
             .source(Source::Llm("claude-4".into()))
             .build();
 
