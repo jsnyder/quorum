@@ -384,6 +384,15 @@ fn manifest_names(manifests: &[(&str, &str)]) -> Vec<String> {
         .collect()
 }
 
+/// A built-in manifest by name.
+// ponytail: for the QUORUM_DEEP_AXES prototype; skips `load_skills`.
+pub fn embedded_manifest(name: &str) -> Option<SkillManifest> {
+    EMBEDDED_SKILLS
+        .iter()
+        .map(|(file, body)| parse_embedded(file, body))
+        .find(|m| m.name == name)
+}
+
 fn parse_embedded(file: &str, body: &str) -> SkillManifest {
     toml::from_str(body)
         .unwrap_or_else(|e| panic!("embedded skill manifest {file} does not parse: {e}"))

@@ -1664,6 +1664,17 @@ struct ResolvedAxes {
 /// gets no cell for it: no call, no audit row, no `zero_streak`.
 const CODE_MODE_MACRO_AXES: &[&str] = &["correctness", "security", "testing-antipatterns"];
 
+/// ponytail: QUORUM_DEEP_AXES=1 prototype gate. The axes `--deep` asks
+/// about for a file; empty (main's behaviour) unless the variable is `1`
+/// and the candidates turns are on.
+fn deep_axes_cfg(candidates: bool, file: &str, source: &str) -> Vec<agent::DeepAxis> {
+    if candidates && std::env::var(agent::ENV_DEEP_AXES).as_deref() == Ok("1") {
+        agent::deep_axes_for(file, source)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Every bundled axis, what `--axes audit` names.
 const AUDIT_AXES: &[&str] = &[
     "correctness",
@@ -4177,6 +4188,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
+                    axes: deep_axes_cfg(deep_candidates, &file_path.to_string_lossy(), &source),
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4602,6 +4614,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
+                    axes: deep_axes_cfg(deep_candidates, &file_display, &source),
                     ..agent::AgentConfig::default()
                 };
                     let model = deep_model(&pipeline_cfg.models);

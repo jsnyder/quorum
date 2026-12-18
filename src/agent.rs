@@ -58,6 +58,9 @@ pub struct AgentConfig {
     /// ([`deep_candidates`]); the default here is off so a config built for
     /// a test states the mode it wants.
     pub candidates: bool,
+    /// ponytail: QUORUM_DEEP_AXES prototype. Non-empty (and `candidates`
+    /// on): one candidates turn per axis instead of one. Empty is main.
+    pub axes: Vec<DeepAxis>,
 }
 
 impl Default for AgentConfig {
@@ -69,6 +72,7 @@ impl Default for AgentConfig {
             max_code_bytes: 100_000,
             whole_diff: None,
             candidates: false,
+            axes: Vec::new(),
         }
     }
 }
@@ -552,6 +556,7 @@ fn run_agent_turns(
                         file_path,
                         tools.root(),
                         &reads,
+                        &config.axes,
                     );
                 }
                 return crate::review::parse_llm_response(&text, model);
@@ -613,6 +618,7 @@ fn run_agent_turns(
                             file_path,
                             tools.root(),
                             &reads,
+                            &config.axes,
                         );
                     }
                     return force_final_turn(
@@ -638,6 +644,7 @@ fn run_agent_turns(
             file_path,
             tools.root(),
             &reads,
+            &config.axes,
         );
     }
     force_final_turn(
@@ -898,10 +905,33 @@ const UNCONFIRMED_TITLE_PREFIX: &str = "Unconfirmed: ";
 /// another file may have none. Anything else, a verdict outside the three,
 /// or an answer that is not a list of verdicts, is an error that fails the
 /// file. `candidate_files` is each candidate's `file`, in list order.
+#[cfg(test)]
 fn parse_verdicts(
     text: &str,
     model: &str,
     candidate_files: &[Option<String>],
+    file_path: &str,
+    tool_root: Option<&std::path::Path>,
+    counts: &mut CandidateCounts,
+) -> anyhow::Result<Vec<Finding>> {
+    parse_verdicts_with_axes(
+        text,
+        model,
+        candidate_files,
+        &[],
+        file_path,
+        tool_root,
+        counts,
+    )
+}
+
+/// ponytail: [`parse_verdicts`] plus each candidate's axis (deep-axes
+/// prototype), which replaces its finding's category. Empty: no change.
+fn parse_verdicts_with_axes(
+    text: &str,
+    model: &str,
+    candidate_files: &[Option<String>],
+    candidate_axes: &[Option<String>],
     file_path: &str,
     tool_root: Option<&std::path::Path>,
     counts: &mut CandidateCounts,
@@ -1024,6 +1054,9 @@ fn parse_verdicts(
                         });
                     f["confidence"] = serde_json::json!(capped);
                 }
+                if let Some(Some(axis)) = candidate_axes.get(c - 1) {
+                    f["category"] = serde_json::json!(axis);
+                }
                 kept.push(f);
             }
             None | Some(serde_json::Value::Null) => anyhow::bail!(
@@ -1134,31 +1167,80 @@ fn candidates_then_verify(
     file_path: &str,
     tool_root: &std::path::Path,
     reads: &[String],
+    axes: &[DeepAxis],
 ) -> anyhow::Result<Vec<Finding>> {
     let mut counts = CandidateCounts::default();
     let mut stage = "candidates";
     let result = (|| {
-        messages.push(serde_json::json!({
-            "role": "user",
-            "content": format!("{lead} {CANDIDATES_PROMPT}")
-        }));
-        let listed = text_turn(reviewer, messages, model, usage, stage)?;
-        let listed_candidates = parse_candidates(&listed)?;
-        counts.undescribed = listed_candidates.iter().filter(|c| !c.described).count();
-        let candidate_files: Vec<Option<String>> =
-            listed_candidates.into_iter().map(|c| c.file).collect();
-        counts.candidates = candidate_files.len();
-        if counts.candidates == 0 {
-            return Ok(Vec::new());
-        }
+        let mut candidate_axes: Vec<Option<String>> = Vec::new();
+        let candidate_files: Vec<Option<String>> = if axes.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": format!("{lead} {CANDIDATES_PROMPT}")
+            }));
+            let listed = text_turn(reviewer, messages, model, usage, stage)?;
+            let listed_candidates = parse_candidates(&listed)?;
+            counts.undescribed = listed_candidates.iter().filter(|c| !c.described).count();
+            let files: Vec<Option<String>> =
+                listed_candidates.into_iter().map(|c| c.file).collect();
+            counts.candidates = files.len();
+            if counts.candidates == 0 {
+                return Ok(Vec::new());
+            }
+            messages.push(serde_json::json!({"role": "assistant", "content": listed}));
+            files
+        } else {
+            // ponytail: QUORUM_DEEP_AXES prototype. One candidates turn per
+            // axis, each appended to the same history, then a merged list.
+            let mut union: Vec<serde_json::Value> = Vec::new();
+            let mut per_axis: Vec<String> = Vec::new();
+            for (i, axis) in axes.iter().enumerate() {
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": axis_candidates_prompt(lead, axes, i)
+                }));
+                let listed = text_turn(reviewer, messages, model, usage, stage)?;
+                let items = parse_axis_candidates(&listed, &axis.name)?;
+                per_axis.push(format!("{} {}", axis.name, items.len()));
+                messages.push(serde_json::json!({"role": "assistant", "content": listed}));
+                union.extend(items);
+            }
+            let merged = dedupe_candidates(union);
+            eprintln!(
+                "Deep axes: {}: {} candidates; {} after dedupe",
+                sanitize_path_for_prompt(file_path),
+                per_axis.join(", "),
+                merged.len()
+            );
+            counts.candidates = merged.len();
+            if merged.is_empty() {
+                return Ok(Vec::new());
+            }
+            for c in &merged {
+                candidate_axes.push(c.get("axis").and_then(|a| a.as_str()).map(str::to_string));
+            }
+            let files = merged
+                .iter()
+                .map(|c| c.get("file").and_then(|f| f.as_str()).map(str::to_string))
+                .collect();
+            // ponytail: the merged list is put in the history as an
+            // assistant message the model never wrote, so VERIFY_PROMPT's
+            // "your list above" has one list to index. No model call.
+            messages.push(serde_json::json!({"role": "user", "content": MERGE_PROMPT}));
+            messages.push(serde_json::json!({
+                "role": "assistant",
+                "content": serde_json::Value::Array(merged).to_string()
+            }));
+            files
+        };
         stage = "verify";
-        messages.push(serde_json::json!({"role": "assistant", "content": listed}));
         messages.push(serde_json::json!({"role": "user", "content": VERIFY_PROMPT}));
         let judged = text_turn(reviewer, messages, model, usage, stage)?;
-        parse_verdicts(
+        parse_verdicts_with_axes(
             &judged,
             model,
             &candidate_files,
+            &candidate_axes,
             file_path,
             Some(tool_root),
             &mut counts,
@@ -1169,6 +1251,164 @@ fn candidates_then_verify(
         candidates_line(file_path, &counts, result.is_err().then_some(stage), reads)
     );
     result
+}
+
+// ---------------------------------------------------------------------------
+// ponytail: QUORUM_DEEP_AXES prototype (throwaway). One shared investigation,
+// one candidates turn per axis, one verify turn over the deduped union.
+// ---------------------------------------------------------------------------
+
+/// The environment switch for the prototype: `1` is on, anything else off.
+// ponytail: no validation of other values, no CLI flag.
+pub const ENV_DEEP_AXES: &str = "QUORUM_DEEP_AXES";
+
+/// One axis of a deep review: its name (the manifest's `axis`) and the part
+/// of its manifest prompt that says what it looks for and must not report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepAxis {
+    pub name: String,
+    pub guidance: String,
+}
+
+/// A manifest's primary prompt up to its output-format section ("For each
+/// ... construct a finding with:"), which the candidates format replaces.
+// ponytail: cut on a text marker the three default manifests share.
+fn axis_guidance(primary: &str) -> String {
+    let end = primary.find("\nFor each ").unwrap_or(primary.len());
+    primary[..end].trim().to_string()
+}
+
+/// The axes a deep review asks about for this file: the default set, a
+/// `test_files_only` axis only when the file is test code, as standard mode
+/// selects them.
+// ponytail: built-in manifests and the primary prompt only; `--axes`,
+// `.quorum/review.toml` scopes, `$QUORUM_HOME/skills` overrides and the
+// per-provider prompt overrides are not consulted.
+pub fn deep_axes_for(file_path: &str, source: &str) -> Vec<DeepAxis> {
+    let is_test = quorum::skill_executor::ReviewFile::is_test_source(file_path, source);
+    crate::CODE_MODE_MACRO_AXES
+        .iter()
+        .filter_map(|name| crate::skill_manifest::embedded_manifest(name))
+        .filter(|m| is_test || !m.test_files_only)
+        .map(|m| DeepAxis {
+            name: serde_json::to_value(&m.axis)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or(m.name),
+            guidance: axis_guidance(&m.prompts.primary),
+        })
+        .collect()
+}
+
+fn axis_names(axes: &[DeepAxis]) -> String {
+    axes.iter()
+        .map(|a| a.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Appended to the system prompt, so the one investigation serves every axis.
+fn axes_investigation_sentence(axes: &[DeepAxis]) -> String {
+    format!(
+        "\n\nWhen the investigation ends you will be asked for suspects on each of these review axes in turn: {}; investigate with all of them in mind.",
+        axis_names(axes)
+    )
+}
+
+/// The candidates turn for `axes[i]`: the axis's own guidance, then the
+/// unchanged [`CANDIDATES_PROMPT`]. `lead` opens the first one only.
+fn axis_candidates_prompt(lead: &str, axes: &[DeepAxis], i: usize) -> String {
+    let axis = &axes[i];
+    let opening = if i == 0 {
+        format!(
+            "{lead} You will list candidates once per review axis ({}), one axis per turn. ",
+            axis_names(axes)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{opening}Axis {} of {}: {name}. This turn covers only this axis. Its guidance, from the {name} reviewer \
+         (where it asks for findings, give candidates in the format below instead):\n\n\
+         <axis_guidance>\n{}\n</axis_guidance>\n\n\
+         {CANDIDATES_PROMPT} List only suspects that belong to the {name} axis; the other axes have their own turn.",
+        i + 1,
+        axes.len(),
+        axis.guidance,
+        name = axis.name,
+    )
+}
+
+/// What stands in for "merge your lists" before the verify turn.
+const MERGE_PROMPT: &str = "Merge your candidate lists above into one list, each candidate once, \
+     with the axis that raised it.";
+
+/// One axis's candidates as JSON objects, each stamped with the axis.
+fn parse_axis_candidates(text: &str, axis: &str) -> anyhow::Result<Vec<serde_json::Value>> {
+    let items = extract_json(text)
+        .and_then(|v| json_list(v, "candidates"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("agent: candidates turn ({axis}) did not answer with a JSON array")
+        })?;
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let mut o = match item {
+                serde_json::Value::Object(o) => o,
+                other => {
+                    let mut o = serde_json::Map::new();
+                    o.insert("mechanism".into(), other);
+                    o
+                }
+            };
+            o.insert("axis".into(), serde_json::json!(axis));
+            serde_json::Value::Object(o)
+        })
+        .collect())
+}
+
+/// Drop a candidate that names the same file, line and mechanism as an
+/// earlier one; the first axis to raise it keeps it.
+// ponytail: "same mechanism" is word overlap (Jaccard >= 0.5 on words of
+// four letters or more); candidates without a line need identical words.
+fn dedupe_candidates(candidates: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    type Key = (String, Option<i64>, std::collections::BTreeSet<String>);
+    let key = |c: &serde_json::Value| -> Key {
+        let file = c.get("file").and_then(|f| f.as_str()).unwrap_or("").trim();
+        let words = c
+            .get("mechanism")
+            .map(|m| m.to_string().to_lowercase())
+            .unwrap_or_default()
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| w.len() >= 4)
+            .map(str::to_string)
+            .collect();
+        (
+            file.strip_prefix("./").unwrap_or(file).to_string(),
+            c.get("line").and_then(|l| l.as_i64()),
+            words,
+        )
+    };
+    let mut seen: Vec<Key> = Vec::new();
+    let mut kept = Vec::new();
+    for c in candidates {
+        let k = key(&c);
+        let dup = seen.iter().any(|s| {
+            if s.0 != k.0 || s.1 != k.1 {
+                return false;
+            }
+            if k.1.is_none() {
+                return s.2 == k.2;
+            }
+            let union = s.2.union(&k.2).count();
+            union > 0 && s.2.intersection(&k.2).count() * 2 >= union
+        });
+        if !dup {
+            seen.push(k);
+            kept.push(c);
+        }
+    }
+    kept
 }
 
 /// Sanitize a path for safe interpolation into an LLM prompt. Strips control
@@ -1219,6 +1459,9 @@ fn deep_system_message(file_path: &str, config: &AgentConfig) -> String {
     let mut prompt = agent_system_prompt(file_path);
     if config.candidates {
         prompt.push_str(NOTES_INSTRUCTION);
+        if !config.axes.is_empty() {
+            prompt.push_str(&axes_investigation_sentence(&config.axes));
+        }
     }
     match config.whole_diff.as_deref() {
         Some(whole) => format!("{whole}\n\n{prompt}"),
@@ -2684,6 +2927,81 @@ mod tests {
             candidates: true,
             ..AgentConfig::default()
         }
+    }
+
+    // -- ponytail: QUORUM_DEEP_AXES prototype --
+
+    #[test]
+    fn deep_axes_ask_one_candidates_turn_per_axis_then_verify_the_deduped_union() {
+        let axes = deep_axes_for("src/a.py", "x = 1\n");
+        assert_eq!(axis_names(&axes), "correctness, security");
+        assert_eq!(
+            axis_names(&deep_axes_for("tests/test_a.py", "def test_x(): pass\n")),
+            "correctness, security, testing"
+        );
+        // The guidance is the manifest's text, minus its output format.
+        assert!(
+            axes[0]
+                .guidance
+                .starts_with("You are a correctness-focused")
+        );
+        assert!(axes[0].guidance.contains("LANE GATE"));
+        assert!(axes[0].guidance.contains("Do NOT report:"));
+        assert!(!axes[0].guidance.contains("construct a finding with"));
+
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let correctness = r#"[{"file":"a.py","line":1,"mechanism":"unchecked index panics on empty input","evidence":"e"}]"#;
+        // The first repeats correctness's candidate; the second is new.
+        let security = r#"[{"file":"a.py","line":1,"mechanism":"index is unchecked and panics on an empty input","evidence":"e"},
+            {"file":"a.py","line":2,"mechanism":"shell command built from user text","evidence":"e"}]"#;
+        let verdicts = format!(
+            r#"[{{"candidate":1,"verdict":"confirmed","reason":"r","finding":{}}},
+                {{"candidate":2,"verdict":"confirmed","reason":"r","finding":{}}}]"#,
+            finding_json("panic", 0.9),
+            finding_json("injection", 0.9)
+        );
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(LlmTurnResult::FinalContent(correctness.into()), None, None),
+            answer(LlmTurnResult::FinalContent(security.into()), None, None),
+            answer(LlmTurnResult::FinalContent(verdicts), None, None),
+        ]);
+        let config = AgentConfig {
+            axes: axes.clone(),
+            ..candidates_config()
+        };
+        let findings = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config)
+            .findings
+            .unwrap();
+        let requests = reviewer.requests();
+        assert_eq!(requests.len(), 4, "loop, two axis turns, verify");
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.contains("review axes in turn: correctness, security;"));
+        let first = last_message(&requests[1])["content"].as_str().unwrap();
+        assert!(first.starts_with("You've reached the investigation limit. "));
+        assert!(first.contains("Axis 1 of 2: correctness."));
+        assert!(first.contains(&axes[0].guidance) && first.contains(CANDIDATES_PROMPT));
+        let second = last_message(&requests[2])["content"].as_str().unwrap();
+        assert!(second.starts_with("Axis 2 of 2: security."));
+        assert!(second.contains(&axes[1].guidance) && !second.contains(&axes[0].guidance));
+        // Each turn extends the one before it: one cacheable prefix.
+        let prior = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(
+            &requests[2]["messages"].as_array().unwrap()[..prior.len()],
+            prior.as_slice()
+        );
+        // Verify sees one merged list of two, not three.
+        let msgs = requests[3]["messages"].as_array().unwrap();
+        assert_eq!(last_message(&requests[3])["content"], VERIFY_PROMPT);
+        let merged: Vec<serde_json::Value> =
+            serde_json::from_str(msgs[msgs.len() - 2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0]["axis"], "correctness");
+        assert_eq!(merged[1]["axis"], "security");
+        // The axis is the finding's category, whatever the model wrote ("c").
+        let categories: Vec<&str> = findings.iter().map(|f| f.category.as_str()).collect();
+        assert_eq!(categories, ["correctness", "security"]);
     }
 
     const THREE_CANDIDATES: &str = r#"[
