@@ -216,3 +216,23 @@ fn the_variable_is_not_read_by_a_run_without_axes() {
     assert!(matches!(code, Some(0..=2)), "review failed: {stderr}");
     assert!(!sent.is_empty(), "{stderr}");
 }
+
+/// An AST-only run (no API key) resolves the axes but sends no axis call,
+/// so it does not read the variable either (CI quorum review on #885).
+#[test]
+fn the_variable_is_not_read_by_an_ast_only_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = subject(tmp.path());
+    let home = tempfile::tempdir().unwrap();
+    let out = support::quorum(home.path())
+        .env("QUORUM_STD_CANDIDATES", "yes")
+        .args(["review", "--json"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "AST-only review failed: {stderr}"
+    );
+}

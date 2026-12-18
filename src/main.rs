@@ -4026,10 +4026,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     // #883: the axes ask each call to enumerate candidates first, unless
     // --no-candidates or QUORUM_STD_CANDIDATES=0. Read once per run, before
-    // any model call, and only by a run that uses the axes (as #882 reads
-    // QUORUM_DEEP_CANDIDATES only under --deep); a value other than 0 or 1,
-    // a non-UTF-8 one included, is exit 3.
-    let std_candidates = if resolved_axes.is_some() {
+    // any model call, and only by a run that sends axis calls (axes
+    // resolved and a model configured; as #882 reads QUORUM_DEEP_CANDIDATES
+    // only under --deep); a value other than 0 or 1, a non-UTF-8 one
+    // included, is exit 3.
+    let std_candidates = if resolved_axes.is_some() && llm_client.is_some() {
         let lookup = |k: &str| match std::env::var(k) {
             Ok(v) => Some(v),
             Err(std::env::VarError::NotPresent) => None,

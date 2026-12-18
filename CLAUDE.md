@@ -73,7 +73,7 @@ QUORUM_HOME=/path/to/state                     # state dir (default ~/.quorum): 
 QUORUM_STD_CANDIDATES=0                        # (or `--no-candidates`) send the axes without the candidates
                                                # instruction (#883), byte for byte what pre-#883 builds sent.
                                                # Unset, empty or 1 is on; anything else is exit 3. Read only
-                                               # by a run that uses the axes.
+                                               # by a run that sends axis calls (axes and a model).
 QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the proxy's response cache so every call reaches
                                                # the provider. Required when A/B-ing models or validating
                                                # a new build against a fixture -- otherwise a cached replay
