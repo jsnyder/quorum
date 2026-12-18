@@ -588,6 +588,27 @@ path = "/tmp/broken"
         .unwrap();
     }
 
+    /// Rebuilds the index checked in under
+    /// `tests/fixtures/context/home-mini-rust/sources/mini-rust/`, which
+    /// `tests/context_injection.rs` copies into a review's state directory.
+    /// `quorum context index` refuses to run under `QUORUM_DISABLE_EMBEDDINGS`
+    /// (set on every `tests/support` spawn), and `context` is not in the lib
+    /// crate, so a binary test cannot build the index itself. The review path
+    /// queries it with the same 384-dim `HashEmbedder` that wrote it. Rerun
+    /// after an index schema change (the binary test goes red on a stale one):
+    ///
+    /// `cargo test --bin quorum regenerate_mini_rust_index_fixture -- --ignored`
+    #[test]
+    #[ignore = "rewrites a checked-in fixture"]
+    fn regenerate_mini_rust_index_fixture() {
+        let out = PathBuf::from("tests/fixtures/context/home-mini-rust");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        index_mini_rust_with_default_context(&out);
+        // The binary test writes its own sources.toml with an absolute path.
+        std::fs::remove_file(out.join("sources.toml")).unwrap();
+    }
+
     fn hash_query_embedder() -> crate::context::cli::ProdEmbedder {
         crate::context::cli::ProdEmbedder::Hash(HashEmbedder::new(384))
     }
@@ -651,7 +672,7 @@ path = "/tmp/broken"
     /// would still get the nearest vector neighbour injected: relevance is
     /// min-max normalised per source and a language match adds 0.5, so that
     /// neighbour scores about 0.9. That was true before multi-source too and
-    /// is not fixed here (#877, "Not fixed by that").
+    /// is not fixed here (filed as #879).
     #[test]
     fn default_config_injects_nothing_for_an_unrelated_file() {
         let dir = tempdir().unwrap();
