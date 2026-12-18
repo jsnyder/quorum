@@ -4320,7 +4320,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 )
                 .await
             } else {
-                if !use_skills {
+                if !use_skills && !deep_excluded {
                     eprintln!(
                         "Note: No AST support for {}, using LLM-only review",
                         file_path.display()

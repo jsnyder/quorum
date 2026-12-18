@@ -616,6 +616,20 @@ fn deep_does_not_send_a_file_a_scope_excludes() {
     let excluded = scope_excluded(&out);
     assert_eq!(excluded.len(), 1, "{stderr}");
     assert!(excluded[0].ends_with("fixtures/planted.rs"), "{excluded:?}");
+    assert!(
+        stderr.contains("1 file(s) not sent to the model by .quorum/review.toml"),
+        "{stderr}"
+    );
+
+    // A file with no AST support is kept from the agent too, and the run
+    // does not claim an "LLM-only review" of a file it sends nowhere.
+    let other = fixture.with_file_name("notes.txt");
+    std::fs::write(&other, "plain text\n").unwrap();
+    let (out, sent) = deep_review(&[&other], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 0, "{stderr}");
+    assert_eq!(scope_excluded(&out).len(), 1, "{stderr}");
+    assert!(!stderr.contains("LLM-only review"), "{stderr}");
 }
 
 /// For `--deep` a scope only decides whether the file is reviewed at all
