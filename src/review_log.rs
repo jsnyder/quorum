@@ -635,8 +635,14 @@ impl ReviewLog {
 
     // ── Helpers ────────────────────────────────────────────────────────
 
+    /// Also drops `--deep`'s "Unconfirmed: " label (#882): a status, not
+    /// evidence that two titles name the same finding.
     fn normalize_title(s: &str) -> String {
-        s.replace(['`', '*'], "").replace('_', " ").to_lowercase()
+        let n = s.replace(['`', '*'], "").replace('_', " ").to_lowercase();
+        match n.strip_prefix("unconfirmed: ") {
+            Some(rest) => rest.to_string(),
+            None => n,
+        }
     }
 
     // ── Finding-ID resolution ──────────────────────────────────────────
@@ -2745,6 +2751,29 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    /// The shared "Unconfirmed:" label is not evidence that two titles are
+    /// the same finding (CodeRabbit on #884: it alone scored about 0.43).
+    #[test]
+    fn resolve_finding_id_ignores_the_unconfirmed_label_as_evidence() {
+        let dir = TempDir::new().unwrap();
+        let log = sqlite_review_log(&dir);
+        let mut record = sample_record();
+        record.finding_ids = vec!["F1".into()];
+        let meta = vec![FindingMeta {
+            id: "F1".into(),
+            title: "Unconfirmed: Deadlock".into(),
+            file_path: "src/auth.rs".into(),
+            rule_id: None,
+            ..Default::default()
+        }];
+        log.record_with_meta(&record, &meta).unwrap();
+        assert_eq!(
+            log.resolve_finding_id("src/auth.rs", "Unconfirmed: Overflow")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

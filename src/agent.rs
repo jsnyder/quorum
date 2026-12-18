@@ -713,6 +713,13 @@ fn in_file_under_review(candidate_file: Option<&str>, file_path: &str) -> bool {
     let Some(file) = candidate_file.map(str::trim).filter(|f| !f.is_empty()) else {
         return true;
     };
+    // ponytail: `..` is not resolved; such a path owes a finding.
+    if std::path::Path::new(file)
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
     let parts = |p: &str| -> Vec<String> {
         std::path::Path::new(p.strip_prefix("./").unwrap_or(p))
             .components()
@@ -879,10 +886,10 @@ fn parse_verdicts(
                 counts.refuted += 1;
                 continue;
             }
-            other => anyhow::bail!(
-                "agent: verify turn: verdict {}: {:?} is not confirmed, unconfirmed or refuted",
-                i + 1,
-                crate::redact::for_log(other, 40)
+            // The label is model text, so it is not echoed.
+            _ => anyhow::bail!(
+                "agent: verify turn: verdict {}: not confirmed, unconfirmed or refuted",
+                i + 1
             ),
         };
         match v.finding {
@@ -969,7 +976,12 @@ fn candidates_line(
         } else {
             let mut per_tool: Vec<(&str, usize)> = Vec::new();
             for name in reads {
-                match per_tool.iter_mut().find(|(n, _)| n == name) {
+                // An unknown name is model text: count it, never echo it.
+                let name = match name.as_str() {
+                    known @ ("read_file" | "grep" | "list_files") => known,
+                    _ => "other",
+                };
+                match per_tool.iter_mut().find(|(n, _)| *n == name) {
                     Some((_, k)) => *k += 1,
                     None => per_tool.push((name, 1)),
                 }
@@ -3035,6 +3047,14 @@ mod tests {
             );
         }
         assert!(in_file_under_review(Some("/repo/src/a.rs"), "src/a.rs"));
+        // A path with `..` cannot be compared without resolving it, so it
+        // owes a finding rather than claiming the other-file exemption
+        // (CodeRabbit on #884).
+        assert!(in_file_under_review(
+            Some("../other/b.rs"),
+            "/repo/src/a.rs"
+        ));
+        assert!(in_file_under_review(Some("src/../b.rs"), "/repo/src/a.rs"));
     }
 
     /// An unconfirmed finding is labelled in its title, which every output
@@ -3093,7 +3113,10 @@ mod tests {
             &mut counts,
         )
         .unwrap_err();
-        assert!(err.to_string().contains("likely"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "agent: verify turn: verdict 1: not confirmed, unconfirmed or refuted"
+        );
     }
 
     #[test]
@@ -3153,6 +3176,13 @@ mod tests {
     /// grep patterns and paths are model-chosen repository text, and stderr
     /// is kept by CI logs and eval results (CodeRabbit on #884).
     fn the_diagnostics_line_counts_verdicts_and_reads() {
+        // A tool name the registry does not know is model text: it is
+        // counted as "other", never echoed (CodeRabbit on #884).
+        let odd: Vec<String> = vec!["read_file".into(), "src/secret_plan.rs".into()];
+        assert!(
+            candidates_line("a.rs", &CandidateCounts::default(), Some("verify"), &odd)
+                .ends_with("reads 2: read_file 1, other 1"),
+        );
         let reads: Vec<String> = ["read_file", "read_file", "grep", "list_files", "grep"]
             .map(String::from)
             .to_vec();
