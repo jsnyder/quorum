@@ -704,8 +704,8 @@ struct Candidate {
 /// One verdict from the verify turn.
 #[derive(serde::Deserialize)]
 struct Verdict {
-    /// The candidate's 1-based position in the list. Optional: a verdict
-    /// without one is counted but not checked against the list.
+    /// The candidate's 1-based position in the list. Optional, but either
+    /// every verdict has one or none does (then they go by position).
     #[serde(default)]
     candidate: Option<usize>,
     verdict: String,
@@ -791,6 +791,22 @@ fn parse_verdicts(
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
         .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
+    let indexed = items
+        .iter()
+        .filter(|v| v.get("candidate").is_some_and(|c| !c.is_null()))
+        .count();
+    if indexed != 0 && indexed != items.len() {
+        anyhow::bail!("agent: verify turn: some verdicts have a candidate index and some do not");
+    }
+    // Without indices the verdicts are taken by position: more of them than
+    // candidates would hide a skipped one from the "without a verdict" count.
+    if indexed == 0 && items.len() > counts.candidates {
+        anyhow::bail!(
+            "agent: verify turn: {} verdicts for {} candidates",
+            items.len(),
+            counts.candidates
+        );
+    }
     let mut kept: Vec<serde_json::Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, item) in items.into_iter().enumerate() {
@@ -2827,8 +2843,9 @@ mod tests {
 
     /// Two verdicts for one candidate would hide a skipped one from the
     /// "without a verdict" count (CodeRabbit on #884), so a repeated or
-    /// out-of-range `candidate` fails the verify turn. A verdict without an
-    /// index is counted but not checked.
+    /// out-of-range `candidate` fails the verify turn. Without indices the
+    /// verdicts are taken by position, so a mix of the two, or more verdicts
+    /// than candidates, fails it too (quorum on #884).
     #[test]
     fn a_repeated_or_out_of_range_candidate_index_fails_the_verify_turn() {
         let verdicts = |json: &str| {
@@ -2847,8 +2864,14 @@ mod tests {
         assert!(err.to_string().contains("candidate 3"), "{err}");
         let err = verdicts(r#"[{"candidate":0,"verdict":"refuted"}]"#).unwrap_err();
         assert!(err.to_string().contains("candidate 0"), "{err}");
-        let ok =
-            verdicts(r#"[{"candidate":2,"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap();
+        let err =
+            verdicts(r#"[{"candidate":2,"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap_err();
+        assert!(err.to_string().contains("some verdicts"), "{err}");
+        let err =
+            verdicts(r#"[{"verdict":"refuted"},{"verdict":"refuted"},{"verdict":"refuted"}]"#)
+                .unwrap_err();
+        assert!(err.to_string().contains("3 verdicts for 2"), "{err}");
+        let ok = verdicts(r#"[{"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap();
         assert_eq!(ok.refuted, 2);
     }
 
