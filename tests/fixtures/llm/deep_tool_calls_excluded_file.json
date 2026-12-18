@@ -1,0 +1,47 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-deep-tool-calls-excluded-file",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [
+          {
+            "id": "call_read_excluded",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\": \"fixtures/planted.rs\"}"
+            }
+          },
+          {
+            "id": "call_read_alias",
+            "type": "function",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\": \"src/../fixtures/planted.rs\"}"
+            }
+          },
+          {
+            "id": "call_grep",
+            "type": "function",
+            "function": {
+              "name": "grep",
+              "arguments": "{\"pattern\": \"planted\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 412,
+    "completion_tokens": 40,
+    "total_tokens": 452
+  }
+}

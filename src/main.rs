@@ -1095,6 +1095,27 @@ fn deep_tool_root(file_path: &std::path::Path) -> std::path::PathBuf {
     pipeline::find_project_root(file_path)
 }
 
+/// The deep agent's tools for a review of `file_path`, on both deep paths:
+/// rooted at the file's project, and keeping from the model what the
+/// repository's review config keeps from it (#891).
+fn deep_tools(
+    file_path: &std::path::Path,
+    exclusions: &std::sync::Arc<tools::ModelExclusions>,
+) -> tools::ToolRegistry {
+    tools::ToolRegistry::new(&deep_tool_root(file_path)).with_exclusions(exclusions.clone())
+}
+
+/// The stderr note for what the deep tools withheld in a run (#891), or
+/// `None` when they withheld nothing. An exclusion is announced, not hidden.
+fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
+    let (reads, grepped) = (exclusions.refused_reads(), exclusions.grep_skipped());
+    (reads + grepped > 0).then(|| {
+        format!(
+            "Note: .quorum/review.toml keeps some files from the model, so the deep agent's tools withheld them: {reads} read_file call(s) refused, {grepped} file(s) not searched by grep."
+        )
+    })
+}
+
 /// Parse whatever `quorum review` wrote into a flat finding list.
 ///
 /// #496: this accepted a bare `[Finding, ...]` and an object with a `files`
@@ -1362,6 +1383,9 @@ struct RepoScopes {
     /// Files a scope left with nothing to ask the model, for the summary
     /// line, the JSON `_meta` and the PR review body.
     excluded: std::sync::Mutex<Vec<String>>,
+    /// Configs the deep tools met that the run cannot use (#891), each with
+    /// its error: reported after the run, which then exits 3.
+    tool_config_errors: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Read `.HA_VERSION` files (#845), by the directory that holds one.
     ha_versions: std::sync::Mutex<
         std::collections::HashMap<std::path::PathBuf, Result<Option<String>, String>>,
@@ -1372,6 +1396,7 @@ impl RepoScopes {
     fn new(available: Vec<crate::skill_manifest::LoadedSkill>, apply: bool) -> Self {
         Self {
             ha_versions: Default::default(),
+            tool_config_errors: Default::default(),
             configs: Default::default(),
             available,
             apply,
@@ -1517,13 +1542,91 @@ impl RepoScopes {
     /// Known before the pipeline runs so that nothing else (the judge) sends
     /// the file either.
     fn asks_nothing(&self, file: &std::path::Path, source: &str) -> bool {
+        self.asks_nothing_when(file, || {
+            quorum::skill_executor::ReviewFile::is_test_source(&file.to_string_lossy(), source)
+        })
+    }
+
+    /// [`Self::asks_nothing`] with the "is it a test?" answer computed only
+    /// when a test-only axis makes it matter.
+    fn asks_nothing_when(&self, file: &std::path::Path, is_test: impl Fn() -> bool) -> bool {
         self.skills_for(file).is_some_and(|skills| {
-            let is_test =
-                quorum::skill_executor::ReviewFile::is_test_source(&file.to_string_lossy(), source);
             skills
                 .iter()
-                .all(|s| s.manifest.test_files_only && !is_test)
+                .all(|s| s.manifest.test_files_only && !is_test())
         })
+    }
+
+    /// Whether the deep agent's tools keep `file` from the model (#891): the
+    /// same decision that keeps it from review ([`Self::asks_nothing`]),
+    /// asked about a file the agent reaches for while reviewing another one.
+    ///
+    /// Whether it is a test is asked of the file's name and content only,
+    /// never of the directories above it. The review asks about the path as
+    /// typed (`helpers.py` from inside `tests/`, or an absolute path under
+    /// `~/test/`; not fixed here: #898), which this cannot know, so it takes
+    /// the answer no spelling can be stricter than: a file the review could
+    /// have excluded is never served. The cost is a test with no test name
+    /// and no test marker under a test-only scope, which is withheld. The
+    /// content is read only when a test-only axis needs to know and the
+    /// name does not say, and then at most [`TOOL_TEST_SCAN_LIMIT`] bytes: a
+    /// larger file is not shown to be a test, so it is kept from the model.
+    ///
+    /// Fails closed, and says so: the agent can reach a file under a nested
+    /// config that startup validation never saw (no reviewed file is under
+    /// it). One that does not load, or names an axis that does not exist,
+    /// keeps its files from the model and is recorded for
+    /// [`Self::tool_config_errors`]. So does a file that cannot be read to
+    /// decide (not shown to be a test).
+    fn keeps_from_tools(&self, file: &std::path::Path) -> bool {
+        if !self.apply {
+            return false;
+        }
+        let Some(root) = review_config::find_config_root(file) else {
+            return false;
+        };
+        let usable = self.load_cached(&root).and_then(|cfg| {
+            if self.available.is_empty() {
+                return Ok(());
+            }
+            validate_repo_scopes(&cfg, &self.available)
+        });
+        if let Err(e) = usable {
+            let path = root.join(".quorum/review.toml").display().to_string();
+            let e = if e.contains(&path) {
+                e
+            } else {
+                format!("{path}: {e}")
+            };
+            self.tool_config_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(e);
+            return true;
+        }
+        let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return true;
+        };
+        let is_test = std::cell::OnceCell::new();
+        self.asks_nothing_when(file, || {
+            *is_test.get_or_init(|| {
+                use quorum::skill_executor::ReviewFile;
+                ReviewFile::is_test_source(&name, "")
+                    || read_at_most(file, TOOL_TEST_SCAN_LIMIT).is_some_and(|bytes| {
+                        ReviewFile::is_test_source(&name, &String::from_utf8_lossy(&bytes))
+                    })
+            })
+        })
+    }
+
+    /// The configs [`Self::keeps_from_tools`] could not use, with why.
+    fn tool_config_errors(&self) -> Vec<String> {
+        self.tool_config_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Whether the whole diff (#800) leaves `file` out: a scope keeps it
@@ -1584,6 +1687,24 @@ impl RepoScopes {
         v.dedup();
         v
     }
+}
+
+/// Most bytes of a file [`RepoScopes::keeps_from_tools`] reads to learn
+/// whether it is a test (#891). The agent chooses the path, so the read is
+/// bounded like the tools' own.
+const TOOL_TEST_SCAN_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// The whole of `file` when it is at most `limit` bytes; `None` when it is
+/// larger or cannot be read. Never holds more than `limit + 1` bytes.
+fn read_at_most(file: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// Axis names from a scope, resolved the way `--axes` resolves them: set
@@ -3959,6 +4080,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             scopes.asks_nothing(file, source)
         })
     });
+    // #891: one value for the run, so both deep paths count into it.
+    let deep_exclusions = std::sync::Arc::new(tools::ModelExclusions::new({
+        let scopes = repo_scopes.clone();
+        move |file: &std::path::Path| scopes.keeps_from_tools(file)
+    }));
     // #845: the framework versions each file's repository states, for
     // Context7. Not a scope: applied whatever selected the axes.
     pipeline_cfg.framework_versions = Some({
@@ -4191,8 +4317,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
-                let project_root = deep_tool_root(file_path);
-                let tool_reg = tools::ToolRegistry::new(&project_root);
+                let tool_reg = deep_tools(file_path, &deep_exclusions);
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
@@ -4590,6 +4715,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let model_calls_failed = model_calls_failed.clone();
             let failed_deep_usage = failed_deep_usage.clone();
             let repo_scopes = repo_scopes.clone();
+            let deep_exclusions = deep_exclusions.clone();
             let cache_warmup = cache_warmup.clone();
 
             let handle = rt.spawn_blocking(move || {
@@ -4628,8 +4754,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
-                    let project_root = deep_tool_root(&file_path);
-                    let tool_reg = tools::ToolRegistry::new(&project_root);
+                    let tool_reg = deep_tools(&file_path, &deep_exclusions);
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
@@ -5007,6 +5132,20 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
 
     let review_duration = review_start.elapsed();
+    if let Some(note) = deep_tools_withheld_note(&deep_exclusions) {
+        eprintln!("{note}");
+    }
+    // #891: a config the agent's tools met that startup validation did not
+    // (no reviewed file is under it). Its files were kept from the model;
+    // the config is still broken, so the run says which and exits 3.
+    for e in repo_scopes.tool_config_errors() {
+        let e = quorum::redact::for_log(&e, 300);
+        eprintln!(
+            "Error: {e} (met by the deep agent's tools; the files it governs were kept from the model)"
+        );
+        had_errors = true;
+        failed_files.push(e);
+    }
     let review_incomplete = quorum::finding::ReviewIncomplete {
         axes_failed: skill_cells_failed.load(std::sync::atomic::Ordering::Relaxed),
         axes_total: skill_cells_total.load(std::sync::atomic::Ordering::Relaxed),
