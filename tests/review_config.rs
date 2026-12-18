@@ -870,13 +870,37 @@ fn deep_tools_keep_a_non_test_file_with_only_a_test_only_axis() {
     assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
 }
 
-/// #891: whether the fixture is a test is asked of its path in the
-/// repository, not of where the repository is checked out. Under a directory
-/// named `test`, every absolute path has a test component.
+/// #891: whether the fixture is a test is asked of its name and content,
+/// not of the directories above it. Under a directory named `test`, every
+/// absolute path has a test component.
 #[test]
 fn deep_tools_do_not_take_a_checkout_under_test_for_a_test() {
     let (_out, sent, stderr) =
         deep_review_reaching_for_fixture(TEST_ONLY, PLANTED, "test/repo", |_| {});
+    assert!(!reached_the_model(&sent), "{stderr}");
+    assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
+}
+
+/// #891, quorum on #897: nor of the directories above it inside the
+/// repository. The package is `tests/pkg` of a repository whose config is
+/// at its root, so the fixture's repository path has a `tests` component.
+/// A review started inside the package types `fixtures/planted.rs`, sees no
+/// test and excludes the file; the tools must not then serve it because its
+/// longer path looks like one.
+#[test]
+fn deep_tools_do_not_take_a_tests_directory_above_the_file_for_a_test() {
+    let (_out, sent, stderr) = deep_review_reaching_for_fixture("", PLANTED, "tests/pkg", |pkg| {
+        let repo = pkg.parent().unwrap().parent().unwrap();
+        std::fs::remove_dir_all(pkg.join(".git")).unwrap();
+        std::fs::remove_dir_all(pkg.join(".quorum")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".quorum")).unwrap();
+        std::fs::write(
+            repo.join(".quorum/review.toml"),
+            "[[scope]]\npaths = [\"tests/pkg/fixtures/**\"]\naxes = [\"testing-antipatterns\"]\n",
+        )
+        .unwrap();
+    });
     assert!(!reached_the_model(&sent), "{stderr}");
     assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
 }

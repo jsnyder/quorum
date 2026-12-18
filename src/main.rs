@@ -1561,13 +1561,16 @@ impl RepoScopes {
     /// same decision that keeps it from review ([`Self::asks_nothing`]),
     /// asked about a file the agent reaches for while reviewing another one.
     ///
-    /// `file` is canonical, so whether it is a test is asked of its path in
-    /// its repository: a checkout below a directory named `test` does not
-    /// make every file one, and a `tests/` directory inside it still counts
-    /// when the config sits in it. The file is read only when a test-only
-    /// axis needs to know and its path does not say, and then at most
-    /// [`TOOL_TEST_SCAN_LIMIT`] bytes of it: a larger one is not shown to be
-    /// a test, so it is kept from the model.
+    /// Whether it is a test is asked of the file's name and content only,
+    /// never of the directories above it. The review asks about the path as
+    /// typed (`helpers.py` from inside `tests/`, or an absolute path under
+    /// `~/test/`; not fixed here: #898), which this cannot know, so it takes
+    /// the answer no spelling can be stricter than: a file the review could
+    /// have excluded is never served. The cost is a test with no test name
+    /// and no test marker under a test-only scope, which is withheld. The
+    /// content is read only when a test-only axis needs to know and the
+    /// name does not say, and then at most [`TOOL_TEST_SCAN_LIMIT`] bytes: a
+    /// larger file is not shown to be a test, so it is kept from the model.
     ///
     /// Fails closed, and says so: the agent can reach a file under a nested
     /// config that startup validation never saw (no reviewed file is under
@@ -1601,16 +1604,16 @@ impl RepoScopes {
                 .insert(e);
             return true;
         }
-        let Some(rel) = review_config::relative_to_repository(file) else {
+        let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             return true;
         };
         let is_test = std::cell::OnceCell::new();
         self.asks_nothing_when(file, || {
             *is_test.get_or_init(|| {
                 use quorum::skill_executor::ReviewFile;
-                ReviewFile::is_test_source(&rel, "")
+                ReviewFile::is_test_source(&name, "")
                     || read_at_most(file, TOOL_TEST_SCAN_LIMIT).is_some_and(|bytes| {
-                        ReviewFile::is_test_source(&rel, &String::from_utf8_lossy(&bytes))
+                        ReviewFile::is_test_source(&name, &String::from_utf8_lossy(&bytes))
                     })
             })
         })
