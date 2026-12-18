@@ -359,16 +359,23 @@ pub struct OpenAiClient {
 /// `effort_flag` (`--reasoning-effort`; the daemon and MCP server pass
 /// `None`), else `QUORUM_REASONING_EFFORT`, else `low`. The daemon and MCP
 /// server used to build their own client and sent no effort at all.
+///
+/// The proxy-cache bypass is resolved here too, by
+/// [`Config::resolve_bypass_proxy_cache`](crate::config::Config::resolve_bypass_proxy_cache):
+/// `no_cache_flag` (`--no-cache`; `false` from the daemon and MCP server) or
+/// `QUORUM_BYPASS_PROXY_CACHE`. The MCP server used to ignore the variable.
 pub fn review_client(
     cfg: &crate::config::Config,
     effort_flag: Option<&str>,
+    no_cache_flag: bool,
 ) -> anyhow::Result<Option<OpenAiClient>> {
     let Some(api_key) = cfg.api_key.as_deref() else {
         return Ok(None);
     };
     Ok(Some(
         OpenAiClient::new(&cfg.base_url, api_key)?
-            .with_reasoning_effort(Some(cfg.resolve_reasoning_effort(effort_flag))),
+            .with_reasoning_effort(Some(cfg.resolve_reasoning_effort(effort_flag)))
+            .with_bypass_proxy_cache(cfg.resolve_bypass_proxy_cache(no_cache_flag)),
     ))
 }
 
@@ -1708,6 +1715,7 @@ mod tests {
             api_key: api_key.map(Into::into),
             model: "m".into(),
             reasoning_effort: env_effort.map(Into::into),
+            bypass_proxy_cache: false,
         }
     }
 
@@ -1715,11 +1723,11 @@ mod tests {
     /// QUORUM_REASONING_EFFORT, else the default, never nothing.
     #[test]
     fn review_client_without_flag_sends_env_effort_else_default() {
-        let c = review_client(&review_cfg(Some("sk"), Some("high")), None)
+        let c = review_client(&review_cfg(Some("sk"), Some("high")), None, false)
             .unwrap()
             .expect("a key builds a client");
         assert_eq!(c.reasoning_effort.as_deref(), Some("high"));
-        let c = review_client(&review_cfg(Some("sk"), None), None)
+        let c = review_client(&review_cfg(Some("sk"), None), None, false)
             .unwrap()
             .expect("a key builds a client");
         assert_eq!(c.reasoning_effort.as_deref(), Some("low"));
@@ -1727,16 +1735,30 @@ mod tests {
 
     #[test]
     fn review_client_flag_outranks_env() {
-        let c = review_client(&review_cfg(Some("sk"), Some("high")), Some("max"))
+        let c = review_client(&review_cfg(Some("sk"), Some("high")), Some("max"), false)
             .unwrap()
             .expect("a key builds a client");
         assert_eq!(c.reasoning_effort.as_deref(), Some("max"));
     }
 
+    /// The daemon and the MCP server pass no `--no-cache`: they bypass the
+    /// proxy cache exactly when QUORUM_BYPASS_PROXY_CACHE says so.
+    #[test]
+    fn review_client_bypasses_proxy_cache_on_env_or_flag() {
+        let mut cfg = review_cfg(Some("sk"), None);
+        let c = review_client(&cfg, None, false).unwrap().unwrap();
+        assert!(!c.bypass_proxy_cache);
+        let c = review_client(&cfg, None, true).unwrap().unwrap();
+        assert!(c.bypass_proxy_cache, "--no-cache");
+        cfg.bypass_proxy_cache = true;
+        let c = review_client(&cfg, None, false).unwrap().unwrap();
+        assert!(c.bypass_proxy_cache, "QUORUM_BYPASS_PROXY_CACHE");
+    }
+
     #[test]
     fn review_client_is_none_without_a_key() {
         assert!(
-            review_client(&review_cfg(None, Some("high")), None)
+            review_client(&review_cfg(None, Some("high")), None, false)
                 .unwrap()
                 .is_none()
         );

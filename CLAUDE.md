@@ -74,6 +74,9 @@ QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the pr
                                                # a new build against a fixture -- otherwise a cached replay
                                                # of the PREVIOUS build's answers looks like a fresh run
                                                # (a 1.7s review is a cache hit, not a fast reviewer).
+                                               # 1|true|yes|on or 0|false|no|off, any case; anything else is exit 3
+                                               # naming the variable. Read by review, the daemon and the MCP server
+                                               # through `llm_client::review_client` (the MCP server ignored it, #873).
 GITHUB_TOKEN=ghp_...                           # GitHub API token for PR comments
 
 # Embedding model (#565)

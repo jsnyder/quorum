@@ -3405,20 +3405,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     // Build LLM client if API key is available (implements both LlmReviewer and AgentReviewer)
     // Arc-wrapped for sharing across parallel file reviews
-    // Opt-in: tell the upstream proxy (e.g. LiteLLM) to skip its response
-    // cache so each call reaches the underlying provider. Useful when
-    // benchmarking, A/B comparing, or measuring upstream prompt-cache hit
-    // rate. Default off — production reviews keep the proxy's fast replay
-    // behavior.
-    let bypass_proxy_cache = opts.no_cache
-        || std::env::var("QUORUM_BYPASS_PROXY_CACHE")
-            .ok()
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
-    // `None` without an API key (AST-only). The reasoning effort is resolved
-    // inside `review_client`, as for the daemon and the MCP server.
+    // `None` without an API key (AST-only). The reasoning effort and the
+    // proxy-cache bypass (`--no-cache` / QUORUM_BYPASS_PROXY_CACHE: skip the
+    // proxy's response cache so each call reaches the provider, for A/B runs;
+    // default off) are resolved inside `review_client`, as for the daemon
+    // and the MCP server.
     let llm_client: Option<std::sync::Arc<llm_client::OpenAiClient>> =
-        match llm_client::review_client(&cfg, opts.reasoning_effort.as_deref()) {
-            Ok(c) => c.map(|c| std::sync::Arc::new(c.with_bypass_proxy_cache(bypass_proxy_cache))),
+        match llm_client::review_client(&cfg, opts.reasoning_effort.as_deref(), opts.no_cache) {
+            Ok(c) => c.map(std::sync::Arc::new),
             Err(e) => {
                 eprintln!("error: cannot construct LLM client: {e}");
                 return 3;

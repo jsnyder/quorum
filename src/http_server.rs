@@ -301,18 +301,14 @@ pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonSt
     let feedback_path = state_dir.join("feedback.jsonl");
     let feedback_store = FeedbackStore::new(feedback_path);
 
-    // The daemon holds ONE long-lived client, so cache-bypass is a process-level
-    // setting rather than a per-request one. Honour the env var at startup;
-    // `review --daemon --no-cache` is rejected outright rather than silently
+    // The daemon holds ONE long-lived client, so cache-bypass and reasoning
+    // effort are process-level settings rather than per-request ones:
+    // QUORUM_BYPASS_PROXY_CACHE and QUORUM_REASONING_EFFORT (both checked by
+    // `Config::load` above) are read once here, and `review --daemon
+    // --no-cache` / `--reasoning-effort` are refused rather than silently
     // ignored (see run_review_via_daemon).
-    let bypass_proxy_cache = std::env::var("QUORUM_BYPASS_PROXY_CACHE")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
-        .unwrap_or(false);
-    // The same goes for the reasoning effort: `review --daemon
-    // --reasoning-effort` is refused, and QUORUM_REASONING_EFFORT (checked by
-    // `Config::load` above) is read once here.
-    let llm_reviewer: Option<Box<dyn LlmReviewer>> = review_client(&config, None)?
-        .map(|c| Box::new(c.with_bypass_proxy_cache(bypass_proxy_cache)) as Box<dyn LlmReviewer>);
+    let llm_reviewer: Option<Box<dyn LlmReviewer>> =
+        review_client(&config, None, false)?.map(|c| Box::new(c) as Box<dyn LlmReviewer>);
 
     Ok(Arc::new(DaemonState {
         parse_cache: Arc::new(ParseCache::new(cache_capacity)),
@@ -373,6 +369,7 @@ mod tests {
                 api_key: None,
                 model: "test".into(),
                 reasoning_effort: None,
+                bypass_proxy_cache: false,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-http-test.jsonl")),
             llm_reviewer: None,

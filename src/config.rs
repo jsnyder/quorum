@@ -44,12 +44,24 @@ pub fn check_reasoning_effort(s: &str) -> Result<String, String> {
     }
 }
 
+/// An on/off environment value, case-insensitive; `None` when it is neither.
+fn parse_switch(v: &str) -> Option<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 pub struct Config {
     pub base_url: String,
     pub api_key: Option<String>,
     pub model: String,
     /// `QUORUM_REASONING_EFFORT`, checked at load. `None` when unset or empty.
     pub reasoning_effort: Option<String>,
+    /// `QUORUM_BYPASS_PROXY_CACHE`, checked at load: ask the proxy to skip
+    /// its response cache. `false` when unset or empty.
+    pub bypass_proxy_cache: bool,
 }
 
 impl Config {
@@ -87,12 +99,32 @@ impl Config {
             .transpose()
             .map_err(|e| anyhow::anyhow!("QUORUM_REASONING_EFFORT {e}"))?;
 
+        // Checked for the same reason: an unrecognised value (`TRUE`, `y`)
+        // used to read as "off", so the cache stayed on without a word.
+        let bypass_proxy_cache = match Self::get_trimmed(source, "QUORUM_BYPASS_PROXY_CACHE") {
+            None => false,
+            Some(v) => parse_switch(&v).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "QUORUM_BYPASS_PROXY_CACHE must be one of: 1, true, yes, on, 0, false, no, off \
+                     (got '{v}')"
+                )
+            })?,
+        };
+
         Ok(Config {
             base_url,
             api_key,
             model,
             reasoning_effort,
+            bypass_proxy_cache,
         })
+    }
+
+    /// Whether a client asks the proxy to skip its response cache:
+    /// `no_cache_flag` (`--no-cache`) or `QUORUM_BYPASS_PROXY_CACHE`. The
+    /// daemon and the MCP server have no flag and pass `false`.
+    pub fn resolve_bypass_proxy_cache(&self, no_cache_flag: bool) -> bool {
+        no_cache_flag || self.bypass_proxy_cache
     }
 
     /// The reasoning effort a client sends: `flag` (`--reasoning-effort`),
@@ -294,6 +326,36 @@ mod tests {
             DEFAULT_REASONING_EFFORT
         );
         assert_eq!(DEFAULT_REASONING_EFFORT, "low");
+    }
+
+    #[test]
+    fn config_bypass_proxy_cache_reads_on_and_off_values() {
+        for v in ["1", "true", "yes", "on", "TRUE", "On"] {
+            let c = Config::load(&source_from(&[("QUORUM_BYPASS_PROXY_CACHE", v)])).unwrap();
+            assert!(c.bypass_proxy_cache, "{v}");
+        }
+        for v in ["0", "false", "no", "off", "OFF", ""] {
+            let c = Config::load(&source_from(&[("QUORUM_BYPASS_PROXY_CACHE", v)])).unwrap();
+            assert!(!c.bypass_proxy_cache, "{v:?}");
+        }
+        assert!(!Config::load(&empty_source()).unwrap().bypass_proxy_cache);
+    }
+
+    #[test]
+    fn config_rejects_unknown_bypass_proxy_cache_naming_the_variable() {
+        let src = source_from(&[("QUORUM_BYPASS_PROXY_CACHE", "please")]);
+        let msg = Config::load(&src).err().expect("rejected").to_string();
+        assert!(msg.contains("QUORUM_BYPASS_PROXY_CACHE"), "{msg}");
+        assert!(msg.contains("'please'"), "{msg}");
+    }
+
+    #[test]
+    fn bypass_proxy_cache_resolves_flag_or_env() {
+        let unset = Config::load(&empty_source()).unwrap();
+        assert!(!unset.resolve_bypass_proxy_cache(false));
+        assert!(unset.resolve_bypass_proxy_cache(true));
+        let env = Config::load(&source_from(&[("QUORUM_BYPASS_PROXY_CACHE", "1")])).unwrap();
+        assert!(env.resolve_bypass_proxy_cache(false));
     }
 
     #[test]
