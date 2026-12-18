@@ -583,16 +583,17 @@ fn should_merge_into_cluster(tf: &TaggedFinding, seed: &TaggedFinding) -> bool {
 /// A model does not report one defect twice in one answer, so two findings
 /// from one cell are two defects and are never merged (#886). Merging them
 /// kept one description, the union of the ranges and the higher severity:
-/// in the eval, "End the workflow span when the ownership claim fails" was
-/// shown at `high` in place of "Release the lease if snapshot preparation
-/// fails".
+/// in the eval, "End the workflow span when the early ownership claim
+/// fails" was shown at `high` in place of "Release the lease if snapshot
+/// preparation fails". The cost: a model that does repeat itself in one
+/// answer is now shown twice.
 ///
 /// The cell is identified by `skill_run_id`, the ULID `execute_cell` mints
 /// per call and `tag_findings` stamps on every finding of that call. Skill
-/// name and model are not enough: they do not say which call. Under
-/// `--ensemble` each model is its own call with its own id, so the same
-/// skill on two models still merges. A finding with no id (anything not
-/// produced by a cell) is in no cell.
+/// name and model are not enough: they do not say which call. Each model
+/// is its own call with its own id (a fallback model too), so one skill's
+/// findings from two models still merge. A finding with no id (anything
+/// not produced by a cell) is in no cell.
 fn same_cell(a: &Finding, b: &Finding) -> bool {
     matches!(
         (a.skill_run_id.as_deref(), b.skill_run_id.as_deref()),
