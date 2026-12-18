@@ -2077,6 +2077,94 @@ fn deep_input<'a>(
     }
 }
 
+/// The run's `--deep` agent config: defaults, the whole-diff section, the
+/// run-wide counters, then the prototype `QUORUM_DEEP_*` overrides read
+/// through `lookup`. `Err` names the variable that is wrong.
+fn deep_agent_config(
+    pipeline_cfg: &PipelineConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<agent::AgentConfig, String> {
+    agent::AgentConfig {
+        whole_diff: pipeline_cfg.whole_diff.clone(),
+        stats: Some(std::sync::Arc::new(agent::DeepRunStats::default())),
+        ..agent::AgentConfig::default()
+    }
+    .with_overrides(lookup)
+}
+
+/// One file's `--deep` config, for both deep paths (sequential and
+/// `--parallel`). Seeded (prototype, `QUORUM_DEEP_SEED=1`): the context the
+/// standard path builds for the file (`pipeline::build_file_context`:
+/// hydration, precedents, injected context, Context7 docs for the general
+/// question) plus the project notes, rendered for the first user message.
+/// The hydration is returned too, so grounding accepts a symbol the agent
+/// was shown. A context that cannot be built is announced and the file is
+/// reviewed unseeded, as the axes do.
+async fn deep_file_config(
+    base: &agent::AgentConfig,
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+    repo_scopes: &RepoScopes,
+) -> (agent::AgentConfig, Option<hydration::HydrationContext>) {
+    let mut cfg = base.clone();
+    if !base.seeded() {
+        return (cfg, None);
+    }
+    let tree = lang.and_then(|l| parse_cache.get_or_parse(source, l).ok());
+    let ast = match (&tree, lang) {
+        (Some(t), Some(l)) => Some(pipeline::AstContext {
+            tree: t,
+            language: l,
+        }),
+        _ => None,
+    };
+    let fc = match pipeline::build_file_context(
+        file_path,
+        source,
+        ast.as_ref(),
+        pipeline_cfg,
+        pipeline::DocsFor::General,
+    )
+    .await
+    {
+        Ok(fc) => Some(fc),
+        Err(e) => {
+            eprintln!(
+                "Note: deep seed context unavailable for {}: {}. Reviewing without it.",
+                file_path.display(),
+                redact::for_log(&e.to_string(), 300)
+            );
+            None
+        }
+    };
+    let rendered = fc.as_ref().and_then(render_deep_seed);
+    cfg.seed_context = repo_scopes.with_notes(file_path, rendered);
+    (cfg, fc.and_then(|fc| fc.hydration_context))
+}
+
+/// The seed's context sections: what `render_context_for_axes` renders
+/// plus the general Context7 docs (the agent has no per-axis docs).
+fn render_deep_seed(fc: &pipeline::FileContext) -> Option<String> {
+    let req = review::ReviewRequest {
+        file_path: String::new(),
+        language: String::new(),
+        code: String::new(),
+        hydration_context: fc.hydration_context.clone(),
+        framework_docs: fc.framework_docs.clone(),
+        feedback_precedents: fc.feedback_precedents.clone(),
+        context_block: fc.context_block.clone(),
+        truncation_notice: None,
+        focus: None,
+        mode: quorum::review_mode::ReviewMode::Code,
+        change: review::ChangeShown::NoDiff,
+    };
+    let rendered = review::render_context_sections(&req);
+    (!rendered.trim().is_empty()).then_some(rendered)
+}
+
 /// #810: a `--deep` review that failed is a failed file. It used to fall
 /// back to a standard review with a warning, so the run read as complete
 /// although the review asked for never ran. Prints the failure's kind and
@@ -4011,6 +4099,21 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // The `--deep` agent's config, once per run: budgets (with the
+    // prototype `QUORUM_DEEP_*` overrides), the whole-diff section, and the
+    // run-wide counters printed after the review.
+    let deep_cfg: Option<agent::AgentConfig> = if opts.deep {
+        match deep_agent_config(&pipeline_cfg, |k| std::env::var(k).ok()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        None
+    };
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
@@ -4050,15 +4153,21 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             progress.start_file(&file_display);
 
             // Deep review: agent loop with tool calling
-            if opts.deep
+            if let Some(base_cfg) = deep_cfg.as_ref()
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let project_root = deep_tool_root(file_path);
                 let tool_reg = tools::ToolRegistry::new(&project_root);
-                let agent_cfg = agent::AgentConfig {
-                    whole_diff: pipeline_cfg.whole_diff.clone(),
-                    ..agent::AgentConfig::default()
-                };
+                let (agent_cfg, seed_hydration) = deep_file_config(
+                    base_cfg,
+                    file_path,
+                    &source,
+                    lang,
+                    &parse_cache,
+                    &pipeline_cfg,
+                    &repo_scopes,
+                )
+                .await;
                 let model = deep_model(&pipeline_cfg.models);
                 // #767: the agent gets the same diff view the axes do.
                 let view =
@@ -4084,12 +4193,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 ) {
                     Ok(findings) => {
                         // #693, #838: the agent's findings are grounded,
-                        // stamped and calibrated like the axes'. It builds no
-                        // hydration context, so only the file itself counts.
+                        // stamped and calibrated like the axes'. Without a
+                        // seed it builds no hydration context, so only the
+                        // file itself counts.
                         let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
                             findings,
                             &source,
-                            None,
+                            seed_hydration.as_ref(),
                             &pipeline_cfg,
                             &file_display,
                         );
@@ -4423,7 +4533,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let file_path = file_path.clone();
             let pipeline_cfg = pipeline_cfg.clone();
             let suppress_rules = suppress_rules.clone();
-            let deep = opts.deep;
+            let deep_cfg = deep_cfg.clone();
             let llm_client = llm_client.clone();
             let resolved_axes = resolved_axes_arc.clone();
             let skill_audit_writer = skill_audit_writer_arc.clone();
@@ -4462,15 +4572,23 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let parse_cache = cache::ParseCache::new(128);
 
                 // Deep review path
-                if deep && let Some(ref client) = llm_client {
+                if let Some(base_cfg) = deep_cfg.as_ref()
+                    && let Some(ref client) = llm_client
+                {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
-                    let agent_cfg = agent::AgentConfig {
-                    whole_diff: pipeline_cfg.whole_diff.clone(),
-                    ..agent::AgentConfig::default()
-                };
+                    let (agent_cfg, seed_hydration) =
+                        tokio::runtime::Handle::current().block_on(deep_file_config(
+                            base_cfg,
+                            &file_path,
+                            &source,
+                            lang,
+                            &parse_cache,
+                            &pipeline_cfg,
+                            &repo_scopes,
+                        ));
                     let model = deep_model(&pipeline_cfg.models);
                     // #767: the agent gets the same diff view the axes do.
                     let view = match review_view_for(
@@ -4499,7 +4617,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 pipeline::finish_integrated_findings(
                                     findings,
                                     &source,
-                                    None,
+                                    seed_hydration.as_ref(),
                                     &pipeline_cfg,
                                     &file_display,
                                 );
@@ -4825,6 +4943,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 "parallel review complete"
             );
         }
+    }
+
+    // One line per run on how the `--deep` loops spent their budgets.
+    if let Some(cfg) = deep_cfg.as_ref()
+        && let Some(stats) = cfg.stats.as_ref()
+        && let Some(line) = stats.summary_line(cfg)
+    {
+        eprintln!("{line}");
     }
 
     let review_duration = review_start.elapsed();
@@ -8128,6 +8254,72 @@ mod deep_tool_root_tests {
         // Helper must return project root, NOT current_dir.
         let root = deep_tool_root(&file);
         assert_eq!(root, project, "tool root should match file's project root");
+    }
+
+    /// The run config carries the counters and the overrides; a bad
+    /// override is an error, not a silent default.
+    #[test]
+    fn deep_agent_config_reads_overrides_and_sets_stats() {
+        let cfg = deep_agent_config(&PipelineConfig::default(), |k| {
+            (k == agent::ENV_MAX_ITER).then(|| "7".to_string())
+        })
+        .unwrap();
+        assert_eq!(cfg.max_iterations, 7);
+        assert!(cfg.stats.is_some());
+        assert!(!cfg.seeded());
+        assert!(
+            deep_agent_config(&PipelineConfig::default(), |k| {
+                (k == agent::ENV_MAX_BYTES).then(|| "lots".to_string())
+            })
+            .is_err()
+        );
+    }
+
+    /// Seeded, a file's config carries the standard path's hydration
+    /// (here, the called function's signature) and returns it for
+    /// grounding; unseeded, neither.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn deep_file_config_seeds_hydration_only_when_asked() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("lib.rs");
+        let source = "fn helper_sig_marker(n: u32) -> u32 { n + 1 }\n\nfn caller() -> u32 { helper_sig_marker(2) }\n";
+        std::fs::write(&file, source).unwrap();
+        let pipeline_cfg = PipelineConfig::default();
+        let parse_cache = cache::ParseCache::new(4);
+        let scopes = RepoScopes::new(Vec::new(), false);
+        let lang = parser::Language::from_path(&file);
+
+        let seeded_base = deep_agent_config(&pipeline_cfg, |k| {
+            (k == agent::ENV_SEED).then(|| "1".to_string())
+        })
+        .unwrap();
+        let (cfg, hyd) = deep_file_config(
+            &seeded_base,
+            &file,
+            source,
+            lang,
+            &parse_cache,
+            &pipeline_cfg,
+            &scopes,
+        )
+        .await;
+        let seed = cfg.seed_context.expect("seeded config carries context");
+        assert!(seed.contains("helper_sig_marker"), "{seed}");
+        assert!(hyd.is_some());
+
+        let plain = deep_agent_config(&pipeline_cfg, |_| None).unwrap();
+        let (cfg, hyd) = deep_file_config(
+            &plain,
+            &file,
+            source,
+            lang,
+            &parse_cache,
+            &pipeline_cfg,
+            &scopes,
+        )
+        .await;
+        assert!(cfg.seed_context.is_none());
+        assert!(hyd.is_none());
     }
 }
 
