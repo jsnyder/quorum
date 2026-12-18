@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_OUTPUT_CHARS: usize = 8000;
 const MAX_GREP_RESULTS: usize = 20;
-/// Bytes of the `read_file` budget held back for its truncation notice.
+/// Bytes of the `read_file` budget held back for its truncation notice. The
+/// longest notice is about 105 bytes with a 20-digit line number; 160 leaves
+/// headroom for rewording.
 const READ_NOTICE_RESERVE: usize = 160;
 
 struct AccumulatorState<'a> {
@@ -49,7 +51,7 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "read_file".into(),
                 description:
-                    "Read file contents with line numbers. Use start_line/end_line to read a specific range; output that exceeds the budget ends with a note naming the line to continue from.".into(),
+                    "Read file contents with line numbers. Use start_line/end_line to read a specific range; output that exceeds the budget ends with a note saying where it stopped.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -209,11 +211,14 @@ impl ToolRegistry {
             if !out.is_empty() {
                 out.push('\n');
             }
-            let notice = if n == start {
-                format!("[truncated: line {n} is longer than the output budget]")
+            let notice = if body_budget == 0 {
+                // Nothing could be shown: the budget is spent, not the line long.
+                format!("[truncated: output budget exhausted before line {n}]")
+            } else if n == start {
+                format!("[truncated: line {n} is longer than the remaining output budget]")
             } else {
                 format!(
-                    "[truncated at line {n}: output budget reached; request start_line {n} with a narrower range]"
+                    "[truncated at line {n}: output budget reached; continue with start_line {n}]"
                 )
             };
             out.push_str(&notice);
@@ -708,7 +713,7 @@ mod tests {
         assert!(result.len() <= 500);
         assert!(result.starts_with("   1 | yyy"), "got: {result}");
         assert!(
-            result.ends_with("\n[truncated: line 1 is longer than the output budget]"),
+            result.ends_with("\n[truncated: line 1 is longer than the remaining output budget]"),
             "got: {result}"
         );
     }
@@ -812,11 +817,48 @@ mod tests {
         assert_eq!(
             last,
             format!(
-                "[truncated at line {next}: output budget reached; request start_line {next} with a narrower range]"
+                "[truncated at line {next}: output budget reached; continue with start_line {next}]"
             )
         );
         // The line the notice names really is the first one not shown.
         assert!(!result.contains(&format!("{next} | ")));
+    }
+
+    #[test]
+    fn read_file_invalid_utf8_does_not_hide_later_lines() {
+        // #871: the old reader cut the prefix at the first invalid byte, so
+        // every line after it came back as if the file ended there.
+        let dir = setup_repo();
+        std::fs::write(
+            dir.path().join("bad.txt"),
+            b"ok one\nbad \xff\xfe here\nok three\n",
+        )
+        .unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute("read_file", &serde_json::json!({"path": "bad.txt"}), 50_000)
+            .unwrap();
+        assert_eq!(
+            result,
+            "   1 | ok one\n   2 | bad \u{FFFD}\u{FFFD} here\n   3 | ok three"
+        );
+    }
+
+    #[test]
+    fn read_file_with_budget_below_notice_reserve_says_budget_is_exhausted() {
+        // With less budget left than the notice reserve no line can be shown.
+        // Saying the line is "longer than the budget" would be false: the line
+        // is short, the budget is spent.
+        let dir = setup_repo();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "main.py", "start_line": 2}),
+                100,
+            )
+            .unwrap();
+        assert_eq!(result, "[truncated: output budget exhausted before line 2]");
     }
 
     #[test]
