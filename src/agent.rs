@@ -50,6 +50,11 @@ pub struct AgentConfig {
     /// diff), before the system prompt; the same bytes as every other call
     /// of the run carries.
     pub whole_diff: Option<std::sync::Arc<str>>,
+    /// Prototype (`QUORUM_DEEP_CANDIDATES=1`): keep the model's notes beside
+    /// its tool calls in the history, and end the loop with a candidates
+    /// turn and a verify turn instead of one "produce findings" turn. Off,
+    /// the loop sends exactly what it did before the prototype.
+    pub candidates: bool,
 }
 
 impl Default for AgentConfig {
@@ -60,7 +65,23 @@ impl Default for AgentConfig {
             max_bytes_read: 50_000,
             max_code_bytes: 100_000,
             whole_diff: None,
+            candidates: false,
         }
+    }
+}
+
+/// The prototype switch for [`AgentConfig::candidates`].
+pub const ENV_CANDIDATES: &str = "QUORUM_DEEP_CANDIDATES";
+
+/// Read [`ENV_CANDIDATES`] through `lookup` (the environment in production,
+/// a closure in tests: tests never mutate the process environment). Unset,
+/// empty or `0` is off, `1` is on, anything else is an error naming the
+/// variable (fail fast: a typo must not quietly run the control arm).
+pub fn candidates_from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match lookup(ENV_CANDIDATES).as_deref().map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("{ENV_CANDIDATES}={other:?}: expected 0 or 1")),
     }
 }
 
@@ -371,11 +392,22 @@ fn counted_turn(
     model: &str,
     usage: &mut crate::llm_client::TokenUsage,
 ) -> anyhow::Result<crate::llm_client::LlmTurnResult> {
+    counted_turn_with_text(reviewer, messages, tools, model, usage).map(|(result, _)| result)
+}
+
+/// [`counted_turn`] with the text the model wrote beside its tool calls.
+fn counted_turn_with_text(
+    reviewer: &dyn AgentReviewer,
+    messages: &[serde_json::Value],
+    tools: &serde_json::Value,
+    model: &str,
+    usage: &mut crate::llm_client::TokenUsage,
+) -> anyhow::Result<(crate::llm_client::LlmTurnResult, Option<String>)> {
     let turn = reviewer.chat_turn(messages, tools, model)?;
     if let Some(u) = &turn.usage {
         usage.accumulate(u);
     }
-    turn.result
+    Ok((turn.result?, turn.text))
 }
 
 fn force_final_turn(
@@ -402,9 +434,13 @@ fn force_final_turn(
     }
 }
 
+/// The assistant message for the calls that ran. `notes` is the text the
+/// model wrote beside them, kept only under `QUORUM_DEEP_CANDIDATES`; without
+/// it the content is `null`, as it always was.
 fn append_assistant_tool_calls(
     messages: &mut Vec<serde_json::Value>,
     calls: &[crate::llm_client::ToolCall],
+    notes: Option<&str>,
 ) {
     let tc_json: Vec<serde_json::Value> = calls
         .iter()
@@ -418,7 +454,7 @@ fn append_assistant_tool_calls(
         .collect();
     messages.push(serde_json::json!({
         "role": "assistant",
-        "content": null,
+        "content": notes,
         "tool_calls": tc_json
     }));
 }
@@ -480,11 +516,28 @@ fn run_agent_turns(
         total_bytes_read: 0,
         total_tool_calls: 0,
     };
+    // Prototype diagnostics: what the loop read, for the candidates line.
+    let mut reads: Vec<String> = Vec::new();
     for _iteration in 0..config.max_iterations {
-        let result = counted_turn(reviewer, &messages, &tool_defs, model, usage)?;
+        let (result, notes) =
+            counted_turn_with_text(reviewer, &messages, &tool_defs, model, usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
+                if config.candidates {
+                    // The model's own answer stays in the history as its
+                    // first take; the candidates turn builds on it.
+                    messages.push(serde_json::json!({"role": "assistant", "content": text}));
+                    return candidates_then_verify(
+                        reviewer,
+                        &mut messages,
+                        model,
+                        "Your investigation is over.",
+                        usage,
+                        file_path,
+                        &reads,
+                    );
+                }
                 return crate::review::parse_llm_response(&text, model);
             }
             crate::llm_client::LlmTurnResult::ToolCalls(calls) => {
@@ -503,7 +556,11 @@ fn run_agent_turns(
                 if !executed.is_empty() {
                     let executed_calls: Vec<crate::llm_client::ToolCall> =
                         executed.iter().map(|(tc, _)| tc.clone()).collect();
-                    append_assistant_tool_calls(&mut messages, &executed_calls);
+                    let notes = notes.filter(|_| config.candidates);
+                    append_assistant_tool_calls(&mut messages, &executed_calls, notes.as_deref());
+                    if config.candidates {
+                        reads.extend(executed_calls.iter().map(describe_read));
+                    }
                     for (tc, result) in &executed {
                         // #168: wrap tool output in a sandbox tag and HTML-escape
                         // any inner closer so a hostile file (e.g. one containing
@@ -523,6 +580,17 @@ fn run_agent_turns(
                 }
 
                 if state.limit_reached(config) {
+                    if config.candidates {
+                        return candidates_then_verify(
+                            reviewer,
+                            &mut messages,
+                            model,
+                            "Limit reached.",
+                            usage,
+                            file_path,
+                            &reads,
+                        );
+                    }
                     return force_final_turn(
                         reviewer,
                         &mut messages,
@@ -536,6 +604,17 @@ fn run_agent_turns(
     }
 
     eprintln!("Agent: iteration limit ({}) reached", config.max_iterations);
+    if config.candidates {
+        return candidates_then_verify(
+            reviewer,
+            &mut messages,
+            model,
+            "You've reached the investigation limit.",
+            usage,
+            file_path,
+            &reads,
+        );
+    }
     force_final_turn(
         reviewer,
         &mut messages,
@@ -543,6 +622,303 @@ fn run_agent_turns(
         "You've reached the investigation limit. Produce your findings JSON array now.",
         usage,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Prototype: candidates + verify (`QUORUM_DEEP_CANDIDATES=1`)
+// ---------------------------------------------------------------------------
+
+/// Appended to the system prompt under the prototype, so the model writes
+/// the notes the history now keeps.
+const NOTES_INSTRUCTION: &str = "\n\nWhen you call tools, also write a short note in the same message: \
+     what you suspect so far and why, citing lines. Your notes stay in the conversation \
+     and you will use them at the end.";
+
+/// The candidates turn: every suspect, every instance, no filtering.
+pub(crate) const CANDIDATES_PROMPT: &str = "No more tools are available. Before any findings, \
+     list every suspected defect you noticed during this investigation, as candidates. \
+     Include suspects you are unsure of: do not filter for confidence at this stage. \
+     For each suspect, search the code you have seen (the code under review and every file you read) \
+     for other instances of the same pattern or slip, and list each instance separately, with its own line; \
+     do not let one instance stand for the rest. \
+     Respond with only a JSON array, one object per candidate: \
+     {\"file\": the path of the file the defect is in, \"line\": its line number, \
+     \"mechanism\": what goes wrong and how, in one or two sentences, \
+     \"evidence\": what you have seen so far that supports or weakens it, citing lines}. \
+     If you suspect nothing, respond with [].";
+
+/// The verify turn: a verdict per candidate, a finding for each one kept.
+pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list above against the code you have seen. \
+     For each one decide: \"confirmed\" (the code shows the defect happens), \
+     \"refuted\" (the code shows it does not: a guard, a type, a caller, or a misreading), \
+     or \"unconfirmed\" (plausible, but the decisive code is not in view). \
+     Give a one-line reason tied to specific code (file and line). \
+     Respond with only a JSON array, one object per candidate, in the order of your list: \
+     {\"candidate\": its 1-based position in your list, \"verdict\": \"confirmed\" | \"unconfirmed\" | \"refuted\", \
+     \"reason\": one line, \"finding\": a finding, or null when refuted}. \
+     A finding has: title, description, severity (critical/high/medium/low/info), category, \
+     line_start, line_end (lines of the file under review), evidence (array of strings), \
+     reasoning (start with \"confirmed:\" or \"unconfirmed:\" and the reason), \
+     and confidence (a number from 0 to 1: 0.7 or more when confirmed, 0.5 or less when unconfirmed). \
+     Rate severity by the impact if the defect is real. \
+     Only defects in the file under review get a finding.";
+
+/// The highest `confidence` an unconfirmed candidate's finding keeps.
+const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
+
+/// One candidate from the candidates turn. `mechanism` and `line` are
+/// required; `line` is not used, so any JSON value is accepted.
+#[derive(serde::Deserialize)]
+struct Candidate {
+    #[allow(dead_code)]
+    line: serde_json::Value,
+    #[allow(dead_code)]
+    mechanism: String,
+}
+
+/// One verdict from the verify turn.
+#[derive(serde::Deserialize)]
+struct Verdict {
+    verdict: String,
+    #[serde(default)]
+    finding: Option<serde_json::Value>,
+}
+
+/// What the candidates and verify turns decided, for the diagnostics line.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct CandidateCounts {
+    candidates: usize,
+    confirmed: usize,
+    unconfirmed: usize,
+    refuted: usize,
+    /// Confirmed or unconfirmed verdicts that came without a finding.
+    without_finding: usize,
+}
+
+/// The JSON value in a model answer: the whole text, else inside a
+/// markdown fence, else the outermost `[...]` or `{...}`, each retried with
+/// invalid escapes (`\d`) repaired.
+fn extract_json(text: &str) -> Option<serde_json::Value> {
+    let stripped = crate::review::strip_control_chars(text);
+    let t = stripped.trim();
+    let unfenced = t
+        .strip_prefix("```json")
+        .or_else(|| t.strip_prefix("```"))
+        .and_then(|rest| rest.trim_end().strip_suffix("```"))
+        .unwrap_or(t)
+        .trim();
+    let mut spans = vec![unfenced];
+    for (open, close) in [('[', ']'), ('{', '}')] {
+        if let (Some(a), Some(b)) = (unfenced.find(open), unfenced.rfind(close))
+            && a < b
+        {
+            spans.push(&unfenced[a..=b]);
+        }
+    }
+    spans.iter().find_map(|span| {
+        serde_json::from_str(span)
+            .ok()
+            .or_else(|| serde_json::from_str(&crate::review::sanitize_json_escapes(span)).ok())
+    })
+}
+
+/// A bare array, or the array under `key` in an object.
+fn json_list(value: serde_json::Value, key: &str) -> Option<Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Array(items) => Some(items),
+        serde_json::Value::Object(mut obj) => match obj.remove(key) {
+            Some(serde_json::Value::Array(items)) => Some(items),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The candidates turn's answer: how many candidates it lists. An answer
+/// that is not a list of candidates is an error (fail fast).
+fn parse_candidates(text: &str) -> anyhow::Result<usize> {
+    let items = extract_json(text)
+        .and_then(|v| json_list(v, "candidates"))
+        .ok_or_else(|| {
+            anyhow::anyhow!("agent: candidates turn did not answer with a JSON array")
+        })?;
+    for (i, item) in items.iter().enumerate() {
+        serde_json::from_value::<Candidate>(item.clone())
+            .map_err(|e| anyhow::anyhow!("agent: candidates turn: candidate {}: {e}", i + 1))?;
+    }
+    Ok(items.len())
+}
+
+/// The verify turn's answer: the findings of confirmed and unconfirmed
+/// candidates (refuted ones dropped, whatever they carry), unconfirmed
+/// confidence capped at [`UNCONFIRMED_CONFIDENCE_CAP`]. An answer that is
+/// not a list of verdicts, or a verdict outside the three, is an error.
+fn parse_verdicts(
+    text: &str,
+    model: &str,
+    counts: &mut CandidateCounts,
+) -> anyhow::Result<Vec<Finding>> {
+    let items = extract_json(text)
+        .and_then(|v| json_list(v, "verdicts"))
+        .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
+    let mut kept: Vec<serde_json::Value> = Vec::new();
+    for (i, item) in items.into_iter().enumerate() {
+        let v: Verdict = serde_json::from_value(item)
+            .map_err(|e| anyhow::anyhow!("agent: verify turn: verdict {}: {e}", i + 1))?;
+        let unconfirmed = match v.verdict.trim().to_ascii_lowercase().as_str() {
+            "confirmed" => {
+                counts.confirmed += 1;
+                false
+            }
+            "unconfirmed" => {
+                counts.unconfirmed += 1;
+                true
+            }
+            "refuted" => {
+                counts.refuted += 1;
+                continue;
+            }
+            other => anyhow::bail!(
+                "agent: verify turn: verdict {}: {:?} is not confirmed, unconfirmed or refuted",
+                i + 1,
+                crate::redact::for_log(other, 40)
+            ),
+        };
+        match v.finding {
+            Some(mut f @ serde_json::Value::Object(_)) => {
+                if unconfirmed {
+                    let capped = f
+                        .get("confidence")
+                        .and_then(serde_json::Value::as_f64)
+                        .map_or(UNCONFIRMED_CONFIDENCE_CAP, |c| {
+                            c.min(UNCONFIRMED_CONFIDENCE_CAP)
+                        });
+                    f["confidence"] = serde_json::json!(capped);
+                }
+                kept.push(f);
+            }
+            _ => counts.without_finding += 1,
+        }
+    }
+    crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)
+}
+
+/// One tool call as the diagnostics line shows it: the tool and what it
+/// was pointed at.
+fn describe_read(tc: &crate::llm_client::ToolCall) -> String {
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
+        return format!("{} (malformed arguments)", tc.name);
+    };
+    let s = |k: &str| args.get(k).and_then(serde_json::Value::as_str);
+    let n = |k: &str| args.get(k).and_then(serde_json::Value::as_u64);
+    match tc.name.as_str() {
+        "read_file" => format!(
+            "read_file {}:{}-{}",
+            s("path").unwrap_or("?"),
+            n("start_line").unwrap_or(1),
+            n("end_line").map_or_else(|| "end".to_string(), |e| e.to_string())
+        ),
+        "grep" => match s("path_glob") {
+            Some(glob) => format!("grep {:?} in {glob}", s("pattern").unwrap_or("")),
+            None => format!("grep {:?}", s("pattern").unwrap_or("")),
+        },
+        "list_files" => format!(
+            "list_files {}{}",
+            s("path").filter(|p| !p.is_empty()).unwrap_or("."),
+            s("pattern").map(|p| format!(" {p}")).unwrap_or_default()
+        ),
+        other => format!("{other} {}", tc.arguments),
+    }
+}
+
+/// The one stderr line per file: counts, and every read. Tool arguments
+/// are model text, so the whole line goes through `redact::for_log`.
+fn candidates_line(
+    file_path: &str,
+    counts: &CandidateCounts,
+    failed: Option<&str>,
+    reads: &[String],
+) -> String {
+    let outcome = match failed {
+        Some(stage) => format!("failed at the {stage} turn"),
+        None => {
+            let mut o = format!(
+                "candidates {}; confirmed {}, unconfirmed {}, refuted {}",
+                counts.candidates, counts.confirmed, counts.unconfirmed, counts.refuted
+            );
+            if counts.without_finding > 0 {
+                o.push_str(&format!(
+                    "; {} kept without a finding",
+                    counts.without_finding
+                ));
+            }
+            o
+        }
+    };
+    let line = format!(
+        "Deep candidates: {}: {outcome}; reads {}: {}",
+        sanitize_path_for_prompt(file_path),
+        reads.len(),
+        if reads.is_empty() {
+            "none".to_string()
+        } else {
+            reads.join(", ")
+        }
+    );
+    crate::redact::for_log(&line, 2000)
+}
+
+/// One no-tools turn whose answer must be text.
+fn text_turn(
+    reviewer: &dyn AgentReviewer,
+    messages: &[serde_json::Value],
+    model: &str,
+    usage: &mut crate::llm_client::TokenUsage,
+    stage: &str,
+) -> anyhow::Result<String> {
+    match counted_turn(reviewer, messages, &serde_json::json!([]), model, usage)? {
+        crate::llm_client::LlmTurnResult::FinalContent(text) => Ok(text),
+        crate::llm_client::LlmTurnResult::ToolCalls(_) => anyhow::bail!(
+            "agent: model returned tool calls during the {stage} turn; expected a JSON array"
+        ),
+    }
+}
+
+/// The prototype's end of the loop: a candidates turn, then (when there are
+/// candidates) a verify turn, both on the loop's history and both counted in
+/// `usage`. Prints the diagnostics line whether or not it succeeds.
+fn candidates_then_verify(
+    reviewer: &dyn AgentReviewer,
+    messages: &mut Vec<serde_json::Value>,
+    model: &str,
+    lead: &str,
+    usage: &mut crate::llm_client::TokenUsage,
+    file_path: &str,
+    reads: &[String],
+) -> anyhow::Result<Vec<Finding>> {
+    let mut counts = CandidateCounts::default();
+    let mut stage = "candidates";
+    let result = (|| {
+        messages.push(serde_json::json!({
+            "role": "user",
+            "content": format!("{lead} {CANDIDATES_PROMPT}")
+        }));
+        let listed = text_turn(reviewer, messages, model, usage, stage)?;
+        counts.candidates = parse_candidates(&listed)?;
+        if counts.candidates == 0 {
+            return Ok(Vec::new());
+        }
+        stage = "verify";
+        messages.push(serde_json::json!({"role": "assistant", "content": listed}));
+        messages.push(serde_json::json!({"role": "user", "content": VERIFY_PROMPT}));
+        let judged = text_turn(reviewer, messages, model, usage, stage)?;
+        parse_verdicts(&judged, model, &mut counts)
+    })();
+    eprintln!(
+        "{}",
+        candidates_line(file_path, &counts, result.is_err().then_some(stage), reads)
+    );
+    result
 }
 
 /// Sanitize a path for safe interpolation into an LLM prompt. Strips control
@@ -590,9 +966,13 @@ fn view_preamble(view: Option<&crate::skill_prompt_defense::ViewMeta>, diff_whol
 /// before the prompt that names the file, so every file's loop shares it
 /// as a prefix the provider can cache.
 fn deep_system_message(file_path: &str, config: &AgentConfig) -> String {
+    let mut prompt = agent_system_prompt(file_path);
+    if config.candidates {
+        prompt.push_str(NOTES_INSTRUCTION);
+    }
     match config.whole_diff.as_deref() {
-        Some(whole) => format!("{whole}\n\n{}", agent_system_prompt(file_path)),
-        None => agent_system_prompt(file_path),
+        Some(whole) => format!("{whole}\n\n{prompt}"),
+        None => prompt,
     }
 }
 
@@ -1436,19 +1816,23 @@ mod tests {
             ChatTurn {
                 result: Ok(read("c1")),
                 usage: usage(10, 1, 0),
+                text: None,
             },
             ChatTurn {
                 result: Ok(read("c2")),
                 usage: None,
+                text: None,
             },
             ChatTurn {
                 result: Ok(read("c3")),
                 usage: usage(100, 10, 50),
+                text: None,
             },
             // The forced final turn after `max_iterations`.
             ChatTurn {
                 result: Ok(LlmTurnResult::FinalContent("[]".into())),
                 usage: usage(1000, 100, 500),
+                text: None,
             },
         ])));
 
@@ -1506,6 +1890,7 @@ mod tests {
                             completion_tokens: 3,
                             cached_tokens: 2,
                         }),
+                        text: None,
                     })
                 } else {
                     // Second call (force_final_turn): fail
@@ -1830,5 +2215,529 @@ mod tests {
         );
         assert!(out.starts_with("<file_listing>"));
         assert!(out.ends_with("</file_listing>"));
+    }
+
+    // -- prototype: QUORUM_DEEP_CANDIDATES --
+
+    /// A fake that answers from a script and records every request (its
+    /// messages and tools) as JSON.
+    struct Recording {
+        turns: Mutex<VecDeque<crate::llm_client::ChatTurn>>,
+        requests: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl Recording {
+        fn new(turns: Vec<crate::llm_client::ChatTurn>) -> Self {
+            Self {
+                turns: Mutex::new(turns.into()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn requests(&self) -> Vec<serde_json::Value> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentReviewer for Recording {
+        fn chat_turn(
+            &self,
+            messages: &[serde_json::Value],
+            tools: &serde_json::Value,
+            _model: &str,
+        ) -> anyhow::Result<crate::llm_client::ChatTurn> {
+            self.requests
+                .lock()
+                .unwrap()
+                .push(serde_json::json!({"messages": messages, "tools": tools}));
+            Ok(self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected turn"))
+        }
+    }
+
+    /// A scripted answer, with the notes beside it and its usage.
+    fn answer(
+        result: LlmTurnResult,
+        text: Option<&str>,
+        usage: Option<(u64, u64, u64)>,
+    ) -> crate::llm_client::ChatTurn {
+        crate::llm_client::ChatTurn {
+            result: Ok(result),
+            usage: usage.map(|(p, c, k)| crate::llm_client::TokenUsage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                cached_tokens: k,
+            }),
+            text: text.map(str::to_string),
+        }
+    }
+
+    fn tc(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args.into(),
+        }
+    }
+
+    /// One scripted `--deep` run for the control golden: budgets and the
+    /// turns the fake answers with, in order.
+    struct ControlScenario {
+        name: &'static str,
+        max_iterations: usize,
+        max_tool_calls: usize,
+        turns: Vec<LlmTurnResult>,
+    }
+
+    /// The three ways the loop ends: the iteration limit, the tool-call
+    /// limit, and a final answer the model gives on its own.
+    fn control_scenarios() -> Vec<ControlScenario> {
+        let finding = r#"[{"title":"Bug","description":"D","severity":"high","category":"c","line_start":1,"line_end":1}]"#;
+        vec![
+            ControlScenario {
+                name: "iteration_limit",
+                max_iterations: 3,
+                max_tool_calls: 10,
+                turns: vec![
+                    LlmTurnResult::ToolCalls(vec![
+                        tc(
+                            "c1",
+                            "read_file",
+                            r#"{"path":"a.py","start_line":1,"end_line":2}"#,
+                        ),
+                        tc("c2", "grep", r#"{"pattern":"y"}"#),
+                    ]),
+                    LlmTurnResult::ToolCalls(vec![tc("c3", "list_files", "{}")]),
+                    LlmTurnResult::ToolCalls(vec![tc("c4", "read_file", r#"{"path":"a.py"}"#)]),
+                    LlmTurnResult::FinalContent(finding.into()),
+                ],
+            },
+            ControlScenario {
+                name: "tool_call_limit",
+                max_iterations: 3,
+                max_tool_calls: 2,
+                turns: vec![
+                    LlmTurnResult::ToolCalls(vec![
+                        tc("c1", "read_file", r#"{"path":"a.py"}"#),
+                        tc("c2", "grep", r#"{"pattern":"y"}"#),
+                        tc("c3", "list_files", "{}"),
+                    ]),
+                    LlmTurnResult::FinalContent(finding.into()),
+                ],
+            },
+            ControlScenario {
+                name: "voluntary_final",
+                max_iterations: 3,
+                max_tool_calls: 10,
+                turns: vec![
+                    LlmTurnResult::ToolCalls(vec![tc("c1", "read_file", r#"{"path":"a.py"}"#)]),
+                    LlmTurnResult::FinalContent(finding.into()),
+                ],
+            },
+        ]
+    }
+
+    /// A project with one file, `a.py`, for the tools to read.
+    fn project() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.py"), "x = 1\ny = 2\n").unwrap();
+        dir
+    }
+
+    /// Every request one scripted run sends (messages and tools), and how
+    /// it ended, as JSON. `to_turn` builds each answer from the script.
+    fn run_control_scenario(
+        s: ControlScenario,
+        to_turn: impl Fn(LlmTurnResult) -> crate::llm_client::ChatTurn,
+    ) -> serde_json::Value {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let config = AgentConfig {
+            max_iterations: s.max_iterations,
+            max_tool_calls: s.max_tool_calls,
+            ..AgentConfig::default()
+        };
+        let reviewer = Recording::new(s.turns.into_iter().map(to_turn).collect());
+        let outcome = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config);
+        let ended = match outcome.findings {
+            Ok(f) => {
+                serde_json::json!({"findings": f.iter().map(|f| f.title.clone()).collect::<Vec<_>>()})
+            }
+            Err(e) => serde_json::json!({"error": e.to_string()}),
+        };
+        serde_json::json!({
+            "name": s.name,
+            "requests": reviewer.requests(),
+            "ended": ended,
+        })
+    }
+
+    /// With the prototype off, every request is what `main` (4d63707) sent,
+    /// byte for byte, even when the model writes notes beside its tool calls.
+    /// The golden was dumped by running these scenarios on `main`'s code.
+    #[test]
+    fn with_candidates_off_every_request_is_what_main_sent() {
+        let golden: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/deep_candidates/control_requests.json"
+        ))
+        .unwrap();
+        let ran: Vec<serde_json::Value> = control_scenarios()
+            .into_iter()
+            .map(|s| {
+                run_control_scenario(s, |r| {
+                    let note = matches!(r, LlmTurnResult::ToolCalls(_)).then_some("note: line 2");
+                    answer(r, note, None)
+                })
+            })
+            .collect();
+        assert_eq!(serde_json::Value::Array(ran), golden);
+    }
+
+    #[test]
+    fn candidates_switch_reads_0_and_1_and_rejects_anything_else() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                assert_eq!(k, ENV_CANDIDATES);
+                v.map(str::to_string)
+            }
+        };
+        assert_eq!(candidates_from_env(env(None)), Ok(false));
+        assert_eq!(candidates_from_env(env(Some(""))), Ok(false));
+        assert_eq!(candidates_from_env(env(Some("0"))), Ok(false));
+        assert_eq!(candidates_from_env(env(Some("1"))), Ok(true));
+        let err = candidates_from_env(env(Some("yes"))).unwrap_err();
+        assert!(err.contains(ENV_CANDIDATES) && err.contains("yes"), "{err}");
+    }
+
+    fn candidates_config() -> AgentConfig {
+        AgentConfig {
+            max_iterations: 1,
+            candidates: true,
+            ..AgentConfig::default()
+        }
+    }
+
+    const THREE_CANDIDATES: &str = r#"[
+        {"file":"a.py","line":1,"mechanism":"m1","evidence":"e1"},
+        {"file":"a.py","line":2,"mechanism":"m2","evidence":"e2"},
+        {"file":"a.py","line":2,"mechanism":"m3","evidence":"e3"}
+    ]"#;
+
+    fn finding_json(title: &str, confidence: f64) -> String {
+        format!(
+            r#"{{"title":"{title}","description":"d","severity":"high","category":"c","line_start":1,"line_end":1,"confidence":{confidence}}}"#
+        )
+    }
+
+    /// confirmed, unconfirmed (asking for 0.9), refuted (with a finding the
+    /// model should not have attached).
+    fn three_verdicts() -> String {
+        format!(
+            r#"[{{"candidate":1,"verdict":"confirmed","reason":"r","finding":{}}},
+                {{"candidate":2,"verdict":"Unconfirmed","reason":"r","finding":{}}},
+                {{"candidate":3,"verdict":"refuted","reason":"r","finding":{}}}]"#,
+            finding_json("kept-confirmed", 0.9),
+            finding_json("kept-unconfirmed", 0.9),
+            finding_json("refuted", 0.9)
+        )
+    }
+
+    fn read_a() -> LlmTurnResult {
+        LlmTurnResult::ToolCalls(vec![tc("c1", "read_file", r#"{"path":"a.py"}"#)])
+    }
+
+    fn last_message(request: &serde_json::Value) -> &serde_json::Value {
+        request["messages"].as_array().unwrap().last().unwrap()
+    }
+
+    #[test]
+    fn candidates_mode_ends_with_a_candidates_turn_then_a_verify_turn() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(
+                LlmTurnResult::FinalContent(THREE_CANDIDATES.into()),
+                None,
+                None,
+            ),
+            answer(LlmTurnResult::FinalContent(three_verdicts()), None, None),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        outcome.findings.unwrap();
+        let requests = reviewer.requests();
+        assert_eq!(requests.len(), 3, "loop turn, candidates turn, verify turn");
+        let candidates = &requests[1];
+        assert_eq!(
+            last_message(candidates)["content"],
+            format!("You've reached the investigation limit. {CANDIDATES_PROMPT}")
+        );
+        assert_eq!(candidates["tools"], serde_json::json!([]));
+        let verify = &requests[2];
+        let msgs = verify["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[msgs.len() - 2],
+            serde_json::json!({"role": "assistant", "content": THREE_CANDIDATES}),
+            "the verify turn sees the candidate list as the model wrote it"
+        );
+        assert_eq!(last_message(verify)["content"], VERIFY_PROMPT);
+        assert_eq!(verify["tools"], serde_json::json!([]));
+        // The verify turn extends the candidates turn's history (one prefix).
+        assert_eq!(
+            &msgs[..msgs.len() - 2],
+            candidates["messages"].as_array().unwrap().as_slice()
+        );
+    }
+
+    #[test]
+    fn candidates_mode_keeps_the_notes_beside_tool_calls() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), Some("suspect: line 2 shadows x"), None),
+            answer(LlmTurnResult::FinalContent("[]".into()), None, None),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        assert!(outcome.findings.unwrap().is_empty());
+        let requests = reviewer.requests();
+        let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(system.ends_with(NOTES_INSTRUCTION), "{system}");
+        let call_msg = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m.get("tool_calls").is_some())
+            .unwrap();
+        assert_eq!(call_msg["content"], "suspect: line 2 shadows x");
+    }
+
+    #[test]
+    fn verify_drops_refuted_and_keeps_unconfirmed_at_capped_confidence() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(
+                LlmTurnResult::FinalContent(THREE_CANDIDATES.into()),
+                None,
+                None,
+            ),
+            answer(LlmTurnResult::FinalContent(three_verdicts()), None, None),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        let findings = outcome.findings.unwrap();
+        let got: Vec<(&str, Option<f32>)> = findings
+            .iter()
+            .map(|f| (f.title.as_str(), f.llm_confidence))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("kept-confirmed", Some(0.9)),
+                ("kept-unconfirmed", Some(0.5))
+            ]
+        );
+    }
+
+    #[test]
+    fn candidates_mode_counts_the_usage_of_both_new_turns() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, Some((1, 1, 0))),
+            answer(
+                LlmTurnResult::FinalContent(THREE_CANDIDATES.into()),
+                None,
+                Some((10, 10, 5)),
+            ),
+            answer(
+                LlmTurnResult::FinalContent(three_verdicts()),
+                None,
+                Some((100, 100, 50)),
+            ),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        outcome.findings.unwrap();
+        let u = outcome.usage;
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+            (111, 111, 55)
+        );
+    }
+
+    #[test]
+    fn an_unparseable_candidates_answer_fails_the_file_and_sends_no_verify_turn() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(
+                LlmTurnResult::FinalContent("I found a few problems.".into()),
+                None,
+                Some((10, 10, 0)),
+            ),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        let err = outcome.findings.unwrap_err().to_string();
+        assert!(err.contains("candidates turn"), "{err}");
+        assert_eq!(
+            reviewer.requests().len(),
+            2,
+            "no verify turn after a failed list"
+        );
+        assert_eq!(
+            outcome.usage.prompt_tokens, 10,
+            "the failed turn still counts"
+        );
+    }
+
+    #[test]
+    fn a_candidate_without_a_mechanism_fails_the_candidates_turn() {
+        let err = parse_candidates(r#"[{"file":"a.py","line":3}]"#).unwrap_err();
+        assert!(err.to_string().contains("candidate 1"), "{err}");
+        assert_eq!(parse_candidates(r#"{"candidates": []}"#).unwrap(), 0);
+        assert_eq!(
+            parse_candidates(&format!("```json\n{THREE_CANDIDATES}\n```")).unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn a_verdict_outside_the_three_fails_the_verify_turn() {
+        let mut counts = CandidateCounts::default();
+        let err = parse_verdicts(r#"[{"candidate":1,"verdict":"likely"}]"#, "m", &mut counts)
+            .unwrap_err();
+        assert!(err.to_string().contains("likely"), "{err}");
+    }
+
+    #[test]
+    fn no_candidates_means_no_verify_turn_and_no_findings() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(LlmTurnResult::FinalContent("[]".into()), None, None),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        assert!(outcome.findings.unwrap().is_empty());
+        assert_eq!(reviewer.requests().len(), 2);
+    }
+
+    /// A final answer the model gives on its own is not the end either: it
+    /// stays in the history and the candidates turn follows it.
+    #[test]
+    fn candidates_mode_follows_a_voluntary_final_answer() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let first_take = r#"[{"title":"t","description":"d","severity":"low","category":"c","line_start":1,"line_end":1}]"#;
+        let reviewer = Recording::new(vec![
+            answer(LlmTurnResult::FinalContent(first_take.into()), None, None),
+            answer(LlmTurnResult::FinalContent("[]".into()), None, None),
+        ]);
+        let config = AgentConfig {
+            max_iterations: 3,
+            candidates: true,
+            ..AgentConfig::default()
+        };
+        let outcome = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config);
+        assert!(outcome.findings.unwrap().is_empty());
+        let requests = reviewer.requests();
+        assert_eq!(requests.len(), 2);
+        let msgs = requests[1]["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[msgs.len() - 2],
+            serde_json::json!({"role": "assistant", "content": first_take})
+        );
+        assert_eq!(
+            last_message(&requests[1])["content"],
+            format!("Your investigation is over. {CANDIDATES_PROMPT}")
+        );
+    }
+
+    #[test]
+    fn the_diagnostics_line_counts_verdicts_and_lists_reads() {
+        let reads: Vec<String> = [
+            tc(
+                "1",
+                "read_file",
+                r#"{"path":"src/a.rs","start_line":10,"end_line":40}"#,
+            ),
+            tc("2", "read_file", r#"{"path":"b.rs"}"#),
+            tc("3", "grep", r#"{"pattern":"Extends(","path_glob":"*.rs"}"#),
+            tc("4", "list_files", "{}"),
+            tc("5", "grep", "not json"),
+        ]
+        .iter()
+        .map(describe_read)
+        .collect();
+        let counts = CandidateCounts {
+            candidates: 5,
+            confirmed: 2,
+            unconfirmed: 1,
+            refuted: 2,
+            without_finding: 0,
+        };
+        assert_eq!(
+            candidates_line("a.rs", &counts, None, &reads),
+            "Deep candidates: a.rs: candidates 5; confirmed 2, unconfirmed 1, refuted 2; reads 5: \
+             read_file src/a.rs:10-40, read_file b.rs:1-end, grep \"Extends(\" in *.rs, \
+             list_files ., grep (malformed arguments)"
+        );
+        assert_eq!(
+            candidates_line("a.rs", &counts, Some("verify"), &[]),
+            "Deep candidates: a.rs: failed at the verify turn; reads 0: none"
+        );
     }
 }
