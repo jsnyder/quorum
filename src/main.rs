@@ -2086,8 +2086,16 @@ fn deep_review_failed(
     file_path: &std::path::Path,
     e: &anyhow::Error,
     model_calls_failed: &std::sync::atomic::AtomicUsize,
+    spent: &llm_client::TokenUsage,
+    failed_deep_usage: &std::sync::Mutex<llm_client::TokenUsage>,
 ) -> anyhow::Error {
     model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // #870: the turns answered before the failure were billed; the run's
+    // token totals include them although no file result carries them.
+    failed_deep_usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .accumulate(spent);
     let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
     eprintln!(
         "Error: --deep review of {} failed ({kind}): {detail}",
@@ -2117,19 +2125,20 @@ fn record_failed_model_calls(
 
 /// Already finished findings as a file result, for `settle_file_findings`:
 /// a deep review's (grounded, `in_diff`-stamped and calibrated by
-/// `pipeline::finish_integrated_findings`, #838; the caller sets the
-/// agent's usage, #870) and a daemon review's (#786, stamped by the
-/// daemon). `suppressed` is what calibration removed.
+/// `pipeline::finish_integrated_findings`, #838; `usage` is what the
+/// agent's turns spent, #870) and a daemon review's (#786, stamped by the
+/// daemon; no model call here, so no usage). `suppressed` is what
+/// calibration removed.
 fn file_result_from_findings(
     findings: Vec<finding::Finding>,
     file_display: &str,
     suppressed: usize,
+    usage: llm_client::TokenUsage,
 ) -> pipeline::FileReviewResult {
     pipeline::FileReviewResult {
         file_path: file_display.to_owned(),
         findings,
-        // A deep review's caller sets the agent's usage (#870).
-        usage: Default::default(),
+        usage,
         suppressed,
         hidden_out_of_diff: Vec::new(),
         context_telemetry: None,
@@ -3966,6 +3975,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // calls (#809) and `--deep` reviews (#810). With the failed axis cells,
     // what the summary line's "all model calls failed" is decided from.
     let model_calls_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Tokens spent by `--deep` reviews that then failed (#870). A failed file
+    // pushes no result, so the run totals add this to `file_results`' usage.
+    let failed_deep_usage =
+        std::sync::Arc::new(std::sync::Mutex::new(llm_client::TokenUsage::default()));
 
     // Linter coverage discovery, scoped to whichever project the first
     // reviewed file lives in. Nothing here runs the linters -- only reports
@@ -4073,7 +4086,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         }
                     };
                 let (code, view_meta) = deep_input(view.as_ref(), &source);
-                match agent::agent_loop(
+                let outcome = agent::agent_loop(
                     code,
                     &file_path.to_string_lossy(),
                     view_meta.as_ref(),
@@ -4081,21 +4094,25 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     model,
                     &tool_reg,
                     &agent_cfg,
-                ) {
-                    Ok(outcome) => {
+                );
+                match outcome.findings {
+                    Ok(findings) => {
                         // #693, #838: the agent's findings are grounded,
                         // stamped and calibrated like the axes'. It builds no
                         // hydration context, so only the file itself counts.
                         let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
-                            outcome.findings,
+                            findings,
                             &source,
                             None,
                             &pipeline_cfg,
                             &file_display,
                         );
-                        let mut result =
-                            file_result_from_findings(findings, &file_display, cal_suppressed);
-                        result.usage = outcome.usage;
+                        let mut result = file_result_from_findings(
+                            findings,
+                            &file_display,
+                            cal_suppressed,
+                            outcome.usage,
+                        );
                         let suppressed = settle_file_findings(
                             &mut result,
                             file_path,
@@ -4138,7 +4155,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                     Err(e) => {
                         progress.clear_line();
-                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
+                        let e = deep_review_failed(
+                            file_path,
+                            &e,
+                            &model_calls_failed,
+                            &outcome.usage,
+                            &failed_deep_usage,
+                        );
                         had_errors = true;
                         failed_files.push(format!("{}: {e}", file_path.display()));
                         continue;
@@ -4435,6 +4458,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
             let model_calls_failed = model_calls_failed.clone();
+            let failed_deep_usage = failed_deep_usage.clone();
             let repo_scopes = repo_scopes.clone();
             let cache_warmup = cache_warmup.clone();
 
@@ -4485,7 +4509,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         Err(e) => return (idx, Err(e)),
                     };
                     let (code, view_meta) = deep_input(view.as_ref(), &source);
-                    match agent::agent_loop(
+                    let outcome = agent::agent_loop(
                         code,
                         &file_display,
                         view_meta.as_ref(),
@@ -4493,20 +4517,24 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         model,
                         &tool_reg,
                         &agent_cfg,
-                    ) {
-                        Ok(outcome) => {
+                    );
+                    match outcome.findings {
+                        Ok(findings) => {
                             // #693, #838: as on the sequential path.
                             let (findings, cal_suppressed) =
                                 pipeline::finish_integrated_findings(
-                                    outcome.findings,
+                                    findings,
                                     &source,
                                     None,
                                     &pipeline_cfg,
                                     &file_display,
                                 );
-                            let mut result =
-                                file_result_from_findings(findings, &file_display, cal_suppressed);
-                            result.usage = outcome.usage;
+                            let mut result = file_result_from_findings(
+                                findings,
+                                &file_display,
+                                cal_suppressed,
+                                outcome.usage,
+                            );
                             let suppressed = settle_file_findings(
                                 &mut result,
                                 &file_path,
@@ -4523,7 +4551,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             return (idx, Ok((result, suppressed)));
                         }
                         Err(e) => {
-                            return (idx, Err(deep_review_failed(&file_path, &e, &model_calls_failed)));
+                            return (
+                                idx,
+                                Err(deep_review_failed(
+                                    &file_path,
+                                    &e,
+                                    &model_calls_failed,
+                                    &outcome.usage,
+                                    &failed_deep_usage,
+                                )),
+                            );
                         }
                     }
                 }
@@ -4997,9 +5034,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let sev = format!("{:?}", f.severity).to_lowercase();
             *finding_counts.entry(sev).or_insert(0usize) += 1;
         }
-        let total_tokens_in: u64 = file_results.iter().map(|r| r.usage.prompt_tokens).sum();
-        let total_tokens_out: u64 = file_results.iter().map(|r| r.usage.completion_tokens).sum();
-        let total_tokens_cache_read: u64 = file_results.iter().map(|r| r.usage.cached_tokens).sum();
+        // #870: a failed `--deep` file has no result, but its turns were billed.
+        let mut total_usage = failed_deep_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for r in &file_results {
+            total_usage.accumulate(&r.usage);
+        }
+        let total_tokens_in = total_usage.prompt_tokens;
+        let total_tokens_out = total_usage.completion_tokens;
+        let total_tokens_cache_read = total_usage.cached_tokens;
         let telem_entry = telemetry::TelemetryEntry {
             ts: chrono::Utc::now(),
             files: opts
@@ -5925,7 +5970,12 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         // change are hidden here, and the repository's
                         // suppressions applied, in the one settle step.
                         let file_str = file_path.to_string_lossy();
-                        let mut settled = file_result_from_findings(review.findings, &file_str, 0);
+                        let mut settled = file_result_from_findings(
+                            review.findings,
+                            &file_str,
+                            0,
+                            Default::default(),
+                        );
                         settle_file_findings(
                             &mut settled,
                             file_path,

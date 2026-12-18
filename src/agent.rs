@@ -353,11 +353,13 @@ impl AgentState {
     }
 }
 
-/// What a `--deep` review produced: the findings and the tokens every turn
-/// of the loop spent, the forced final turn included (#870).
+/// What a `--deep` review produced: the findings, or why there are none,
+/// and the tokens every turn of the loop spent, the forced final turn
+/// included (#870). `usage` is filled on failure too: a review that fails
+/// on its last turn was still billed for every turn before it.
 #[derive(Debug)]
 pub struct AgentOutcome {
-    pub findings: Vec<Finding>,
+    pub findings: anyhow::Result<Vec<Finding>>,
     pub usage: crate::llm_client::TokenUsage,
 }
 
@@ -381,20 +383,13 @@ fn force_final_turn(
     messages: &mut Vec<serde_json::Value>,
     model: &str,
     prompt: &str,
-    mut usage: crate::llm_client::TokenUsage,
-) -> anyhow::Result<AgentOutcome> {
+    usage: &mut crate::llm_client::TokenUsage,
+) -> anyhow::Result<Vec<Finding>> {
     messages.push(serde_json::json!({"role": "user", "content": prompt}));
-    match counted_turn(
-        reviewer,
-        messages,
-        &serde_json::json!([]),
-        model,
-        &mut usage,
-    )? {
-        crate::llm_client::LlmTurnResult::FinalContent(text) => Ok(AgentOutcome {
-            findings: crate::review::parse_llm_response(&text, model)?,
-            usage,
-        }),
+    match counted_turn(reviewer, messages, &serde_json::json!([]), model, usage)? {
+        crate::llm_client::LlmTurnResult::FinalContent(text) => {
+            crate::review::parse_llm_response(&text, model)
+        }
         crate::llm_client::LlmTurnResult::ToolCalls(_) => {
             // Model ignored the no-tools instruction. Surface this rather than
             // silently returning "no findings" — the caller can distinguish a
@@ -446,7 +441,27 @@ pub fn agent_loop(
     model: &str,
     tools: &ToolRegistry,
     config: &AgentConfig,
-) -> anyhow::Result<AgentOutcome> {
+) -> AgentOutcome {
+    let mut usage = crate::llm_client::TokenUsage::default();
+    let findings = run_agent_turns(
+        code, file_path, view, reviewer, model, tools, config, &mut usage,
+    );
+    AgentOutcome { findings, usage }
+}
+
+/// The loop behind [`agent_loop`]. Every turn's usage is added to `usage`
+/// as it is answered, so the total survives an error on a later turn.
+#[allow(clippy::too_many_arguments)]
+fn run_agent_turns(
+    code: &str,
+    file_path: &str,
+    view: Option<&AgentView<'_>>,
+    reviewer: &dyn AgentReviewer,
+    model: &str,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
+    usage: &mut crate::llm_client::TokenUsage,
+) -> anyhow::Result<Vec<Finding>> {
     let tool_defs = crate::llm_client::format_tools_for_api(&tools.tool_definitions());
 
     let (code_block, diff_whole) =
@@ -465,17 +480,12 @@ pub fn agent_loop(
         total_bytes_read: 0,
         total_tool_calls: 0,
     };
-    let mut usage = crate::llm_client::TokenUsage::default();
-
     for _iteration in 0..config.max_iterations {
-        let result = counted_turn(reviewer, &messages, &tool_defs, model, &mut usage)?;
+        let result = counted_turn(reviewer, &messages, &tool_defs, model, usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
-                return Ok(AgentOutcome {
-                    findings: crate::review::parse_llm_response(&text, model)?,
-                    usage,
-                });
+                return crate::review::parse_llm_response(&text, model);
             }
             crate::llm_client::LlmTurnResult::ToolCalls(calls) => {
                 // Execute first, then record only the calls we actually ran.
@@ -1066,8 +1076,8 @@ mod tests {
             &tools,
             &config,
         )
-        .unwrap()
-        .findings;
+        .findings
+        .unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].title, "Dangerous eval");
     }
@@ -1103,8 +1113,8 @@ mod tests {
             &tools,
             &config,
         )
-        .unwrap()
-        .findings;
+        .findings
+        .unwrap();
         assert_eq!(result.len(), 1);
         assert!(result[0].title.contains("secret") || result[0].title.contains("Secret"));
     }
@@ -1150,7 +1160,9 @@ mod tests {
             captured_messages: Mutex::new(Vec::new()),
         };
 
-        agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config).unwrap();
+        agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config)
+            .findings
+            .unwrap();
 
         let captures = reviewer.captured_messages.lock().unwrap();
         assert_eq!(captures.len(), 2, "Should have 2 turns");
@@ -1273,8 +1285,8 @@ mod tests {
         ]);
 
         let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config)
-            .unwrap()
-            .findings;
+            .findings
+            .unwrap();
         assert!(result.is_empty());
     }
 
@@ -1313,8 +1325,8 @@ mod tests {
         ]);
 
         let result = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config)
-            .unwrap()
-            .findings;
+            .findings
+            .unwrap();
         assert!(result.is_empty());
     }
 
@@ -1335,8 +1347,8 @@ mod tests {
         ]);
 
         let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config)
-            .unwrap()
-            .findings;
+            .findings
+            .unwrap();
         assert!(result.is_empty());
     }
 
@@ -1356,8 +1368,8 @@ mod tests {
         ]);
 
         let result = agent_loop("x", "test.py", None, &reviewer, "m", &tools, &config)
-            .unwrap()
-            .findings;
+            .findings
+            .unwrap();
         assert!(result.is_empty());
     }
 
@@ -1440,7 +1452,8 @@ mod tests {
             },
         ])));
 
-        let outcome = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config).unwrap();
+        let outcome = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config);
+        assert!(outcome.findings.unwrap().is_empty());
         assert!(
             reviewer.0.lock().unwrap().is_empty(),
             "every turn was taken"
@@ -1482,12 +1495,18 @@ mod tests {
                 *count += 1;
                 if *count == 1 {
                     // First call: request a tool call to consume the iteration
-                    Ok(LlmTurnResult::ToolCalls(vec![ToolCall {
-                        id: "c1".into(),
-                        name: "read_file".into(),
-                        arguments: r#"{"path":"t.py"}"#.into(),
-                    }])
-                    .into())
+                    Ok(crate::llm_client::ChatTurn {
+                        result: LlmTurnResult::ToolCalls(vec![ToolCall {
+                            id: "c1".into(),
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"t.py"}"#.into(),
+                        }]),
+                        usage: Some(crate::llm_client::TokenUsage {
+                            prompt_tokens: 7,
+                            completion_tokens: 3,
+                            cached_tokens: 2,
+                        }),
+                    })
                 } else {
                     // Second call (force_final_turn): fail
                     anyhow::bail!("API connection refused")
@@ -1498,11 +1517,21 @@ mod tests {
         let reviewer = FailingAgentReviewer {
             call_count: Mutex::new(0),
         };
-        let result = agent_loop("x", "t.py", None, &reviewer, "m", &tools, &config);
+        let outcome = agent_loop("x", "t.py", None, &reviewer, "m", &tools, &config);
         // Should propagate the error, not silently return empty
         assert!(
-            result.is_err(),
+            outcome.findings.is_err(),
             "API error should propagate, not be swallowed"
+        );
+        // #870: the first turn was answered and billed before the second
+        // failed; its tokens are still in the outcome.
+        assert_eq!(
+            (
+                outcome.usage.prompt_tokens,
+                outcome.usage.completion_tokens,
+                outcome.usage.cached_tokens
+            ),
+            (7, 3, 2)
         );
     }
 
@@ -1728,6 +1757,7 @@ mod tests {
             &tools,
             &config,
         )
+        .findings
         .unwrap();
 
         // Inspect the messages array on the SECOND turn — that's where the tool
