@@ -73,6 +73,134 @@ fn a_failed_ensemble_model_call_is_exit_3_and_named() {
     );
 }
 
+/// #809: `--ensemble` where one model is refused and the other answers. The
+/// run is exit 3 and names only the failed model; the finding the other
+/// model reported is still in the output, so a partial failure does not
+/// throw away the work that completed.
+#[test]
+fn one_failed_ensemble_model_keeps_the_other_models_findings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("subject.rs");
+    std::fs::write(
+        &file,
+        "fn parse(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_model_status(
+        home.path(),
+        "rust_unwrap_finding",
+        "m-two",
+        400,
+        "litellm_budget_exceeded",
+        |mut cmd| {
+            cmd.args([
+                "review",
+                "--json",
+                "--skip-context7",
+                "--ensemble",
+                "--model",
+                "m-one,m-two",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap()
+        },
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 2, "one call per model:\n{stderr}");
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let failed = files_failed(&stdout);
+    assert_eq!(failed.len(), 1, "only the refused model: {failed:?}");
+    assert!(
+        failed[0].contains("subject.rs")
+            && failed[0].contains("m-two")
+            && failed[0].contains("provider_budget"),
+        "{failed:?}"
+    );
+    assert!(!failed[0].contains("m-one"), "{failed:?}");
+    assert!(
+        stdout.contains("unwrap() on a fallible parse can panic"),
+        "m-one's finding must be kept:\n{stdout}"
+    );
+    assert_eq!(
+        stderr.matches("Budget has been exceeded").count(),
+        1,
+        "the provider's message, once:\n{stderr}"
+    );
+}
+
+/// #809 on the parallel path (`--parallel` > 1 with more than one file), a
+/// second copy of the per-file loop: each file names only the refused model
+/// and keeps the other model's finding.
+#[test]
+fn one_failed_ensemble_model_keeps_the_rest_on_the_parallel_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = "fn parse(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n";
+    let a = tmp.path().join("a.rs");
+    let b = tmp.path().join("b.rs");
+    std::fs::write(&a, src).unwrap();
+    std::fs::write(&b, src).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_model_status(
+        home.path(),
+        "rust_unwrap_finding",
+        "m-two",
+        400,
+        "litellm_budget_exceeded",
+        |mut cmd| {
+            cmd.args([
+                "review",
+                "--json",
+                "--skip-context7",
+                "--ensemble",
+                "--model",
+                "m-one,m-two",
+                "--parallel",
+                "2",
+            ])
+            .arg(&a)
+            .arg(&b)
+            .output()
+            .unwrap()
+        },
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 4, "one call per model per file:\n{stderr}");
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let failed = files_failed(&stdout);
+    assert_eq!(failed.len(), 2, "one entry per file: {failed:?}");
+    for name in ["a.rs", "b.rs"] {
+        assert!(
+            failed
+                .iter()
+                .any(|f| f.contains(name) && f.contains("m-two") && !f.contains("m-one")),
+            "{failed:?}"
+        );
+    }
+    // Per file, not a total over stdout: two copies under one file would
+    // match a total of two while the other file lost its finding.
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    for name in ["a.rs", "b.rs"] {
+        let titles: Vec<&str> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["file"].as_str().is_some_and(|f| f.ends_with(name)))
+            .flat_map(|e| e["findings"].as_array().into_iter().flatten())
+            .filter_map(|f| f["title"].as_str())
+            .filter(|t| t.contains("unwrap() on a fallible parse can panic"))
+            .collect();
+        assert_eq!(
+            titles.len(),
+            1,
+            "m-one's finding must be kept once for {name}:\n{stdout}"
+        );
+    }
+}
+
 /// The summary line of a run whose every model call failed says so. It
 /// used to say "AST-only", which reads as a run configured without a model.
 fn assert_summary_says_all_calls_failed(stderr: &str) {
