@@ -304,3 +304,22 @@ fn an_unconfirmed_finding_is_labelled_in_every_output() {
         "{stdout}"
     );
 }
+
+/// A candidate without a `mechanism` does not fail the file (#884: six
+/// final-build eval files did): one with `evidence` is verified as usual,
+/// and one with no text at all is still sent to VERIFY and counted on the
+/// stderr line. `deep_sparse_candidates` is synthetic: two candidates, the
+/// first with only `evidence`, the second with only a line.
+#[test]
+fn a_candidate_without_a_mechanism_is_verified_and_counted() {
+    let (out, sent) = deep_review("deep_sparse_candidates", &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    assert_eq!(sent.len(), 3, "{stderr}");
+    assert!(
+        stderr.contains(
+            "candidates 2 (1 without a description); confirmed 1, unconfirmed 0, refuted 1"
+        ),
+        "{stderr}"
+    );
+}

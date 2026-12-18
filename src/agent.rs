@@ -688,21 +688,27 @@ pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list a
 /// The highest `confidence` an unconfirmed candidate's finding keeps.
 const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
 
-/// One candidate from the candidates turn. `mechanism` is required.
-/// `line` may be missing or null: a suspicion about the file as a whole
-/// (#882: four eval/real files failed when it was required). It is not
-/// read, so any JSON value is accepted. `file` says whether the verify
-/// turn owes a finding for it ([`in_file_under_review`]); missing or not a
-/// string, it is taken as the file under review.
-#[derive(serde::Deserialize)]
-struct Candidate {
-    #[serde(default)]
-    file: Option<serde_json::Value>,
-    #[allow(dead_code)]
-    #[serde(default)]
-    line: Option<serde_json::Value>,
-    #[allow(dead_code)]
-    mechanism: String,
+/// One candidate from the candidates turn, as far as the loop reads it.
+/// Nothing in a candidate is required (#882, #884): eval/real lost files
+/// to a missing `line` and then to a missing `mechanism`. `file` says
+/// whether the verify turn owes a finding for it ([`in_file_under_review`]);
+/// missing or not a string, it is taken as the file under review.
+/// `described` is whether it carries any text beyond `file` and `line`
+/// (`mechanism`, `evidence`, or whatever the model named it).
+#[derive(Debug, PartialEq)]
+struct ListedCandidate {
+    file: Option<String>,
+    described: bool,
+}
+
+/// Whether a JSON value holds any non-blank text.
+fn has_text(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(a) => a.iter().any(has_text),
+        serde_json::Value::Object(o) => o.values().any(has_text),
+        _ => false,
+    }
 }
 
 /// Whether a candidate's `file` names the file under review: no file, or
@@ -750,6 +756,8 @@ struct Verdict {
 #[derive(Default, Debug, PartialEq, Eq)]
 struct CandidateCounts {
     candidates: usize,
+    /// Candidates with no text beyond `file` and `line`; still verified.
+    undescribed: usize,
     confirmed: usize,
     unconfirmed: usize,
     refuted: usize,
@@ -799,21 +807,31 @@ fn json_list(value: serde_json::Value, key: &str) -> Option<Vec<serde_json::Valu
 
 /// The candidates turn's answer: how many candidates it lists. An answer
 /// that is not a list of candidates is an error (fail fast).
-fn parse_candidates(text: &str) -> anyhow::Result<Vec<Option<String>>> {
+/// The candidates turn's list. An answer that is not a JSON list fails the
+/// file; a sparse item does not: it stays in the list VERIFY indexes, and
+/// `described` lets the stderr line count the ones with no text.
+fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
     let items = extract_json(text)
         .and_then(|v| json_list(v, "candidates"))
         .ok_or_else(|| {
             anyhow::anyhow!("agent: candidates turn did not answer with a JSON array")
         })?;
-    items
-        .into_iter()
-        .enumerate()
-        .map(|(i, item)| {
-            let c: Candidate = serde_json::from_value(item)
-                .map_err(|e| anyhow::anyhow!("agent: candidates turn: candidate {}: {e}", i + 1))?;
-            Ok(c.file.and_then(|f| f.as_str().map(str::to_string)))
+    Ok(items
+        .iter()
+        .map(|item| match item {
+            serde_json::Value::Object(o) => ListedCandidate {
+                file: o.get("file").and_then(|f| f.as_str()).map(str::to_string),
+                described: o
+                    .iter()
+                    .any(|(k, v)| k != "file" && k != "line" && has_text(v)),
+            },
+            // A bare string is the suspicion itself.
+            other => ListedCandidate {
+                file: None,
+                described: has_text(other),
+            },
         })
-        .collect()
+        .collect())
 }
 
 /// The prefix an unconfirmed finding's title carries, so every output
@@ -974,8 +992,13 @@ fn candidates_line(
     let outcome = match failed {
         Some(stage) => format!("failed at the {stage} turn"),
         None => {
+            let described = if counts.undescribed > 0 {
+                format!(" ({} without a description)", counts.undescribed)
+            } else {
+                String::new()
+            };
             let mut o = format!(
-                "candidates {}; confirmed {}, unconfirmed {}, refuted {}",
+                "candidates {}{described}; confirmed {}, unconfirmed {}, refuted {}",
                 counts.candidates, counts.confirmed, counts.unconfirmed, counts.refuted
             );
             if counts.other_file > 0 {
@@ -1052,7 +1075,10 @@ fn candidates_then_verify(
             "content": format!("{lead} {CANDIDATES_PROMPT}")
         }));
         let listed = text_turn(reviewer, messages, model, usage, stage)?;
-        let candidate_files = parse_candidates(&listed)?;
+        let listed_candidates = parse_candidates(&listed)?;
+        counts.undescribed = listed_candidates.iter().filter(|c| !c.described).count();
+        let candidate_files: Vec<Option<String>> =
+            listed_candidates.into_iter().map(|c| c.file).collect();
         counts.candidates = candidate_files.len();
         if counts.candidates == 0 {
             return Ok(Vec::new());
@@ -2857,7 +2883,7 @@ mod tests {
 
     /// #882: four eval/real files failed on `missing field `line``: the
     /// model listed a suspicion about the file as a whole. A missing or
-    /// null line is a whole-file candidate; the mechanism stays required.
+    /// null line is a whole-file candidate.
     #[test]
     fn a_candidate_without_a_line_is_a_whole_file_suspicion() {
         assert_eq!(
@@ -2869,8 +2895,6 @@ mod tests {
             .len(),
             2
         );
-        let err = parse_candidates(r#"[{"file":"a.py"}]"#).unwrap_err();
-        assert!(err.to_string().contains("mechanism"), "{err}");
     }
 
     /// A whole-file candidate goes through verify like any other: its
@@ -2932,17 +2956,62 @@ mod tests {
         );
     }
 
+    /// The final-build eval lost 6 files to `missing field `mechanism``
+    /// (#884). A candidate is kept whatever it carries: `evidence` or any
+    /// other text stands in for the mechanism, and one with no text at all
+    /// still goes to VERIFY (it is in the history, the verdicts are indexed
+    /// against the full list, and its line alone can be checked), counted
+    /// as undescribed rather than failing the file or vanishing.
     #[test]
-    fn a_candidate_without_a_mechanism_fails_the_candidates_turn() {
-        let err = parse_candidates(r#"[{"file":"a.py","line":3}]"#).unwrap_err();
-        assert!(err.to_string().contains("candidate 1"), "{err}");
+    fn a_candidate_without_a_mechanism_is_kept_and_counted() {
+        let got = parse_candidates(
+            r#"[{"file":"a.py","line":3,"evidence":"x.unwrap() on line 3"},
+                {"file":"a.py","line":4,"mechanism":"  ","description":"races on the cache"},
+                {"file":"b.py","line":5},
+                {"file":"a.py","mechanism":"","evidence":["",""]},
+                "a bare suspicion as a string"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                ListedCandidate {
+                    file: Some("a.py".into()),
+                    described: true
+                },
+                ListedCandidate {
+                    file: Some("a.py".into()),
+                    described: true
+                },
+                ListedCandidate {
+                    file: Some("b.py".into()),
+                    described: false
+                },
+                ListedCandidate {
+                    file: Some("a.py".into()),
+                    described: false
+                },
+                ListedCandidate {
+                    file: None,
+                    described: true
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_candidates_turn_accepts_fenced_and_wrapped_lists() {
         assert!(
             parse_candidates(r#"{"candidates": []}"#)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
-            parse_candidates(&format!("```json\n{THREE_CANDIDATES}\n```")).unwrap(),
+            parse_candidates(&format!("```json\n{THREE_CANDIDATES}\n```"))
+                .unwrap()
+                .into_iter()
+                .map(|c| c.file)
+                .collect::<Vec<_>>(),
             vec![Some("a.py".to_string()); 3]
         );
     }
@@ -3254,7 +3323,7 @@ mod tests {
             confirmed: 2,
             unconfirmed: 1,
             refuted: 2,
-            other_file: 0,
+            ..CandidateCounts::default()
         };
         assert_eq!(
             candidates_line("a.rs", &counts, None, &reads),
@@ -3269,6 +3338,7 @@ mod tests {
         // show, so the line counts them.
         let other = CandidateCounts {
             candidates: 2,
+            undescribed: 1,
             confirmed: 1,
             unconfirmed: 0,
             refuted: 1,
@@ -3276,8 +3346,8 @@ mod tests {
         };
         assert_eq!(
             candidates_line("a.rs", &other, None, &[]),
-            "Deep candidates: a.rs: candidates 2; confirmed 1, unconfirmed 0, refuted 1; \
-             1 in other files without a finding; reads 0: none"
+            "Deep candidates: a.rs: candidates 2 (1 without a description); confirmed 1, \
+             unconfirmed 0, refuted 1; 1 in other files without a finding; reads 0: none"
         );
     }
 }
