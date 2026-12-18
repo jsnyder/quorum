@@ -181,18 +181,11 @@ pub fn validate_kind(s: &str) -> Result<String, String> {
     }
 }
 
-/// Validate `--reasoning-effort` for `quorum review`.
-/// Accepts the OpenAI-compatible set: none, minimal, low, medium, high, xhigh.
+/// Validate `--reasoning-effort` for `quorum review` against
+/// `config::REASONING_EFFORTS`, the list `QUORUM_REASONING_EFFORT` is
+/// checked against too.
 pub fn validate_reasoning_effort(s: &str) -> Result<String, String> {
-    const VALID: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
-    if VALID.contains(&s) {
-        Ok(s.to_string())
-    } else {
-        Err(format!(
-            "--reasoning-effort must be one of: {} (got '{s}')",
-            VALID.join(", ")
-        ))
-    }
+    crate::config::check_reasoning_effort(s).map_err(|e| format!("--reasoning-effort {e}"))
 }
 
 #[derive(Parser)]
@@ -616,7 +609,8 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub ensemble: bool,
 
-    /// Reasoning effort: none, minimal, low, medium, high, xhigh
+    /// Reasoning effort: none, minimal, low, medium, high, xhigh, max, ultra
+    /// (default: QUORUM_REASONING_EFFORT, else low)
     #[arg(long, value_parser = validate_reasoning_effort)]
     pub reasoning_effort: Option<String>,
 
@@ -2151,7 +2145,17 @@ mod tests {
     #[test]
     fn reasoning_effort_accepts_all_known() {
         use clap::Parser;
-        for val in &["none", "minimal", "low", "medium", "high", "xhigh"] {
+        for val in crate::config::REASONING_EFFORTS {
+            let r =
+                Args::try_parse_from(["quorum", "review", "/tmp/x.rs", "--reasoning-effort", val]);
+            assert!(r.is_ok(), "'{val}' must be accepted");
+        }
+    }
+
+    #[test]
+    fn reasoning_effort_accepts_max_and_ultra() {
+        use clap::Parser;
+        for val in ["max", "ultra"] {
             let r =
                 Args::try_parse_from(["quorum", "review", "/tmp/x.rs", "--reasoning-effort", val]);
             assert!(r.is_ok(), "'{val}' must be accepted");

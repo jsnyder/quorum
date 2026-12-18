@@ -353,7 +353,7 @@ Matching: case-insensitive substring on title, exact on category, glob on file p
 QUORUM_BASE_URL=https://api.openai.com/v1  # any OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                       # enables LLM review
 QUORUM_MODEL=gpt-6.1-terra                  # default review model
-QUORUM_REASONING_EFFORT=low                 # default reasoning depth
+QUORUM_REASONING_EFFORT=low                 # none|minimal|low|medium|high|xhigh|max|ultra (default low)
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,claude       # for --ensemble mode
 CONTEXT7_API_KEY=...                         # enables framework doc injection
 

@@ -30,6 +30,7 @@ use assert_cmd::Command;
 use std::path::Path;
 
 pub mod daemon;
+pub mod mcp;
 
 /// Every env var that can send a request off this machine.
 ///

@@ -178,7 +178,7 @@ The agent can read additional files, search the codebase, and follow call chains
 | `QUORUM_BASE_URL` | OpenAI-compatible endpoint | -- (local-only mode) |
 | `QUORUM_API_KEY` | API key for LLM review | -- (local-only mode) |
 | `QUORUM_MODEL` | Review model | gpt-6.1-terra |
-| `QUORUM_REASONING_EFFORT` | Reasoning depth: none, low, medium, high | low |
+| `QUORUM_REASONING_EFFORT` | Reasoning depth: none, minimal, low, medium, high, xhigh, max, ultra. `--reasoning-effort` outranks it; the daemon and MCP server read it at start. An unknown value fails the run (exit 3) | low |
 | `QUORUM_ENSEMBLE_MODELS` | Comma-separated models for --ensemble | -- |
 | `CONTEXT7_API_KEY` | Framework doc injection via Context7 | -- |
 
