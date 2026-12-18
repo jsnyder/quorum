@@ -139,3 +139,48 @@ fn a_deep_turn_whose_answer_does_not_parse_still_records_its_tokens() {
         );
     }
 }
+
+/// The stderr summary's cached-token note counts the same tokens the log
+/// does, failed `--deep` files included (#875 review). It used to sum only
+/// the files that produced a result, so a run whose deep reviews failed
+/// after the provider served cached prompt tokens said nothing about them.
+/// `truncated_response_cached` is `truncated_response` with 300 cached.
+#[test]
+fn the_summary_counts_cached_tokens_of_failed_deep_files() {
+    for parallel in ["1", "4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = subjects(tmp.path());
+        let home = tempfile::tempdir().unwrap();
+        let (out, _sent) =
+            support::with_cassette(home.path(), "truncated_response_cached", |mut cmd| {
+                cmd.args(["review", "--json", "--skip-context7", "--deep"])
+                    .args(["--parallel", parallel])
+                    .args(&files)
+                    .output()
+                    .unwrap()
+            });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "--parallel {parallel}: {stderr}"
+        );
+        let n = files.len() as i64;
+        assert_eq!(
+            logged_usage(home.path()),
+            (1, PROMPT * n, COMPLETION * n, CACHED * n),
+            "--parallel {parallel}: (flag_deep, tokens_in, tokens_out, tokens_cache_read)"
+        );
+        let summary = stderr
+            .lines()
+            .find(|l| l.starts_with("Reviewed "))
+            .unwrap_or_else(|| panic!("--parallel {parallel}: no summary line:\n{stderr}"));
+        assert!(
+            summary.contains(&format!(
+                ", {} prompt tokens reported cached by the provider",
+                CACHED * n
+            )),
+            "--parallel {parallel}: {summary}"
+        );
+    }
+}

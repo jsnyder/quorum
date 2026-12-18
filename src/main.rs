@@ -4890,6 +4890,21 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         },
     };
 
+    // What the run's model calls spent, as the provider reported it: every
+    // file result, plus the `--deep` files that failed after their turns
+    // were billed (#870). The summary line and the review log both read
+    // this, so the two cannot disagree (#875 review).
+    let run_usage = {
+        let mut total = failed_deep_usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        for r in &file_results {
+            total.accumulate(&r.usage);
+        }
+        total
+    };
+
     // Aggregated end-of-run summary (one line, always printed to stderr).
     {
         let total_suppressed: usize = file_results.iter().map(|r| r.suppressed).sum();
@@ -5014,7 +5029,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 // Provider prompt-cache hits, so a layout that is meant to
                 // produce them can be seen to. A proxy response-cache replay
                 // echoes the original usage, so measure with --no-cache.
-                let cached: u64 = file_results.iter().map(|r| r.usage.cached_tokens).sum();
+                let cached = run_usage.cached_tokens;
                 if cached > 0 {
                     format!(", {cached} prompt tokens reported cached by the provider")
                 } else {
@@ -5034,17 +5049,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let sev = format!("{:?}", f.severity).to_lowercase();
             *finding_counts.entry(sev).or_insert(0usize) += 1;
         }
-        // #870: a failed `--deep` file has no result, but its turns were billed.
-        let mut total_usage = failed_deep_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for r in &file_results {
-            total_usage.accumulate(&r.usage);
-        }
-        let total_tokens_in = total_usage.prompt_tokens;
-        let total_tokens_out = total_usage.completion_tokens;
-        let total_tokens_cache_read = total_usage.cached_tokens;
+        let total_tokens_in = run_usage.prompt_tokens;
+        let total_tokens_out = run_usage.completion_tokens;
+        let total_tokens_cache_read = run_usage.cached_tokens;
         let telem_entry = telemetry::TelemetryEntry {
             ts: chrono::Utc::now(),
             files: opts
