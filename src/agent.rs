@@ -58,6 +58,12 @@ pub struct AgentConfig {
     /// ([`deep_candidates`]); the default here is off so a config built for
     /// a test states the mode it wants.
     pub candidates: bool,
+    /// The repository's `[project] notes` (#890), already neutralised,
+    /// capped and headed as its own unverified statement by
+    /// `ReviewConfig::notes_block` and the CLI. After the run's section and
+    /// before the prompt that names the file, so files of one repository
+    /// still share a cacheable prefix.
+    pub project_notes: Option<String>,
 }
 
 impl Default for AgentConfig {
@@ -69,6 +75,7 @@ impl Default for AgentConfig {
             max_code_bytes: 100_000,
             whole_diff: None,
             candidates: false,
+            project_notes: None,
         }
     }
 }
@@ -1220,10 +1227,15 @@ fn deep_system_message(file_path: &str, config: &AgentConfig) -> String {
     if config.candidates {
         prompt.push_str(NOTES_INSTRUCTION);
     }
-    match config.whole_diff.as_deref() {
-        Some(whole) => format!("{whole}\n\n{prompt}"),
-        None => prompt,
-    }
+    [
+        config.whole_diff.as_deref(),
+        config.project_notes.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain([prompt.as_str()])
+    .collect::<Vec<_>>()
+    .join("\n\n")
 }
 
 fn agent_system_prompt(file_path: &str) -> String {

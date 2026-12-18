@@ -1358,7 +1358,9 @@ struct RepoScopes {
     >,
     available: Vec<crate::skill_manifest::LoadedSkill>,
     /// False when `--axes` was given (it outranks every scope) or when the
-    /// run has no resolved axes at all (the legacy paths).
+    /// run has no resolved axes at all (the legacy paths). True for `--deep`
+    /// (#890), which has no axes: there a scope only decides whether the
+    /// file is sent to the agent at all ([`Self::excludes_from_deep`]).
     apply: bool,
     /// Files a scope left with nothing to ask the model, for the summary
     /// line, the JSON `_meta` and the PR review body.
@@ -1434,7 +1436,7 @@ impl RepoScopes {
                 // Said once per config: otherwise a file the repository
                 // excluded is reviewed without a word.
                 eprintln!(
-                    "Note: the [[scope]] table in {} is not applied to this run (--axes, --deep, --ensemble, --daemon and --mode plan|docs bypass it); files it excludes are reviewed.",
+                    "Note: the [[scope]] table in {} is not applied to this run (--axes, --ensemble, --daemon and --mode plan|docs bypass it); files it excludes are reviewed.",
                     root.join(".quorum/review.toml").display()
                 );
             }
@@ -1555,6 +1557,17 @@ impl RepoScopes {
             .unwrap_or_default();
         rules.extend_from_slice(base);
         rules
+    }
+
+    /// Whether `--deep` leaves `file` to the AST-only path (#890): a scope
+    /// keeps it from the model ([`Self::asks_nothing`], as for the axes).
+    /// Recorded as an exclusion here, so both deep paths report it.
+    fn excludes_from_deep(&self, file: &std::path::Path, source: &str) -> bool {
+        let excluded = self.asks_nothing(file, source);
+        if excluded {
+            self.note_excluded(&file.to_string_lossy());
+        }
+        excluded
     }
 
     fn note_excluded(&self, file: &str) {
@@ -3937,10 +3950,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // #632: `.quorum/review.toml` -- per-path axes, project notes, and
     // suppressions, found per file. Scopes narrow the default set; an
     // explicit --axes outranks them, and the legacy paths (no resolved
-    // axes) do not consult them.
+    // axes) do not consult them, except `--deep` (#890), where a scope
+    // decides only whether the file goes to the agent.
     let repo_scopes = std::sync::Arc::new(RepoScopes::new(
         available_skills.clone(),
-        resolved_axes.is_some() && opts.axes.is_empty(),
+        (resolved_axes.is_some() && opts.axes.is_empty()) || opts.deep,
     ));
     pipeline_cfg.judge_skip = Some({
         let scopes = repo_scopes.clone();
@@ -4168,8 +4182,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let file_display = file_path.to_string_lossy().to_string();
             progress.start_file(&file_display);
 
+            // #890: a file a scope keeps from the model is not sent to the
+            // agent. It takes the pipeline below with no model, as a file
+            // the axes are not asked about does.
+            let deep_excluded = opts.deep
+                && skill_adapter.is_some()
+                && repo_scopes.excludes_from_deep(file_path, &source);
+
             // Deep review: agent loop with tool calling
             if opts.deep
+                && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let project_root = deep_tool_root(file_path);
@@ -4177,6 +4199,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
+                    project_notes: repo_scopes.with_notes(file_path, None),
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4280,8 +4303,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             // When skills are active, suppress the single-prompt LLM in the pipeline
             // (AST-only), then run the skill matrix executor + integrator after.
             let use_skills = resolved_axes.is_some() && skill_adapter.is_some();
-            let llm_for_pipeline: Option<&dyn LlmReviewer> =
-                if use_skills { None } else { llm_reviewer };
+            let llm_for_pipeline: Option<&dyn LlmReviewer> = if use_skills || deep_excluded {
+                None
+            } else {
+                llm_reviewer
+            };
 
             let review_result = if let Some(l) = lang {
                 pipeline::review_source(
@@ -4593,17 +4619,26 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let file_display = file_path.to_string_lossy().to_string();
                 let parse_cache = cache::ParseCache::new(128);
 
+                // #890: as on the sequential path.
+                let deep_excluded = deep
+                    && llm_client.is_some()
+                    && repo_scopes.excludes_from_deep(&file_path, &source);
+
                 // Deep review path
-                if deep && let Some(ref client) = llm_client {
+                if deep
+                    && !deep_excluded
+                    && let Some(ref client) = llm_client
+                {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let project_root = deep_tool_root(&file_path);
                     let tool_reg = tools::ToolRegistry::new(&project_root);
                     let agent_cfg = agent::AgentConfig {
-                    whole_diff: pipeline_cfg.whole_diff.clone(),
-                    candidates: deep_candidates,
-                    ..agent::AgentConfig::default()
-                };
+                        whole_diff: pipeline_cfg.whole_diff.clone(),
+                        candidates: deep_candidates,
+                        project_notes: repo_scopes.with_notes(&file_path, None),
+                        ..agent::AgentConfig::default()
+                    };
                     let model = deep_model(&pipeline_cfg.models);
                     // #767: the agent gets the same diff view the axes do.
                     let view = match review_view_for(
@@ -4675,7 +4710,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
                 // Standard review path. When skills are active, suppress single-prompt LLM.
                 let use_skills = resolved_axes.is_some() && llm_client.is_some();
-                let llm_reviewer: Option<&dyn pipeline::LlmReviewer> = if use_skills {
+                let llm_reviewer: Option<&dyn pipeline::LlmReviewer> = if use_skills || deep_excluded {
                     None
                 } else {
                     llm_client.as_deref().map(|c| c as _)
