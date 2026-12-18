@@ -49,8 +49,25 @@ fn deep_review(
     env: &[(&str, &str)],
     extra: &[&str],
 ) -> (std::process::Output, Vec<serde_json::Value>) {
+    deep_review_of(1, cassette, env, extra)
+}
+
+/// [`deep_review`] of `files` fresh files: two or more with `--parallel`
+/// above 1 take the parallel path, which runs its own copy of the loop.
+fn deep_review_of(
+    files: usize,
+    cassette: &str,
+    env: &[(&str, &str)],
+    extra: &[&str],
+) -> (std::process::Output, Vec<serde_json::Value>) {
     let tmp = tempfile::tempdir().unwrap();
-    let file = subject(tmp.path());
+    let paths: Vec<std::path::PathBuf> = (0..files)
+        .map(|i| {
+            let dir = tmp.path().join(format!("d{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            subject(&dir)
+        })
+        .collect();
     let home = tempfile::tempdir().unwrap();
     support::with_cassette(home.path(), cassette, |mut cmd| {
         for (k, v) in env {
@@ -58,7 +75,7 @@ fn deep_review(
         }
         cmd.args(["review", "--json", "--skip-context7", "--deep"])
             .args(extra)
-            .arg(&file)
+            .args(&paths)
             .output()
             .unwrap()
     })
@@ -127,8 +144,11 @@ fn deep_single_pass_without_deep_is_a_usage_error() {
 
 #[test]
 fn an_unparseable_candidate_list_fails_the_file_on_both_paths() {
-    for parallel in ["1", "4"] {
-        let (out, sent) = deep_review("rust_unwrap_finding", &[], &["--parallel", parallel]);
+    // One file is the sequential path whatever --parallel says; two files
+    // with --parallel 4 are the parallel one (quorum on #884).
+    for (parallel, files) in [("1", 1), ("4", 2)] {
+        let (out, sent) =
+            deep_review_of(files, "rust_unwrap_finding", &[], &["--parallel", parallel]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
@@ -137,12 +157,15 @@ fn an_unparseable_candidate_list_fails_the_file_on_both_paths() {
         );
         assert_eq!(
             sent.len(),
-            2,
-            "--parallel {parallel}: loop turn, then the candidates turn"
+            2 * files,
+            "--parallel {parallel}: per file, the loop turn, then the candidates turn"
         );
-        assert!(
-            request_text(&sent[1]).contains(CANDIDATES_MARKER),
-            "--parallel {parallel}: second request is the candidates turn"
+        assert_eq!(
+            sent.iter()
+                .filter(|r| request_text(r).contains(CANDIDATES_MARKER))
+                .count(),
+            files,
+            "--parallel {parallel}: one candidates turn per file"
         );
         assert!(
             stderr.contains("Deep candidates: ")
@@ -208,4 +231,29 @@ fn the_verified_finding_reaches_json_with_its_confidence() {
     assert_eq!(llm[0].0, "unwrap() on a fallible parse can panic");
     let c = llm[0].1.expect("llm_confidence in the JSON output");
     assert!((c - 0.9).abs() < 1e-6, "{c}");
+}
+
+/// A value that is not Unicode is not 0 or 1 either: exit 3, not the
+/// default (quorum on #884: `std::env::var(..).ok()` read it as unset).
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_value_is_exit_3_before_any_call() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = subject(tmp.path());
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette(home.path(), "judge_empty_verdicts", |mut cmd| {
+        cmd.env(
+            "QUORUM_DEEP_CANDIDATES",
+            std::ffi::OsStr::from_bytes(b"1\xff"),
+        )
+        .args(["review", "--json", "--skip-context7", "--deep"])
+        .arg(&file)
+        .output()
+        .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("QUORUM_DEEP_CANDIDATES"), "{stderr}");
+    assert!(sent.is_empty(), "no model call: {sent:?}");
 }

@@ -4016,7 +4016,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
     // value other than 0 or 1 is exit 3.
     let deep_candidates = if opts.deep {
-        match agent::deep_candidates(opts.deep_single_pass, |k| std::env::var(k).ok()) {
+        // A value that is not Unicode is read lossily, so it is invalid (exit
+        // 3) rather than looking unset.
+        let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        match agent::deep_candidates(opts.deep_single_pass, lookup) {
             Ok(on) => on,
             Err(e) => {
                 eprintln!("Error: {e}");
