@@ -90,7 +90,7 @@ fn deep_parallel_two_over_four_files_never_has_more_than_two_model_calls_in_flig
     let home = tempfile::tempdir().unwrap();
 
     let (out, stub) =
-        support::with_cassette_in_flight(home.path(), "rust_unwrap_finding", HOLD, |mut cmd| {
+        support::with_cassette_in_flight(home.path(), "deep_unwrap_candidates", HOLD, |mut cmd| {
             cmd.args(["review", "--json", "--skip-context7", "--deep"])
                 .args(["--parallel", "2"])
                 .args(&files)

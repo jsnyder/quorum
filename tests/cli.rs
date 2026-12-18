@@ -928,7 +928,7 @@ fn deep_review_hides_findings_outside_the_diff() {
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
-    let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+    let (out, _sent) = support::with_cassette(home.path(), "deep_unwrap_candidates", |mut cmd| {
         cmd.arg("review")
             .arg("--json")
             .arg("--skip-context7")
@@ -962,7 +962,7 @@ fn deep_review_hides_findings_outside_the_diff() {
 
     // And the toggle restores it on the deep path too.
     let home = tempfile::tempdir().unwrap();
-    let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+    let (out, _sent) = support::with_cassette(home.path(), "deep_unwrap_candidates", |mut cmd| {
         cmd.arg("review")
             .arg("--json")
             .arg("--skip-context7")
@@ -1033,7 +1033,7 @@ fn deep_review_json_output_carries_its_findings() {
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
-    let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+    let (out, _sent) = support::with_cassette(home.path(), "deep_unwrap_candidates", |mut cmd| {
         cmd.arg("review")
             .arg("--json")
             .arg("--skip-context7")

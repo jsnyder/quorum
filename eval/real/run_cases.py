@@ -106,7 +106,10 @@ def result_from_run(case, wt, p, audit):
             findings.append({"file": os.path.relpath(f["file"], wt) if os.path.isabs(f["file"]) else f["file"],
                              "line": x.get("line_start") or x.get("line"),
                              "end": x.get("line_end"), "in_diff": x.get("in_diff"),
-                             "title": x.get("title", "")[:160], "source": x.get("source")})
+                             "title": x.get("title", "")[:160], "source": x.get("source"),
+                             # The model's stated confidence; --deep's verify turn caps an
+                             # unconfirmed finding at 0.5 (#882). None for rule findings.
+                             "llm_confidence": x.get("llm_confidence")})
     hits = []
     for d in case["defects"]:
         lo, hi = d["start_line"] - SLACK, d["line"] + SLACK

@@ -12,6 +12,9 @@
 //! - `parse_config`, which the file does not have;
 //! - `other` at its own definition;
 //! - lines past the end of the file.
+//!
+//! It also carries `candidates` and `verdicts` (each finding confirmed), so
+//! `--deep`'s candidates and verify turns (#882) end with the same four.
 mod support;
 
 use std::collections::BTreeMap;

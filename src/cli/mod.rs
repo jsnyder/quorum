@@ -630,6 +630,12 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub deep: bool,
 
+    /// With --deep, end the loop with one "produce findings" turn instead of
+    /// a candidates turn and a verify turn (#882; also:
+    /// QUORUM_DEEP_CANDIDATES=0). Cheaper, and finds less on eval/real
+    #[arg(long, requires = "deep")]
+    pub deep_single_pass: bool,
+
     /// Unified diff file for change-scoped review
     #[arg(long)]
     pub diff_file: Option<PathBuf>,

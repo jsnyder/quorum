@@ -108,7 +108,7 @@ pub fn parse_chat_response(json: &serde_json::Value) -> anyhow::Result<LlmTurnRe
 }
 
 /// The text an assistant message carried beside its tool calls, if any
-/// (prototype, `QUORUM_DEEP_CANDIDATES`). `parse_chat_response` keeps only
+/// (`--deep` candidates mode, #882). `parse_chat_response` keeps only
 /// the calls; this is the rest, so the agent can keep the model's notes in
 /// the history. `None` for a message without tool calls (its text is the
 /// final content) and for blank text.
@@ -1710,7 +1710,7 @@ pub struct ChatTurn {
     pub result: anyhow::Result<LlmTurnResult>,
     pub usage: Option<TokenUsage>,
     /// Text the model wrote beside its tool calls ([`tool_call_text`]).
-    /// Only the `QUORUM_DEEP_CANDIDATES` prototype reads it.
+    /// Only `--deep` in candidates mode reads it (#882).
     pub text: Option<String>,
 }
 

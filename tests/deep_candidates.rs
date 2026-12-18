@@ -1,12 +1,18 @@
-//! Prototype: `QUORUM_DEEP_CANDIDATES=1` ends a `--deep` loop with a
-//! candidates turn and a verify turn instead of one "produce findings" turn.
-//! These pin the wiring through the binary; the turn logic itself is tested
-//! against a fake in `src/agent.rs`.
+//! `--deep` ends its loop with a candidates turn and a verify turn instead
+//! of one "produce findings" turn (#882). It is the default; `--deep-single-pass`
+//! or `QUORUM_DEEP_CANDIDATES=0` restores the single turn. These pin the
+//! wiring through the binary; the turn logic itself is tested against a fake
+//! in `src/agent.rs`.
 //!
-//! The cassette answers every request with the same findings envelope, so
-//! with the switch on the loop's first turn ends it (a final answer), the
-//! candidates turn gets that envelope back, and it is not a candidate list:
-//! the file fails (exit 3) rather than falling back.
+//! A cassette answers every request with the same body. `judge_empty_verdicts`
+//! answers `[]`: the loop's first turn is a final answer, the candidates turn
+//! lists nothing, so no verify turn is sent and the review completes.
+//! `rust_unwrap_finding` answers a findings envelope, which is not a candidate
+//! list: the file fails (exit 3) rather than falling back.
+//! `deep_unwrap_candidates` is synthetic (hand-written, like
+//! `grounding_mixed_findings`; recording one would cost a paid call): one
+//! object carrying `findings` (for `--deep-single-pass`), `candidates` and
+//! `verdicts`, so the same answer completes every turn of either mode.
 mod support;
 
 const CANDIDATES_MARKER: &str = "list every suspected defect";
@@ -34,41 +40,88 @@ fn request_text(req: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
-#[test]
-fn unset_the_deep_loop_sends_one_turn_and_no_candidates_prompt() {
+/// One `--deep` review of a fresh file off `cassette`, with `env` set and
+/// `extra` arguments: its output and every request it sent.
+fn deep_review(
+    cassette: &str,
+    env: &[(&str, &str)],
+    extra: &[&str],
+) -> (std::process::Output, Vec<serde_json::Value>) {
     let tmp = tempfile::tempdir().unwrap();
     let file = subject(tmp.path());
     let home = tempfile::tempdir().unwrap();
-    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+    support::with_cassette(home.path(), cassette, |mut cmd| {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         cmd.args(["review", "--json", "--skip-context7", "--deep"])
+            .args(extra)
             .arg(&file)
             .output()
             .unwrap()
-    });
+    })
+}
+
+#[test]
+fn by_default_the_deep_loop_ends_with_a_candidates_turn() {
+    let (out, sent) = deep_review("judge_empty_verdicts", &[], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(sent.len(), 2, "loop turn, then the candidates turn");
+    assert!(request_text(&sent[1]).contains(CANDIDATES_MARKER));
     assert!(
-        matches!(out.status.code(), Some(0..=2)),
-        "review failed: {stderr}"
+        stderr.contains("Deep candidates: ") && stderr.contains("candidates 0"),
+        "{stderr}"
     );
+}
+
+#[test]
+fn deep_single_pass_sends_one_turn_and_no_candidates_prompt() {
+    // The flag outranks the variable.
+    let (out, sent) = deep_review(
+        "judge_empty_verdicts",
+        &[("QUORUM_DEEP_CANDIDATES", "1")],
+        &["--deep-single-pass"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(sent.len(), 1, "one agent turn: {sent:?}");
     assert!(!request_text(&sent[0]).contains(CANDIDATES_MARKER));
     assert!(!stderr.contains("Deep candidates:"), "{stderr}");
 }
 
 #[test]
-fn set_the_deep_loop_asks_for_candidates_and_an_unparseable_list_fails_the_file() {
+fn quorum_deep_candidates_0_sends_one_turn_and_no_candidates_prompt() {
+    let (out, sent) = deep_review(
+        "judge_empty_verdicts",
+        &[("QUORUM_DEEP_CANDIDATES", "0")],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(sent.len(), 1, "one agent turn: {sent:?}");
+    assert!(!request_text(&sent[0]).contains(CANDIDATES_MARKER));
+}
+
+#[test]
+fn deep_single_pass_without_deep_is_a_usage_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = subject(tmp.path());
+    let home = tempfile::tempdir().unwrap();
+    let out = support::quorum(home.path())
+        .args(["review", "--json", "--deep-single-pass"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--deep"), "{stderr}");
+}
+
+#[test]
+fn an_unparseable_candidate_list_fails_the_file_on_both_paths() {
     for parallel in ["1", "4"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let file = subject(tmp.path());
-        let home = tempfile::tempdir().unwrap();
-        let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
-            cmd.env("QUORUM_DEEP_CANDIDATES", "1")
-                .args(["review", "--json", "--skip-context7", "--deep"])
-                .args(["--parallel", parallel])
-                .arg(&file)
-                .output()
-                .unwrap()
-        });
+        let (out, sent) = deep_review("rust_unwrap_finding", &[], &["--parallel", parallel]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(
             out.status.code(),
@@ -94,18 +147,58 @@ fn set_the_deep_loop_asks_for_candidates_and_an_unparseable_list_fails_the_file(
 
 #[test]
 fn a_value_other_than_0_or_1_is_exit_3_before_any_call() {
-    let tmp = tempfile::tempdir().unwrap();
-    let file = subject(tmp.path());
-    let home = tempfile::tempdir().unwrap();
-    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
-        cmd.env("QUORUM_DEEP_CANDIDATES", "yes")
-            .args(["review", "--json", "--skip-context7", "--deep"])
-            .arg(&file)
-            .output()
-            .unwrap()
-    });
+    // Checked even when --deep-single-pass would not read it: a typo in the
+    // environment is reported, not ignored.
+    for extra in [&[][..], &["--deep-single-pass"][..]] {
+        let (out, sent) = deep_review(
+            "rust_unwrap_finding",
+            &[("QUORUM_DEEP_CANDIDATES", "yes")],
+            extra,
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{extra:?}: {stderr}");
+        assert!(stderr.contains("QUORUM_DEEP_CANDIDATES"), "{stderr}");
+        assert!(sent.is_empty(), "no model call: {sent:?}");
+    }
+}
+
+/// The verified finding reaches `--json` with the confidence the verify turn
+/// gave it (`llm_confidence`; at most 0.5 for an unconfirmed one), which
+/// eval/real records to split confirmed from unconfirmed findings.
+/// `deep_unwrap_candidates` answers every turn with one candidate and one
+/// confirmed verdict at 0.9.
+#[test]
+fn the_verified_finding_reaches_json_with_its_confidence() {
+    let (out, sent) = deep_review("deep_unwrap_candidates", &[], &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains("QUORUM_DEEP_CANDIDATES"), "{stderr}");
-    assert!(sent.is_empty(), "no model call: {sent:?}");
+    assert!(matches!(out.status.code(), Some(1..=2)), "{stderr}");
+    assert_eq!(sent.len(), 3, "loop, candidates, verify: {stderr}");
+    assert!(
+        stderr.contains("candidates 1; confirmed 1, unconfirmed 0, refuted 0"),
+        "{stderr}"
+    );
+    let files: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("--json output is JSON");
+    let llm: Vec<(String, Option<f64>)> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["findings"].as_array().into_iter().flatten())
+        .filter(|f| f["source"].get("llm").is_some())
+        .map(|f| {
+            (
+                f["title"].as_str().unwrap_or_default().to_string(),
+                f["llm_confidence"].as_f64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        llm.len(),
+        1,
+        "one model finding: {llm:?}\n{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(llm[0].0, "unwrap() on a fallible parse can panic");
+    let c = llm[0].1.expect("llm_confidence in the JSON output");
+    assert!((c - 0.9).abs() < 1e-6, "{c}");
 }

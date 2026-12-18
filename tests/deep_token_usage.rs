@@ -8,8 +8,10 @@ mod support;
 use rusqlite::Connection;
 
 /// The cassette's `usage`: 412 prompt, 87 completion, 300 of the prompt
-/// served from cache. Each file is one agent turn (the cassette answers
-/// with final content), so a run's totals are these times the file count.
+/// served from cache. Every turn is billed this, so a run's totals are these
+/// times the number of turns: per file, the loop's turn (the cassette answers
+/// with final content), then by default (#882) the candidates turn and the
+/// verify turn.
 const PROMPT: i64 = 412;
 const COMPLETION: i64 = 87;
 const CACHED: i64 = 300;
@@ -50,13 +52,14 @@ fn deep_review_records_the_tokens_its_agent_turns_spent() {
         let tmp = tempfile::tempdir().unwrap();
         let files = subjects(tmp.path());
         let home = tempfile::tempdir().unwrap();
-        let (out, _sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
-            cmd.args(["review", "--json", "--skip-context7", "--deep"])
-                .args(["--parallel", parallel])
-                .args(&files)
-                .output()
-                .unwrap()
-        });
+        let (out, _sent) =
+            support::with_cassette(home.path(), "deep_unwrap_candidates", |mut cmd| {
+                cmd.args(["review", "--json", "--skip-context7", "--deep"])
+                    .args(["--parallel", parallel])
+                    .args(&files)
+                    .output()
+                    .unwrap()
+            });
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             matches!(out.status.code(), Some(0..=2)),
@@ -66,7 +69,8 @@ fn deep_review_records_the_tokens_its_agent_turns_spent() {
             stderr.contains("Reviewed 2 file(s)"),
             "--parallel {parallel}: {stderr}"
         );
-        let n = files.len() as i64;
+        // Three turns per file: the loop, candidates, verify.
+        let n = 3 * files.len() as i64;
         assert_eq!(
             logged_usage(home.path()),
             (1, PROMPT * n, COMPLETION * n, CACHED * n),
@@ -75,9 +79,10 @@ fn deep_review_records_the_tokens_its_agent_turns_spent() {
     }
 }
 
-/// A deep review that fails still spent its turns: the answer below does not
-/// parse as findings, so the review fails (exit 3), but the provider billed
-/// the turn and the log must say so. `malformed_response`'s `usage`: 412
+/// A deep review that fails still spent its turns: the answer below is prose,
+/// so the loop's turn ends it and the candidates turn's answer is not a
+/// candidate list; the review fails (exit 3), but the provider billed both
+/// turns and the log must say so. `malformed_response`'s `usage`: 412
 /// prompt, 87 completion, no cached breakdown.
 #[test]
 fn a_failed_deep_review_still_records_the_tokens_it_spent() {
@@ -98,7 +103,8 @@ fn a_failed_deep_review_still_records_the_tokens_it_spent() {
             Some(3),
             "--parallel {parallel}: an unparseable deep answer fails the review: {stderr}"
         );
-        let n = files.len() as i64;
+        // Two turns per file: the loop, then the candidates turn that failed.
+        let n = 2 * files.len() as i64;
         assert_eq!(
             logged_usage(home.path()),
             (1, PROMPT * n, COMPLETION * n, 0),

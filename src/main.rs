@@ -4012,10 +4012,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
-    // Prototype (`QUORUM_DEEP_CANDIDATES=1`): how `--deep` ends its loop.
-    // Read once per run; a value other than 0 or 1 is exit 3.
+    // How `--deep` ends its loop (#882): candidates and verify turns unless
+    // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
+    // value other than 0 or 1 is exit 3.
     let deep_candidates = if opts.deep {
-        match agent::candidates_from_env(|k| std::env::var(k).ok()) {
+        match agent::deep_candidates(opts.deep_single_pass, |k| std::env::var(k).ok()) {
             Ok(on) => on,
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -5616,6 +5617,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         ensemble,
         reasoning_effort,
         deep,
+        deep_single_pass,
         compact,
         show_suppressed,
         framework,
@@ -5647,6 +5649,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
     };
     [
         (*deep, "--deep"),
+        (*deep_single_pass, "--deep-single-pass"),
         (*ensemble, "--ensemble"),
         (!axes.is_empty(), "--axes"),
         (*judge, "--judge"),

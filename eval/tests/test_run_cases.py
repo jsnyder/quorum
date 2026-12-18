@@ -88,3 +88,13 @@ def test_a_forwarded_argument_is_not_read_as_a_runner_option():
                                  "--model", "m", "--jobs", "2", "--quorum-arg", "--model"])
     assert opts == {"cases": "cases.json", "model": "m", "quorum": "quorum", "jobs": 2,
                     "extra": ["--jobs", "7", "--model"]}
+
+
+def test_each_recorded_finding_keeps_the_model_confidence():
+    # #882: --deep's verify turn caps an unconfirmed finding at 0.5, so the
+    # stated confidence is what splits confirmed from unconfirmed in a run.
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "confirmed", "llm_confidence": 0.9},'
+              '{"line_start": 30, "line_end": 30, "title": "rule"}]}]')
+    r = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    assert [(f["title"], f["llm_confidence"]) for f in r["all"]] == [("confirmed", 0.9), ("rule", None)]

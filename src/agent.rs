@@ -50,10 +50,13 @@ pub struct AgentConfig {
     /// diff), before the system prompt; the same bytes as every other call
     /// of the run carries.
     pub whole_diff: Option<std::sync::Arc<str>>,
-    /// Prototype (`QUORUM_DEEP_CANDIDATES=1`): keep the model's notes beside
-    /// its tool calls in the history, and end the loop with a candidates
-    /// turn and a verify turn instead of one "produce findings" turn. Off,
-    /// the loop sends exactly what it did before the prototype.
+    /// Keep the model's notes beside its tool calls in the history, and end
+    /// the loop with a candidates turn and a verify turn instead of one
+    /// "produce findings" turn (#882). Off, the loop sends exactly what it
+    /// did before #882. The CLI turns it on for `--deep` unless
+    /// `--deep-single-pass` or `QUORUM_DEEP_CANDIDATES=0` says otherwise
+    /// ([`deep_candidates`]); the default here is off so a config built for
+    /// a test states the mode it wants.
     pub candidates: bool,
 }
 
@@ -70,19 +73,31 @@ impl Default for AgentConfig {
     }
 }
 
-/// The prototype switch for [`AgentConfig::candidates`].
+/// The environment switch for [`AgentConfig::candidates`]: `0` turns the
+/// candidates and verify turns off, as `--deep-single-pass` does.
 pub const ENV_CANDIDATES: &str = "QUORUM_DEEP_CANDIDATES";
 
-/// Read [`ENV_CANDIDATES`] through `lookup` (the environment in production,
-/// a closure in tests: tests never mutate the process environment). Unset,
-/// empty or `0` is off, `1` is on, anything else is an error naming the
-/// variable (fail fast: a typo must not quietly run the control arm).
-pub fn candidates_from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
-    match lookup(ENV_CANDIDATES).as_deref().map(str::trim) {
-        None | Some("" | "0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!("{ENV_CANDIDATES}={other:?}: expected 0 or 1")),
-    }
+/// Whether `--deep` runs the candidates and verify turns (#882): on unless
+/// `single_pass` (`--deep-single-pass`) or [`ENV_CANDIDATES`] is `0`.
+/// `lookup` reads the environment in production and a closure in tests
+/// (tests never mutate the process environment). Unset, empty or `1` is on;
+/// any other value is an error naming the variable, checked even when the
+/// flag is given (fail fast: a typo must not quietly pick a mode).
+pub fn deep_candidates(
+    single_pass: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<bool, String> {
+    let from_env = match lookup(ENV_CANDIDATES).as_deref().map(str::trim) {
+        None | Some("" | "1") => true,
+        Some("0") => false,
+        Some(other) => {
+            return Err(format!(
+                "{ENV_CANDIDATES}={other:?}: expected 0 or 1 \
+                 (0, or --deep-single-pass, ends --deep with one findings turn)"
+            ));
+        }
+    };
+    Ok(from_env && !single_pass)
 }
 
 /// Run a tool-calling agent loop for deep code review.
@@ -435,8 +450,8 @@ fn force_final_turn(
 }
 
 /// The assistant message for the calls that ran. `notes` is the text the
-/// model wrote beside them, kept only under `QUORUM_DEEP_CANDIDATES`; without
-/// it the content is `null`, as it always was.
+/// model wrote beside them, kept only in candidates mode; without it the
+/// content is `null`, as it was before #882.
 fn append_assistant_tool_calls(
     messages: &mut Vec<serde_json::Value>,
     calls: &[crate::llm_client::ToolCall],
@@ -516,7 +531,7 @@ fn run_agent_turns(
         total_bytes_read: 0,
         total_tool_calls: 0,
     };
-    // Prototype diagnostics: what the loop read, for the candidates line.
+    // What the loop read, for the candidates diagnostics line.
     let mut reads: Vec<String> = Vec::new();
     for _iteration in 0..config.max_iterations {
         let (result, notes) =
@@ -625,10 +640,10 @@ fn run_agent_turns(
 }
 
 // ---------------------------------------------------------------------------
-// Prototype: candidates + verify (`QUORUM_DEEP_CANDIDATES=1`)
+// Candidates + verify (#882): the default end of a `--deep` loop
 // ---------------------------------------------------------------------------
 
-/// Appended to the system prompt under the prototype, so the model writes
+/// Appended to the system prompt in candidates mode, so the model writes
 /// the notes the history now keeps.
 const NOTES_INSTRUCTION: &str = "\n\nWhen you call tools, also write a short note in the same message: \
      what you suspect so far and why, citing lines. Your notes stay in the conversation \
@@ -642,7 +657,7 @@ pub(crate) const CANDIDATES_PROMPT: &str = "No more tools are available. Before 
      for other instances of the same pattern or slip, and list each instance separately, with its own line; \
      do not let one instance stand for the rest. \
      Respond with only a JSON array, one object per candidate: \
-     {\"file\": the path of the file the defect is in, \"line\": its line number, \
+     {\"file\": the path of the file the defect is in, \"line\": its line number, or null when the suspicion is about the file as a whole, \
      \"mechanism\": what goes wrong and how, in one or two sentences, \
      \"evidence\": what you have seen so far that supports or weakens it, citing lines}. \
      If you suspect nothing, respond with [].";
@@ -657,7 +672,7 @@ pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list a
      {\"candidate\": its 1-based position in your list, \"verdict\": \"confirmed\" | \"unconfirmed\" | \"refuted\", \
      \"reason\": one line, \"finding\": a finding, or null when refuted}. \
      A finding has: title, description, severity (critical/high/medium/low/info), category, \
-     line_start, line_end (lines of the file under review), evidence (array of strings), \
+     line_start, line_end (lines of the file under review; for a candidate without a line, the lines where the defect shows, or 1 when it is about the file as a whole), evidence (array of strings), \
      reasoning (start with \"confirmed:\" or \"unconfirmed:\" and the reason), \
      and confidence (a number from 0 to 1: 0.7 or more when confirmed, 0.5 or less when unconfirmed). \
      Rate severity by the impact if the defect is real. \
@@ -666,12 +681,15 @@ pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list a
 /// The highest `confidence` an unconfirmed candidate's finding keeps.
 const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
 
-/// One candidate from the candidates turn. `mechanism` and `line` are
-/// required; `line` is not used, so any JSON value is accepted.
+/// One candidate from the candidates turn. `mechanism` is required.
+/// `line` may be missing or null: a suspicion about the file as a whole
+/// (#882: four eval/real files failed when it was required). It is not
+/// read, so any JSON value is accepted.
 #[derive(serde::Deserialize)]
 struct Candidate {
     #[allow(dead_code)]
-    line: serde_json::Value,
+    #[serde(default)]
+    line: Option<serde_json::Value>,
     #[allow(dead_code)]
     mechanism: String,
 }
@@ -884,7 +902,7 @@ fn text_turn(
     }
 }
 
-/// The prototype's end of the loop: a candidates turn, then (when there are
+/// The candidates-mode end of the loop: a candidates turn, then (when there are
 /// candidates) a verify turn, both on the loop's history and both counted in
 /// `usage`. Prints the diagnostics line whether or not it succeeds.
 fn candidates_then_verify(
@@ -2217,7 +2235,7 @@ mod tests {
         assert!(out.ends_with("</file_listing>"));
     }
 
-    // -- prototype: QUORUM_DEEP_CANDIDATES --
+    // -- candidates mode (#882) --
 
     /// A fake that answers from a script and records every request (its
     /// messages and tools) as JSON.
@@ -2376,8 +2394,9 @@ mod tests {
         })
     }
 
-    /// With the prototype off, every request is what `main` (4d63707) sent,
-    /// byte for byte, even when the model writes notes beside its tool calls.
+    /// With candidates off (`--deep-single-pass`), every request is what
+    /// `main` (4d63707, before #882) sent, byte for byte, even when the model
+    /// writes notes beside its tool calls.
     /// The golden was dumped by running these scenarios on `main`'s code.
     #[test]
     fn with_candidates_off_every_request_is_what_main_sent() {
@@ -2398,19 +2417,26 @@ mod tests {
     }
 
     #[test]
-    fn candidates_switch_reads_0_and_1_and_rejects_anything_else() {
+    fn candidates_are_on_unless_the_flag_or_0_turns_them_off() {
         let env = |v: Option<&'static str>| {
             move |k: &str| {
                 assert_eq!(k, ENV_CANDIDATES);
                 v.map(str::to_string)
             }
         };
-        assert_eq!(candidates_from_env(env(None)), Ok(false));
-        assert_eq!(candidates_from_env(env(Some(""))), Ok(false));
-        assert_eq!(candidates_from_env(env(Some("0"))), Ok(false));
-        assert_eq!(candidates_from_env(env(Some("1"))), Ok(true));
-        let err = candidates_from_env(env(Some("yes"))).unwrap_err();
-        assert!(err.contains(ENV_CANDIDATES) && err.contains("yes"), "{err}");
+        // Unset, empty and 1 are the default: on.
+        assert_eq!(deep_candidates(false, env(None)), Ok(true));
+        assert_eq!(deep_candidates(false, env(Some(""))), Ok(true));
+        assert_eq!(deep_candidates(false, env(Some("1"))), Ok(true));
+        assert_eq!(deep_candidates(false, env(Some("0"))), Ok(false));
+        // --deep-single-pass outranks the variable.
+        assert_eq!(deep_candidates(true, env(None)), Ok(false));
+        assert_eq!(deep_candidates(true, env(Some("1"))), Ok(false));
+        // A bad value is an error even when the flag would not read it.
+        for single_pass in [false, true] {
+            let err = deep_candidates(single_pass, env(Some("yes"))).unwrap_err();
+            assert!(err.contains(ENV_CANDIDATES) && err.contains("yes"), "{err}");
+        }
     }
 
     fn candidates_config() -> AgentConfig {
@@ -2632,6 +2658,76 @@ mod tests {
         assert_eq!(
             outcome.usage.prompt_tokens, 10,
             "the failed turn still counts"
+        );
+    }
+
+    /// #882: four eval/real files failed on `missing field `line``: the
+    /// model listed a suspicion about the file as a whole. A missing or
+    /// null line is a whole-file candidate; the mechanism stays required.
+    #[test]
+    fn a_candidate_without_a_line_is_a_whole_file_suspicion() {
+        assert_eq!(
+            parse_candidates(
+                r#"[{"file":"a.py","mechanism":"no lock around the cache"},
+                    {"file":"a.py","line":null,"mechanism":"m"}]"#
+            )
+            .unwrap(),
+            2
+        );
+        let err = parse_candidates(r#"[{"file":"a.py"}]"#).unwrap_err();
+        assert!(err.to_string().contains("mechanism"), "{err}");
+    }
+
+    /// A whole-file candidate goes through verify like any other: its
+    /// finding cites lines of the file under review, as the prompt asks.
+    #[test]
+    fn a_whole_file_candidate_is_verified_into_a_finding() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(
+                LlmTurnResult::FinalContent(
+                    r#"[{"file":"a.py","mechanism":"m","evidence":"e"}]"#.into(),
+                ),
+                None,
+                None,
+            ),
+            answer(
+                LlmTurnResult::FinalContent(format!(
+                    r#"[{{"candidate":1,"verdict":"unconfirmed","reason":"r","finding":{}}}]"#,
+                    finding_json("whole-file", 0.4)
+                )),
+                None,
+                None,
+            ),
+        ]);
+        let outcome = agent_loop(
+            "x = 1\n",
+            "a.py",
+            None,
+            &reviewer,
+            "m",
+            &tools,
+            &candidates_config(),
+        );
+        let titles: Vec<String> = outcome
+            .findings
+            .unwrap()
+            .into_iter()
+            .map(|f| f.title)
+            .collect();
+        assert_eq!(titles, vec!["whole-file".to_string()]);
+        let requests = reviewer.requests();
+        let candidates_prompt = last_message(&requests[1])["content"].as_str().unwrap();
+        assert!(
+            candidates_prompt.contains("null when the suspicion is about the file as a whole"),
+            "{candidates_prompt}"
+        );
+        let verify_prompt = last_message(&requests[2])["content"].as_str().unwrap();
+        assert!(
+            verify_prompt.contains("a candidate without a line"),
+            "{verify_prompt}"
         );
     }
 
