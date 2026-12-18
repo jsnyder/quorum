@@ -216,8 +216,15 @@ fn ensemble_and_deep_requests_carry_the_whole_diff() {
 
 /// Review round 1: a file `.quorum/review.toml` keeps from the model was
 /// sent anyway, in every other file's whole diff. It is named instead.
+/// #890: under `--deep` too, which applies the scopes now.
 #[test]
 fn a_file_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
+    for deep in [false, true] {
+        a_kept_file_is_not_in_the_whole_diff(deep);
+    }
+}
+
+fn a_kept_file_is_not_in_the_whole_diff(deep: bool) {
     let (dir, a, b, diff) = project();
     std::fs::create_dir_all(dir.path().join(".quorum")).unwrap();
     std::fs::write(
@@ -225,16 +232,27 @@ fn a_file_the_repository_keeps_from_the_model_is_not_in_the_whole_diff() {
         "[[scope]]\npaths = [\"src/b.rs\"]\naxes = []\n",
     )
     .unwrap();
-    let (out, prompts) = review(&[
+    let mut args: Vec<&std::ffi::OsStr> = vec![
         "--diff-file".as_ref(),
         diff.as_os_str(),
         a.as_os_str(),
         b.as_os_str(),
-    ]);
+    ];
+    if deep {
+        args.push("--deep".as_ref());
+    }
+    let (out, prompts) = review(&args);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "deep={deep}: {stderr}"
+    );
     assert!(!prompts.is_empty(), "a.rs is reviewed:\n{stderr}");
     for p in &prompts {
+        assert!(
+            !p.contains("WHOLE_DIFF_B_ADDED"),
+            "deep={deep}: b.rs reached the model:\n{p}"
+        );
         let section = section_of(p);
         assert!(
             !section.contains(B_HUNK_LINE),
