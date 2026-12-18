@@ -28,7 +28,8 @@ pub struct PrecedentTrace {
 pub enum SeverityChangeReason {
     /// Calibrator raised severity (gate allowed). `output_severity > input_severity`.
     Boosted,
-    /// Calibrator wanted to raise severity but the rubric gate refused.
+    /// Calibrator wanted to raise severity but the rubric gate refused, or
+    /// the finding is an unverified `--deep` one already at its cap (#896).
     /// `output_severity == input_severity`, but a boost was attempted.
     BoostBlockedByGate,
     /// A boost would exceed the severity emitted by the finding's rule.

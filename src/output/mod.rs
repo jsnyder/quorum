@@ -138,6 +138,9 @@ pub fn format_finding(f: &Finding, style: &Style) -> String {
     output
 }
 
+/// The heading of the human output's lower tier (#896).
+const UNVERIFIED_HEADING: &str = "Unverified (the reviewer could not confirm these)";
+
 pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> String {
     let mut out = format!(
         "{bold}~ Review: {file}{reset}\n\n",
@@ -155,11 +158,14 @@ pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> St
         return out;
     }
 
+    // #896: what `--deep` could not confirm is a lower tier, shown after
+    // everything else. No other finding carries a verdict.
+    let (unverified, verified): (Vec<_>, Vec<_>) = findings.iter().partition(|f| f.is_unverified());
     let has_diff_context = findings.iter().any(|f| f.in_diff.is_some());
     let (in_diff, pre_existing): (Vec<_>, Vec<_>) = if has_diff_context {
-        findings.iter().partition(|f| f.in_diff != Some(false))
+        verified.into_iter().partition(|f| f.in_diff != Some(false))
     } else {
-        (findings.iter().collect(), vec![])
+        (verified, vec![])
     };
 
     for f in &in_diff {
@@ -181,7 +187,25 @@ pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> St
         }
     }
 
-    // Summary line
+    if !unverified.is_empty() {
+        out.push_str(&format!(
+            "\n  {dim}-- {UNVERIFIED_HEADING} --{reset}\n\n",
+            dim = style.dim,
+            reset = style.reset,
+        ));
+        for f in &unverified {
+            out.push_str(&format_finding(f, style));
+            out.push('\n');
+        }
+    }
+
+    // Summary line. Every count is over all findings, unverified included.
+    let pre_count = findings.iter().filter(|f| f.in_diff == Some(false)).count();
+    let unverified_note = if unverified.is_empty() {
+        String::new()
+    } else {
+        format!("; {} unverified", unverified.len())
+    };
     let critical = findings
         .iter()
         .filter(|f| matches!(f.severity, Severity::Critical | Severity::High))
@@ -192,14 +216,14 @@ pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> St
         .count();
     let info = findings.len() - critical - warning;
 
-    if has_diff_context && !pre_existing.is_empty() {
+    if has_diff_context && pre_count > 0 {
         out.push_str(&format!(
-            "  {dim}{count} finding{s} ({in_diff} in this change, {pre} pre-existing) ({critical} critical, {warning} warning, {info} info){reset}\n",
+            "  {dim}{count} finding{s} ({in_diff} in this change, {pre} pre-existing) ({critical} critical, {warning} warning, {info} info{unverified_note}){reset}\n",
             dim = style.dim,
             count = findings.len(),
             s = if findings.len() == 1 { "" } else { "s" },
-            in_diff = in_diff.len(),
-            pre = pre_existing.len(),
+            in_diff = findings.len() - pre_count,
+            pre = pre_count,
             critical = critical,
             warning = warning,
             info = info,
@@ -207,7 +231,7 @@ pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> St
         ));
     } else {
         out.push_str(&format!(
-            "  {dim}{count} finding{s} ({critical} critical, {warning} warning, {info} info){reset}\n",
+            "  {dim}{count} finding{s} ({critical} critical, {warning} warning, {info} info{unverified_note}){reset}\n",
             dim = style.dim,
             count = findings.len(),
             s = if findings.len() == 1 { "" } else { "s" },
@@ -748,6 +772,77 @@ mod tests {
             .build();
         assert!(format_finding(&f, &Style::plain()).contains("Unconfirmed: Race on cache"));
         assert!(format_compact_finding(&f).contains("Unconfirmed: Race on cache"));
+    }
+
+    fn tiered(title: &str, verdict: Option<crate::finding::VerifyVerdict>) -> Finding {
+        let mut f = FindingBuilder::new()
+            .title(title)
+            .severity(Severity::Medium)
+            .category(crate::category::Category::Correctness)
+            .build();
+        if let Some(verdict) = verdict {
+            f.set_verify_verdict(verdict);
+        }
+        f
+    }
+
+    /// #896: an unverified `--deep` finding is shown after every other
+    /// finding, under its own heading, whatever order the findings came in.
+    #[test]
+    fn format_review_puts_unverified_findings_under_their_own_heading() {
+        use crate::finding::VerifyVerdict::{Confirmed, Unconfirmed};
+        let findings = vec![
+            tiered("Unconfirmed: Race on cache", Some(Unconfirmed)),
+            tiered("Panics on empty input", Some(Confirmed)),
+        ];
+        let out = format_review("src/a.rs", &findings, &Style::plain());
+        assert_eq!(
+            out,
+            "~ Review: src/a.rs\n\n  \
+             ~ Panics on empty input  [correctness] L1\n    Test description\n\n\n  \
+             -- Unverified (the reviewer could not confirm these) --\n\n  \
+             ~ Unconfirmed: Race on cache  [correctness] L1\n    Test description\n\n  \
+             2 findings (0 critical, 2 warning, 0 info; 1 unverified)\n"
+        );
+    }
+
+    /// #896: findings without a verdict (every route but `--deep`) render
+    /// as they always did: no heading, no note in the summary, even with
+    /// the label in a title.
+    #[test]
+    fn format_review_without_verdicts_has_no_unverified_tier() {
+        let findings = vec![
+            tiered("Unconfirmed: a title is not a verdict", None),
+            tiered("Panics on empty input", None),
+        ];
+        let out = format_review("src/a.rs", &findings, &Style::plain());
+        assert_eq!(
+            out,
+            "~ Review: src/a.rs\n\n  \
+             ~ Unconfirmed: a title is not a verdict  [correctness] L1\n    Test description\n\n  \
+             ~ Panics on empty input  [correctness] L1\n    Test description\n\n  \
+             2 findings (0 critical, 2 warning, 0 info)\n"
+        );
+    }
+
+    /// #896: an unverified finding outside the diff is in the unverified
+    /// tier, not the pre-existing one, and the summary still counts it as
+    /// pre-existing.
+    #[test]
+    fn format_review_counts_a_pre_existing_unverified_finding_once() {
+        use crate::finding::VerifyVerdict::Unconfirmed;
+        let mut inside = tiered("Inside", None);
+        inside.in_diff = Some(true);
+        let mut outside = tiered("Unconfirmed: Outside", Some(Unconfirmed));
+        outside.in_diff = Some(false);
+        let out = format_review("src/a.rs", &[outside, inside], &Style::plain());
+        assert!(!out.contains("-- Pre-existing"), "{out}");
+        assert!(
+            out.ends_with(
+                "2 findings (1 in this change, 1 pre-existing) (0 critical, 2 warning, 0 info; 1 unverified)\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

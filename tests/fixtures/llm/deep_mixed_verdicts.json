@@ -1,0 +1,24 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-deep-mixed-verdicts",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"findings\": [{\"title\": \"parts[0] panics on an empty slice\", \"description\": \"`parts[0]` indexes without a length check, so an empty slice panics. Use `parts.first()` and handle `None`.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9, \"reasoning\": \"confirmed: line 2 indexes with no guard in this function\"}], \"candidates\": [{\"line\": 2, \"mechanism\": \"parts[0] panics on an empty slice\", \"evidence\": \"line 2\"}, {\"line\": 3, \"mechanism\": \"total / first divides by zero when the first part is 0\", \"evidence\": \"line 3\"}], \"verdicts\": [{\"candidate\": 1, \"verdict\": \"confirmed\", \"reason\": \"line 2 indexes with no guard in this function\", \"finding\": {\"title\": \"parts[0] panics on an empty slice\", \"description\": \"`parts[0]` indexes without a length check, so an empty slice panics. Use `parts.first()` and handle `None`.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9, \"reasoning\": \"confirmed: line 2 indexes with no guard in this function\"}}, {\"candidate\": 2, \"verdict\": \"unconfirmed\", \"reason\": \"the callers are not in view and may validate the parts\", \"finding\": {\"title\": \"Division by zero when the first part is 0\", \"description\": \"`total / first` panics when `parts[0]` is 0.\\nNothing in this function rules that out.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 3, \"line_end\": 3, \"confidence\": 0.8, \"reasoning\": \"unconfirmed: the callers are not in view and may validate the parts\"}}]}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 412,
+    "completion_tokens": 87,
+    "total_tokens": 499,
+    "prompt_tokens_details": {
+      "cached_tokens": 300
+    }
+  }
+}

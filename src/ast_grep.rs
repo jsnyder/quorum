@@ -683,6 +683,7 @@ pub fn scan_file(
                     prompt_family: None,
                     skill_run_id: None,
                     clamped_from_severity: None,
+                    verify_verdict: None,
                     folded: vec![],
                 });
             }

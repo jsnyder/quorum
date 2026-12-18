@@ -1329,10 +1329,7 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
             if let Some(dismissed) = result.dismissed_previous {
                 eprint!(" dismissed review {}...", dismissed);
             }
-            eprintln!(
-                " done ({} inline, {} in summary, {} already posted)",
-                result.inline_count, result.body_count, result.carried_count
-            );
+            eprintln!(" done ({})", result.counts());
             0
         }
         Err(e) => {
@@ -5630,10 +5627,7 @@ async fn post_to_pr(
             if let Some(dismissed) = result.dismissed_previous {
                 eprint!(" dismissed review {}...", dismissed);
             }
-            eprintln!(
-                " done ({} inline, {} in summary, {} already posted)",
-                result.inline_count, result.body_count, result.carried_count
-            );
+            eprintln!(" done ({})", result.counts());
             review_exit
         }
         Err(github_report::GitHubReportError::MalformedDiff(e)) => {

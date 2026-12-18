@@ -259,8 +259,9 @@ fn a_non_unicode_value_is_exit_3_before_any_call() {
 }
 
 /// An unconfirmed finding carries the label in its title, so `--json` and
-/// `--compact` (and the human output and PR comments, which print the
-/// title) show it; its severity is kept and its confidence capped at 0.5.
+/// `--compact` (and the human output and the PR review, which print the
+/// title) show it; its confidence is capped at 0.5 and its severity at
+/// medium (#896; the tiers themselves are in `deep_unverified_tier.rs`).
 /// `deep_unconfirmed_candidates` is `deep_unwrap_candidates` with the
 /// verdict `unconfirmed` at 0.8 (synthetic, like it).
 #[test]
@@ -281,7 +282,10 @@ fn an_unconfirmed_finding_is_labelled_in_every_output() {
         llm[0]["title"],
         "Unconfirmed: unwrap() on a fallible parse can panic"
     );
-    assert_eq!(llm[0]["severity"], "high");
+    // #896: capped at medium, with what it was; the verdict is a field.
+    assert_eq!(llm[0]["severity"], "medium");
+    assert_eq!(llm[0]["clamped_from_severity"], "high");
+    assert_eq!(llm[0]["verify_verdict"], "unconfirmed");
     assert_eq!(llm[0]["llm_confidence"].as_f64(), Some(0.5));
 
     // --compact without --json (--json would win).

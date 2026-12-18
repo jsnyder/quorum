@@ -931,15 +931,18 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
         .collect())
 }
 
-/// The prefix an unconfirmed finding's title carries, so every output
-/// (human, JSON, PR comments) shows it was not confirmed (#882; severity
-/// is kept).
+/// The prefix an unconfirmed finding's title carries (#882). Since #896 the
+/// verdict is also a field (`Finding::verify_verdict`), which the outputs
+/// read; the label stays for consumers that read titles (the compact
+/// output, and the review log, which matches a title with or without it).
 const UNCONFIRMED_TITLE_PREFIX: &str = "Unconfirmed: ";
 
 /// The verify turn's answer: the findings of confirmed and unconfirmed
-/// candidates (refuted ones dropped, whatever they carry); an unconfirmed
-/// finding's title gets [`UNCONFIRMED_TITLE_PREFIX`] and its confidence is
-/// capped at [`UNCONFIRMED_CONFIDENCE_CAP`].
+/// candidates (refuted ones dropped, whatever they carry), each carrying its
+/// verdict (`Finding::verify_verdict`); an unconfirmed finding's title gets
+/// [`UNCONFIRMED_TITLE_PREFIX`], its confidence is capped at
+/// [`UNCONFIRMED_CONFIDENCE_CAP`] and its severity at
+/// `finding::UNVERIFIED_SEVERITY_CAP` (#896).
 ///
 /// Every candidate gets exactly one verdict (fail fast, #882): either every
 /// verdict carries a `candidate` index, 1..=N each once, or none does and
@@ -977,6 +980,8 @@ fn parse_verdicts(
         anyhow::bail!("agent: verify turn: some verdicts have a candidate index and some do not");
     }
     let mut kept: Vec<serde_json::Value> = Vec::new();
+    // The verdict of each kept finding, in `kept`'s order.
+    let mut kept_verdicts: Vec<crate::finding::VerifyVerdict> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, item) in items.into_iter().enumerate() {
         let v: Verdict = serde_json::from_value(item)
@@ -1099,6 +1104,11 @@ fn parse_verdicts(
                     f["confidence"] = serde_json::json!(capped);
                 }
                 kept.push(f);
+                kept_verdicts.push(if unconfirmed {
+                    crate::finding::VerifyVerdict::Unconfirmed
+                } else {
+                    crate::finding::VerifyVerdict::Confirmed
+                });
             }
             None | Some(serde_json::Value::Null) => anyhow::bail!(
                 "agent: verify turn: verdict {}: candidate {c} is {} in the file under review but has no finding",
@@ -1115,7 +1125,24 @@ fn parse_verdicts(
             ),
         }
     }
-    crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)
+    let mut findings =
+        crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)?;
+    // One finding per kept verdict, in order; anything else would put a
+    // verdict on the wrong finding.
+    if findings.len() != kept_verdicts.len() {
+        anyhow::bail!(
+            "agent: verify turn: {} findings parsed from {} kept verdicts",
+            findings.len(),
+            kept_verdicts.len()
+        );
+    }
+    // #896: the verdict as a field and, in `set_verify_verdict`, the
+    // severity cap of an unconfirmed finding. The title label and the
+    // confidence cap were applied above, on the JSON.
+    for (f, verdict) in findings.iter_mut().zip(kept_verdicts) {
+        f.set_verify_verdict(verdict);
+    }
+    Ok(findings)
 }
 
 /// The one stderr line per file: verdict counts, and reads counted per tool
@@ -3637,8 +3664,9 @@ mod tests {
     }
 
     /// An unconfirmed finding is labelled in its title, which every output
-    /// shows; its severity is kept (maintainer decision on #884). A title
-    /// the model already marked (in any case) is marked once, as ours.
+    /// shows. A title the model already marked (in any case) is marked
+    /// once, as ours. A confirmed finding keeps its severity; an unconfirmed
+    /// one is capped (#896, below).
     #[test]
     fn an_unconfirmed_finding_is_labelled_in_its_title() {
         let f = |title: &str, verdict: &str| {
@@ -3662,7 +3690,10 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                ("Unconfirmed: Race on cache", crate::finding::Severity::High),
+                (
+                    "Unconfirmed: Race on cache",
+                    crate::finding::Severity::Medium
+                ),
                 ("Panics", crate::finding::Severity::High)
             ]
         );
@@ -3676,6 +3707,50 @@ mod tests {
         )
         .unwrap();
         assert_eq!(findings[0].title, "Unconfirmed: Race on cache");
+    }
+
+    /// #896: the verdict is a field, not only a title label, and an
+    /// unconfirmed finding is never above medium: what it was is kept in
+    /// `clamped_from_severity`. A confirmed finding and an unconfirmed one
+    /// at or below the cap are left as they were.
+    #[test]
+    fn an_unconfirmed_finding_carries_its_verdict_and_is_capped_at_medium() {
+        use crate::finding::{Severity, VerifyVerdict};
+        let f = |verdict: &str, severity: &str| {
+            format!(
+                r#"{{"verdict":"{verdict}","finding":{{"title":"t","description":"d","severity":"{severity}","category":"c","line_start":1,"line_end":1}}}}"#
+            )
+        };
+        let run = |a: (&str, &str), b: (&str, &str)| {
+            let (findings, _) =
+                verdicts_for(&format!("[{},{}]", f(a.0, a.1), f(b.0, b.1)), false).unwrap();
+            findings
+                .into_iter()
+                .map(|f| (f.verify_verdict, f.severity, f.clamped_from_severity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(("unconfirmed", "critical"), ("unconfirmed", "high")),
+            vec![
+                (
+                    Some(VerifyVerdict::Unconfirmed),
+                    Severity::Medium,
+                    Some(Severity::Critical)
+                ),
+                (
+                    Some(VerifyVerdict::Unconfirmed),
+                    Severity::Medium,
+                    Some(Severity::High)
+                ),
+            ]
+        );
+        assert_eq!(
+            run(("unconfirmed", "low"), ("confirmed", "critical")),
+            vec![
+                (Some(VerifyVerdict::Unconfirmed), Severity::Low, None),
+                (Some(VerifyVerdict::Confirmed), Severity::Critical, None),
+            ]
+        );
     }
 
     #[test]
