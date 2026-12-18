@@ -351,6 +351,27 @@ pub struct OpenAiClient {
     overall_retry_deadline: std::time::Duration,
 }
 
+/// The reviewer client for every entry point: `quorum review`, the daemon and
+/// the MCP server. `None` when no API key is configured (AST-only).
+///
+/// The reasoning effort is resolved here, once, by
+/// [`Config::resolve_reasoning_effort`](crate::config::Config::resolve_reasoning_effort):
+/// `effort_flag` (`--reasoning-effort`; the daemon and MCP server pass
+/// `None`), else `QUORUM_REASONING_EFFORT`, else `low`. The daemon and MCP
+/// server used to build their own client and sent no effort at all.
+pub fn review_client(
+    cfg: &crate::config::Config,
+    effort_flag: Option<&str>,
+) -> anyhow::Result<Option<OpenAiClient>> {
+    let Some(api_key) = cfg.api_key.as_deref() else {
+        return Ok(None);
+    };
+    Ok(Some(
+        OpenAiClient::new(&cfg.base_url, api_key)?
+            .with_reasoning_effort(Some(cfg.resolve_reasoning_effort(effort_flag))),
+    ))
+}
+
 /// Built-in allowlist of public OAI-compatible hosts (#119). Users on other
 /// providers (LiteLLM, Ollama, Azure OpenAI, on-prem gateways) extend via
 /// `QUORUM_ALLOWED_BASE_URL_HOSTS` (additive) or bypass entirely via
@@ -1679,6 +1700,46 @@ mod tests {
             result.err()
         );
         assert_eq!(result.unwrap(), 42);
+    }
+
+    fn review_cfg(api_key: Option<&str>, env_effort: Option<&str>) -> crate::config::Config {
+        crate::config::Config {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: api_key.map(Into::into),
+            model: "m".into(),
+            reasoning_effort: env_effort.map(Into::into),
+        }
+    }
+
+    /// The daemon and the MCP server pass no flag: they send
+    /// QUORUM_REASONING_EFFORT, else the default, never nothing.
+    #[test]
+    fn review_client_without_flag_sends_env_effort_else_default() {
+        let c = review_client(&review_cfg(Some("sk"), Some("high")), None)
+            .unwrap()
+            .expect("a key builds a client");
+        assert_eq!(c.reasoning_effort.as_deref(), Some("high"));
+        let c = review_client(&review_cfg(Some("sk"), None), None)
+            .unwrap()
+            .expect("a key builds a client");
+        assert_eq!(c.reasoning_effort.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn review_client_flag_outranks_env() {
+        let c = review_client(&review_cfg(Some("sk"), Some("high")), Some("max"))
+            .unwrap()
+            .expect("a key builds a client");
+        assert_eq!(c.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn review_client_is_none_without_a_key() {
+        assert!(
+            review_client(&review_cfg(None, Some("high")), None)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

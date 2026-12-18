@@ -12,7 +12,7 @@ use rust_mcp_sdk::schema::{
 use crate::cache::ParseCache;
 use crate::config::{Config, EnvConfigSource};
 use crate::feedback::{FeedbackEntry, FeedbackStore, Verdict};
-use crate::llm_client::OpenAiClient;
+use crate::llm_client::review_client;
 use crate::mcp::tools::{CatalogTool, ChatTool, DebugTool, FeedbackTool, ReviewTool, TestgenTool};
 use crate::parser::Language;
 use crate::pipeline::{self, LlmReviewer, PipelineConfig};
@@ -58,12 +58,10 @@ impl QuorumHandler {
         let feedback_path = dirs_path()?.join("feedback.jsonl");
         let feedback_store = FeedbackStore::new(feedback_path);
 
+        // No flag here: QUORUM_REASONING_EFFORT (checked by `Config::load`)
+        // else the default, as for the CLI and the daemon.
         let llm_reviewer: Option<Arc<dyn LlmReviewer>> =
-            if let Ok(api_key) = config.require_api_key() {
-                Some(Arc::new(OpenAiClient::new(&config.base_url, api_key)?))
-            } else {
-                None
-            };
+            review_client(&config, None)?.map(|c| Arc::new(c) as Arc<dyn LlmReviewer>);
 
         Ok(Self {
             config,
@@ -605,6 +603,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback.jsonl")),
             llm_reviewer: None,
@@ -648,6 +647,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback.jsonl")),
             llm_reviewer: None,
@@ -673,6 +673,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-test-feedback2.jsonl")),
             llm_reviewer: None,
@@ -702,6 +703,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -746,6 +748,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -795,6 +798,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -836,6 +840,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -885,6 +890,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -925,6 +931,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused.jsonl")),
             llm_reviewer: None,
@@ -954,6 +961,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused.jsonl")),
             llm_reviewer: None,
@@ -978,6 +986,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-handler.jsonl")),
             llm_reviewer: None,
@@ -1008,6 +1017,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-handler2.jsonl")),
             llm_reviewer: Some(Arc::new(FakeLlm)),
@@ -1049,6 +1059,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-barrier.jsonl")),
             llm_reviewer: Some(Arc::new(BarrierLlm { barrier })),
@@ -1084,6 +1095,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-echo.jsonl")),
             llm_reviewer: Some(Arc::new(EchoLlm { sentinel })),
@@ -1115,6 +1127,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: Some("sk-test".into()),
                 model: "test-model".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-panic.jsonl")),
             llm_reviewer: Some(Arc::new(PanicLlm)),
@@ -1351,6 +1364,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("unused-cache-test.jsonl")),
             llm_reviewer: None,
@@ -1403,6 +1417,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(custom.clone()),
             llm_reviewer: None,
@@ -1437,6 +1452,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(p1.clone()),
             llm_reviewer: None,
@@ -1449,6 +1465,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(p2.clone()),
             llm_reviewer: None,
@@ -1526,6 +1543,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(dir.path().join("feedback.jsonl")),
             llm_reviewer: None,
@@ -1566,6 +1584,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(dir.path().join("feedback.jsonl")),
             llm_reviewer: None,
@@ -1594,6 +1613,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(dir.path().join("focus.jsonl")),
             llm_reviewer: None,
@@ -1622,6 +1642,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(dir.path().join("cc.jsonl")),
             llm_reviewer: None,
@@ -1646,6 +1667,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(dir.path().join("nofocus.jsonl")),
             llm_reviewer: None,
@@ -1703,6 +1725,7 @@ mod tests {
                     base_url: "https://example.com".into(),
                     api_key: None,
                     model: "test".into(),
+                    reasoning_effort: None,
                 },
                 feedback_store: FeedbackStore::new(path.clone()),
                 llm_reviewer: None,
@@ -1773,6 +1796,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -1933,6 +1957,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,
@@ -1978,6 +2003,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(path.clone()),
             llm_reviewer: None,

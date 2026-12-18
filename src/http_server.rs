@@ -15,7 +15,7 @@ use crate::cache::ParseCache;
 use crate::config::{Config, EnvConfigSource};
 use crate::feedback::FeedbackStore;
 use crate::finding::Finding;
-use crate::llm_client::OpenAiClient;
+use crate::llm_client::review_client;
 use crate::parser::Language;
 use crate::pipeline::{self, LlmReviewer, PipelineConfig};
 
@@ -308,14 +308,11 @@ pub fn create_daemon_state(cache_capacity: usize) -> anyhow::Result<Arc<DaemonSt
     let bypass_proxy_cache = std::env::var("QUORUM_BYPASS_PROXY_CACHE")
         .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
         .unwrap_or(false);
-    let llm_reviewer: Option<Box<dyn LlmReviewer>> = if let Ok(api_key) = config.require_api_key() {
-        Some(Box::new(
-            OpenAiClient::new(&config.base_url, api_key)?
-                .with_bypass_proxy_cache(bypass_proxy_cache),
-        ))
-    } else {
-        None
-    };
+    // The same goes for the reasoning effort: `review --daemon
+    // --reasoning-effort` is refused, and QUORUM_REASONING_EFFORT (checked by
+    // `Config::load` above) is read once here.
+    let llm_reviewer: Option<Box<dyn LlmReviewer>> = review_client(&config, None)?
+        .map(|c| Box::new(c.with_bypass_proxy_cache(bypass_proxy_cache)) as Box<dyn LlmReviewer>);
 
     Ok(Arc::new(DaemonState {
         parse_cache: Arc::new(ParseCache::new(cache_capacity)),
@@ -375,6 +372,7 @@ mod tests {
                 base_url: "https://example.com".into(),
                 api_key: None,
                 model: "test".into(),
+                reasoning_effort: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-http-test.jsonl")),
             llm_reviewer: None,

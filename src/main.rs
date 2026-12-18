@@ -3405,39 +3405,24 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     // Build LLM client if API key is available (implements both LlmReviewer and AgentReviewer)
     // Arc-wrapped for sharing across parallel file reviews
+    // Opt-in: tell the upstream proxy (e.g. LiteLLM) to skip its response
+    // cache so each call reaches the underlying provider. Useful when
+    // benchmarking, A/B comparing, or measuring upstream prompt-cache hit
+    // rate. Default off — production reviews keep the proxy's fast replay
+    // behavior.
+    let bypass_proxy_cache = opts.no_cache
+        || std::env::var("QUORUM_BYPASS_PROXY_CACHE")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+    // `None` without an API key (AST-only). The reasoning effort is resolved
+    // inside `review_client`, as for the daemon and the MCP server.
     let llm_client: Option<std::sync::Arc<llm_client::OpenAiClient>> =
-        if let Ok(api_key) = cfg.require_api_key() {
-            let effort = opts
-                .reasoning_effort
-                .clone()
-                .or_else(|| {
-                    std::env::var("QUORUM_REASONING_EFFORT")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                })
-                .or_else(|| Some("low".into())); // Default: low reasoning is optimal for code review
-            // Opt-in: tell the upstream proxy (e.g. LiteLLM) to skip its response
-            // cache so each call reaches the underlying provider. Useful when
-            // benchmarking, A/B comparing, or measuring upstream prompt-cache
-            // hit rate. Default off — production reviews keep the proxy's fast
-            // replay behavior.
-            let bypass_proxy_cache = opts.no_cache
-                || std::env::var("QUORUM_BYPASS_PROXY_CACHE")
-                    .ok()
-                    .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
-                    .unwrap_or(false);
-            match llm_client::OpenAiClient::new(&cfg.base_url, api_key) {
-                Ok(c) => Some(std::sync::Arc::new(
-                    c.with_reasoning_effort(effort)
-                        .with_bypass_proxy_cache(bypass_proxy_cache),
-                )),
-                Err(e) => {
-                    eprintln!("error: cannot construct LLM client: {e}");
-                    return 3;
-                }
+        match llm_client::review_client(&cfg, opts.reasoning_effort.as_deref()) {
+            Ok(c) => c.map(|c| std::sync::Arc::new(c.with_bypass_proxy_cache(bypass_proxy_cache))),
+            Err(e) => {
+                eprintln!("error: cannot construct LLM client: {e}");
+                return 3;
             }
-        } else {
-            None
         };
     let llm_reviewer: Option<&dyn LlmReviewer> = llm_client.as_deref().map(|c| c as _);
 
@@ -5631,6 +5616,12 @@ fn daemon_ignored_flags_message(flags: &[&str]) -> String {
              with QUORUM_BYPASS_PROXY_CACHE=1 to bypass the proxy cache.",
         );
     }
+    if flags.contains(&"--reasoning-effort") {
+        msg.push_str(
+            "\nFor --reasoning-effort: the daemon shares one LLM client across requests, so start \
+             it with QUORUM_REASONING_EFFORT=<effort> to set the effort.",
+        );
+    }
     msg
 }
 
@@ -6136,6 +6127,9 @@ mod daemon_ignored_flags_tests {
         assert!(!msg.contains("QUORUM_BYPASS_PROXY_CACHE"), "{msg}");
         let msg = daemon_ignored_flags_message(&["--no-cache"]);
         assert!(msg.contains("QUORUM_BYPASS_PROXY_CACHE=1"), "{msg}");
+        assert!(!msg.contains("QUORUM_REASONING_EFFORT"), "{msg}");
+        let msg = daemon_ignored_flags_message(&["--reasoning-effort"]);
+        assert!(msg.contains("QUORUM_REASONING_EFFORT=<effort>"), "{msg}");
     }
 }
 

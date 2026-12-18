@@ -75,12 +75,24 @@ pub fn review_on_cassette(
     cassette: &str,
     args: &[&std::ffi::OsStr],
 ) -> (std::process::Output, Vec<serde_json::Value>) {
+    review_on_cassette_with_daemon_env(home, cassette, &[], args)
+}
+
+/// [`review_on_cassette`] with `daemon_env` set on the daemon process only
+/// (not the client), applied after the sanitised env and the cassette's.
+pub fn review_on_cassette_with_daemon_env(
+    home: &Path,
+    cassette: &str,
+    daemon_env: &[(&str, &str)],
+    args: &[&std::ffi::OsStr],
+) -> (std::process::Output, Vec<serde_json::Value>) {
     let daemon_home = tempfile::tempdir().unwrap();
     super::with_cassette_env(200, cassette, |env| {
         let daemon = start(
             || {
                 let mut cmd = super::quorum_std_with_quorum_home(daemon_home.path());
                 cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+                cmd.envs(daemon_env.iter().copied());
                 cmd
             },
             daemon_home.path(),

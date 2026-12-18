@@ -59,6 +59,10 @@ QUORUM_BASE_URL=https://litellm.example.com   # OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                          # enables LLM review
 QUORUM_MODEL=gpt-6.1-terra                     # default model (after v0.33.0; was gpt-5.6, before that gpt-5.4)
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,gemini-2.5-pro  # for --ensemble
+QUORUM_REASONING_EFFORT=low                    # none|minimal|low|medium|high|xhigh|max|ultra; default low.
+                                               # --reasoning-effort outranks it; read at start by review, the daemon
+                                               # and the MCP server (`config::REASONING_EFFORTS`, one list for both).
+                                               # An unknown value is exit 3 naming the variable; empty means unset.
 # Precedence for the reviewer model: --model > QUORUM_ENSEMBLE_MODELS (ensemble only) > QUORUM_MODEL
 QUORUM_HOME=/path/to/state                     # state dir (default ~/.quorum): feedback, quorum.db, user rules,
                                                # judge cache, calibrator thresholds, sources, inbox, model cache.
