@@ -20,7 +20,7 @@ use crate::model_family::{self, ModelFamily, PromptOverride, SkillPrompts, selec
 use crate::skill_audit::{
     AuditWriter, AxisSelectionSource, ExitStatus, FailureReason, SkillInvocationRecord,
 };
-use crate::skill_manifest::{CapabilityMode, LoadedSkill, Prompts, TrustTier};
+use crate::skill_manifest::{Axis, CapabilityMode, LoadedSkill, Prompts, TrustTier};
 use crate::skill_output::{ParseErrorClass, SkillResponseOutcome, classify_response};
 use crate::skill_prompt_defense::{
     BASE_SYSTEM_PROMPT, sanitize_output, wrap_code_to_review, wrap_skill_instructions,
@@ -333,6 +333,74 @@ pub struct CellSpec {
     /// This axis's Context7 docs (#843), rendered after its instructions in
     /// the user message, so the system message stays axis-independent.
     pub axis_docs: Option<String>,
+    /// The axes with a cell on this file in this review, this one included
+    /// (#888): what the lane gate may defer to. Decided by `expand_matrix`,
+    /// so a `test_files_only` axis is absent on a non-test file and a
+    /// `.quorum/review.toml` scope narrows it per file.
+    pub file_axes: Vec<Axis>,
+}
+
+/// Where a skill prompt says which other lanes are out of scope (#888).
+/// `execute_cell` replaces it with [`lane_scope`]; a prompt without it is
+/// sent as written.
+pub const LANE_SCOPE_PLACEHOLDER: &str = "{lane_scope}";
+
+/// The lanes a gate can hand an issue to, in the order the prompts name
+/// them. Other axes (`docs`, `custom`, ...) have no bundled reviewer and no
+/// clause in any gate.
+const LANES: [(Axis, &str); 6] = [
+    (Axis::Correctness, "correctness"),
+    (Axis::Security, "security"),
+    (Axis::Performance, "performance"),
+    (Axis::Architecture, "architecture"),
+    (Axis::Simplicity, "simplicity"),
+    (Axis::Testing, "testing"),
+];
+
+/// "a", "a and b", "a, b and c".
+fn join_lanes(lanes: &[&str]) -> String {
+    match lanes {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
+/// The opening of an axis's lane gate (#888): the other lanes with a
+/// reviewer on this file are out of scope, and the ones without are named
+/// as not ruled out. The static text deferred to every lane "whether or not
+/// their reviewer runs", so in the default set a performance or
+/// architecture defect was handed to an axis nobody ran.
+fn lane_scope(own: &Axis, file_axes: &[Axis]) -> String {
+    let (running, idle): (Vec<_>, Vec<_>) = LANES
+        .iter()
+        .filter(|(axis, _)| axis != own)
+        .partition(|(axis, _)| file_axes.contains(axis));
+    let names = |lanes: &[&(Axis, &'static str)]| {
+        join_lanes(&lanes.iter().map(|(_, name)| *name).collect::<Vec<_>>())
+    };
+    const UNOWNED: &str = "An issue that belongs to one of those lanes would reach nobody, \
+        so nothing in these instructions rules it out on the ground that another lane owns \
+        it: report it when it is a concrete defect you can show in the code, not a matter \
+        of style or taste.";
+    if idle.is_empty() {
+        return format!(
+            "Other lanes are out of scope for you: {} each have a reviewer on this file.",
+            names(&running)
+        );
+    }
+    if running.is_empty() {
+        return format!(
+            "No other lane has a reviewer on this file: {}. {UNOWNED}",
+            names(&idle)
+        );
+    }
+    format!(
+        "Lanes with a reviewer on this file are out of scope for you: {}. \
+         No reviewer runs on this file for: {}. {UNOWNED}",
+        names(&running),
+        names(&idle)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -382,10 +450,15 @@ pub fn expand_matrix(
     // file-stable system message the first call wrote is still the
     // provider's newest cache entry when the next one arrives.
     for f in files {
-        for skill in skills {
-            if skill.manifest.test_files_only && !f.is_test {
-                continue;
-            }
+        let file_skills: Vec<&LoadedSkill> = skills
+            .iter()
+            .filter(|s| !s.manifest.test_files_only || f.is_test)
+            .collect();
+        let file_axes: Vec<Axis> = file_skills
+            .iter()
+            .map(|s| s.manifest.axis.clone())
+            .collect();
+        for skill in file_skills {
             let models: Vec<String> = if let Some(ref preferred) = skill.manifest.preferred_model {
                 vec![preferred.clone()]
             } else if config.ensemble && !config.ensemble_pool.is_empty() {
@@ -405,6 +478,7 @@ pub fn expand_matrix(
                     context: f.context.clone(),
                     whole_diff: config.whole_diff.clone(),
                     axis_docs: f.axis_docs.get(&skill.manifest.name).cloned(),
+                    file_axes: file_axes.clone(),
                 });
             }
         }
@@ -537,7 +611,11 @@ pub(crate) fn execute_cell(
     let skill_prompts = manifest_prompts_to_skill_prompts(&cell.skill.manifest.prompts);
     let family = model_family::detect_family(&cell.model);
     let selected = select_prompt(&skill_prompts, family);
-    let wrapped_skill = wrap_skill_instructions(selected);
+    let selected = selected.replace(
+        LANE_SCOPE_PLACEHOLDER,
+        &lane_scope(&cell.skill.manifest.axis, &cell.file_axes),
+    );
+    let wrapped_skill = wrap_skill_instructions(&selected);
     // #843: this axis's docs follow its instructions, in the per-axis user
     // message: the system message (base prompt, context, code) is the cache
     // prefix every axis of the file shares.
@@ -981,6 +1059,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let r = execute_cell(&cell, &Failing, &BudgetTracker::new(1_000_000, 100));
         let detail = r
@@ -1032,6 +1111,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let reviewer = Truncating(AtomicU64::new(0));
         let budget = BudgetTracker::new(10, 0);
@@ -1093,6 +1173,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let run = |f: fn() -> anyhow::Error| {
             execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
@@ -1533,6 +1614,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let reviewer = CapturingReviewer {
             prompts: Mutex::new(Vec::new()),
@@ -1689,6 +1771,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1711,6 +1794,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1732,6 +1816,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1762,6 +1847,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1790,6 +1876,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1833,6 +1920,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1873,6 +1961,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(1, 0);
         // Use the one allowed call
@@ -1908,6 +1997,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1938,6 +2028,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1970,6 +2061,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
         assert_eq!(r.actual_model, "gemini-2.5-pro");
@@ -2003,6 +2095,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2060,6 +2153,7 @@ mod tests {
                 context: None,
                 whole_diff: None,
                 axis_docs: None,
+                file_axes: vec![],
             };
             let r = execute_cell_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
             assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
@@ -2105,6 +2199,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
         assert_eq!(r.exit_status, ExitStatus::Ok);
@@ -2130,6 +2225,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2184,6 +2280,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let budget = BudgetTracker::new(1, 0);
         let _ = execute_cell(&cell, &reviewer, &budget);
@@ -2209,6 +2306,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2259,6 +2357,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            file_axes: vec![],
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2516,6 +2615,7 @@ mod tests {
                     context: None,
                     whole_diff: None,
                     axis_docs: None,
+                    file_axes: vec![],
                 };
                 let reviewer = PairCapturingReviewer {
                     calls: Mutex::new(Vec::new()),
@@ -2668,5 +2768,184 @@ mod tests {
                 );
             }
         }
+    }
+
+    // =======================================================================
+    // #888: the lane gate defers only to axes with a cell on the file
+    // =======================================================================
+
+    /// The sentence that opens each axis's lane gate, as sent: bundled
+    /// skills chosen by name, expanded for one file, every cell run under
+    /// every prompt family. Keyed by (axis name, model).
+    fn sent_lane_scopes(axes: &[&str], file: ReviewFile) -> Vec<(String, &'static str, String)> {
+        let empty = tempfile::tempdir().unwrap();
+        let skills: Vec<LoadedSkill> =
+            crate::skill_manifest::load_skills(empty.path(), empty.path())
+                .unwrap()
+                .into_iter()
+                .filter(|s| axes.contains(&s.manifest.name.as_str()))
+                .collect();
+        assert_eq!(skills.len(), axes.len(), "every named axis is bundled");
+        let mut out = Vec::new();
+        for model in ONE_MODEL_PER_FAMILY {
+            let cfg = SkillExecutorConfig {
+                global_models: vec![model.to_owned()],
+                ..default_config()
+            };
+            for cell in expand_matrix(&skills, std::slice::from_ref(&file), &cfg) {
+                let reviewer = PairCapturingReviewer {
+                    calls: Mutex::new(Vec::new()),
+                };
+                execute_cell(&cell, &reviewer, &BudgetTracker::new(0, 0));
+                let (_system, user) = reviewer.calls.lock().unwrap().pop().expect("one call");
+                let name = cell.skill.manifest.name.clone();
+                assert!(
+                    !user.contains("{lane_scope}"),
+                    "{name} ({model}): the placeholder was sent"
+                );
+                let Some(gate) = user.find("LANE GATE: ") else {
+                    out.push((name, model, String::new()));
+                    continue;
+                };
+                let rest = &user[gate + "LANE GATE: ".len()..];
+                let end = rest
+                    .find(" Before reporting anything")
+                    .unwrap_or_else(|| panic!("{name} ({model}): gate has no classification"));
+                out.push((name, model, rest[..end].to_owned()));
+            }
+        }
+        out
+    }
+
+    fn non_test_file() -> ReviewFile {
+        ReviewFile::whole("src/lib.rs".into(), "a".into(), "fn f() {}".into())
+    }
+
+    fn test_file() -> ReviewFile {
+        ReviewFile::whole("tests/cli.rs".into(), "b".into(), "fn helper() {}".into())
+    }
+
+    const UNOWNED: &str = "An issue that belongs to one of those lanes would reach nobody, \
+        so nothing in these instructions rules it out on the ground that another lane owns \
+        it: report it when it is a concrete defect you can show in the code, not a matter \
+        of style or taste.";
+
+    /// With all six axes on a test file, every gated axis leaves the other
+    /// five lanes to their reviewers and is told of no unowned lane.
+    #[test]
+    fn lane_gate_defers_to_every_lane_when_every_axis_has_a_cell() {
+        let all = [
+            "correctness",
+            "security",
+            "performance",
+            "architecture",
+            "simplicity",
+            "testing-antipatterns",
+        ];
+        let scopes = sent_lane_scopes(&all, test_file());
+        assert_eq!(scopes.len(), 6 * 4, "six axes under four families");
+        for (name, model, scope) in &scopes {
+            let want = match name.as_str() {
+                "correctness" => {
+                    "Other lanes are out of scope for you: security, performance, \
+                     architecture, simplicity and testing each have a reviewer on this file."
+                }
+                "security" => {
+                    "Other lanes are out of scope for you: correctness, performance, \
+                     architecture, simplicity and testing each have a reviewer on this file."
+                }
+                "performance" => {
+                    "Other lanes are out of scope for you: correctness, security, \
+                     architecture, simplicity and testing each have a reviewer on this file."
+                }
+                "architecture" => {
+                    "Other lanes are out of scope for you: correctness, security, \
+                     performance, simplicity and testing each have a reviewer on this file."
+                }
+                "simplicity" => {
+                    "Other lanes are out of scope for you: correctness, security, \
+                     performance, architecture and testing each have a reviewer on this file."
+                }
+                // The testing axis has no lane gate.
+                _ => "",
+            };
+            assert_eq!(scope, want, "{name} ({model})");
+        }
+    }
+
+    /// The default set on a non-test file: `testing-antipatterns` is
+    /// `test_files_only`, so it has no cell there, and performance,
+    /// architecture and simplicity are not selected. Correctness and
+    /// security defer to each other and to nobody else.
+    #[test]
+    fn lane_gate_names_the_lanes_with_no_cell_on_the_file() {
+        let default_set = ["correctness", "security", "testing-antipatterns"];
+        let scopes = sent_lane_scopes(&default_set, non_test_file());
+        assert_eq!(scopes.len(), 2 * 4, "no testing cell on a non-test file");
+        for (name, model, scope) in &scopes {
+            let want = match name.as_str() {
+                "correctness" => format!(
+                    "Lanes with a reviewer on this file are out of scope for you: security. \
+                     No reviewer runs on this file for: performance, architecture, \
+                     simplicity and testing. {UNOWNED}"
+                ),
+                _ => format!(
+                    "Lanes with a reviewer on this file are out of scope for you: \
+                     correctness. No reviewer runs on this file for: performance, \
+                     architecture, simplicity and testing. {UNOWNED}"
+                ),
+            };
+            assert_eq!(scope, &want, "{name} ({model})");
+        }
+
+        // The same axes on a test file: the testing axis has a cell, so
+        // test weaknesses are deferred to it again.
+        for (name, model, scope) in sent_lane_scopes(&default_set, test_file()) {
+            if name == "correctness" {
+                assert_eq!(
+                    scope,
+                    format!(
+                        "Lanes with a reviewer on this file are out of scope for you: \
+                         security and testing. No reviewer runs on this file for: \
+                         performance, architecture and simplicity. {UNOWNED}"
+                    ),
+                    "{name} ({model})"
+                );
+            }
+        }
+    }
+
+    /// `--axes correctness`: nothing is deferred, since nobody else runs.
+    #[test]
+    fn lane_gate_defers_nothing_when_the_axis_runs_alone() {
+        let scopes = sent_lane_scopes(&["correctness"], non_test_file());
+        assert_eq!(scopes.len(), 4);
+        for (name, model, scope) in &scopes {
+            assert_eq!(
+                scope,
+                &format!(
+                    "No other lane has a reviewer on this file: security, performance, \
+                     architecture, simplicity and testing. {UNOWNED}"
+                ),
+                "{name} ({model})"
+            );
+        }
+    }
+
+    /// A skill that does not use the placeholder is sent as written: the
+    /// executor adds no lane text of its own.
+    #[test]
+    fn a_skill_without_the_lane_placeholder_is_sent_as_written() {
+        let skill = sample_skill("mine", None, Severity::High);
+        let cells = expand_matrix(&[skill], &[non_test_file()], &default_config());
+        let reviewer = PairCapturingReviewer {
+            calls: Mutex::new(Vec::new()),
+        };
+        execute_cell(&cells[0], &reviewer, &BudgetTracker::new(0, 0));
+        let (_system, user) = reviewer.calls.lock().unwrap().pop().expect("one call");
+        assert!(
+            user.starts_with("<skill_instructions>\nReview for issues.\n</skill_instructions>"),
+            "{user}"
+        );
     }
 }

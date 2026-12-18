@@ -1101,6 +1101,21 @@ primary = "prompt"
                     1,
                     "{file}: {name} variant must carry exactly one lane gate"
                 );
+                // #888: the gate opens with the placeholder the executor
+                // fills with the lanes that have a reviewer on the file. A
+                // variant that names the lanes itself defers to axes that
+                // may not be running.
+                assert_eq!(
+                    text.matches("LANE GATE: {lane_scope} Before reporting anything")
+                        .count(),
+                    1,
+                    "{file}: {name} gate must open with the lane placeholder"
+                );
+                assert_eq!(
+                    text.matches("{lane_scope}").count(),
+                    1,
+                    "{file}: {name} variant must use the placeholder once"
+                );
                 let gate = text.find("LANE GATE:").unwrap();
                 let fence = text.find("Do NOT report").unwrap_or(usize::MAX);
                 assert!(
@@ -1735,7 +1750,7 @@ primary = "prompt"
         let content = include_str!("../skills/correctness.toml");
         let manifest: SkillManifest = toml::from_str(content).unwrap();
         assert_eq!(manifest.name, "correctness");
-        assert_eq!(manifest.version, "1.1.0");
+        assert_eq!(manifest.version, "1.2.0");
         assert_eq!(manifest.display_name, "Correctness");
         assert_eq!(manifest.axis, Axis::Correctness);
         assert_eq!(manifest.max_severity, Severity::Critical);
@@ -1753,7 +1768,7 @@ primary = "prompt"
         let content = include_str!("../skills/security.toml");
         let manifest: SkillManifest = toml::from_str(content).unwrap();
         assert_eq!(manifest.name, "security");
-        assert_eq!(manifest.version, "1.1.0");
+        assert_eq!(manifest.version, "1.2.0");
         assert_eq!(manifest.display_name, "Security");
         assert_eq!(manifest.axis, Axis::Security);
         assert_eq!(manifest.max_severity, Severity::Critical);

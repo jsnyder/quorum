@@ -236,6 +236,8 @@ The axes are `skills/*.toml`, compiled into the binary. `skill_manifest::load_sk
 
 Skill names are matched case-insensitively, as `--axes` does: two loaded skills whose names differ only in case are an error naming both files (#782).
 
+**Lane gate (#888).** Each gated axis prompt opens `LANE GATE: {lane_scope}`. `skill_executor::execute_cell` replaces the placeholder with `lane_scope(own axis, CellSpec.file_axes)`: lanes with a cell on this file are out of scope, lanes without one are named as not ruled out. `expand_matrix` fills `file_axes` from the cells it builds for the file, so the `test_files_only` skip and repo scopes are already applied. A prompt without the placeholder is sent as written. A manifest test fails if a bundled variant names the lanes itself.
+
 Fail fast: a manifest that cannot be read, does not parse or fails validation, or a `skills` path that is a file or a symlink, fails the load with the path (exit 3). They used to be skipped with a hidden warning, so a broken override fell back to the built-in. A missing directory is fine.
 
 ## Repo review config (#632)

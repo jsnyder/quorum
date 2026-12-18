@@ -1,5 +1,5 @@
 name = "security"
-version = "1.1.0"
+version = "1.2.0"
 display_name = "Security"
 description = "Input validation, auth boundaries, secrets, injection vectors, crypto misuse"
 axis = "security"
@@ -16,7 +16,7 @@ that could be exploited by an attacker or that weaken the application's security
 Every finding must identify the specific attack vector and describe a realistic exploitation \
 scenario.
 
-LANE GATE: Other lanes are out of scope for you whether or not their reviewer runs: correctness, performance, architecture, simplicity and test quality each have their own axis. Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
+LANE GATE: {lane_scope} Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
 
 Focus areas (in priority order):
 
@@ -86,7 +86,7 @@ Analyze the provided code for vulnerabilities that could be exploited by an atta
 that weaken the application's security posture. Every finding must identify the specific \
 attack vector and describe a realistic exploitation scenario.
 
-LANE GATE: Other lanes are out of scope for you whether or not their reviewer runs: correctness, performance, architecture, simplicity and test quality each have their own axis. Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
+LANE GATE: {lane_scope} Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
 
 Focus areas (in priority order):
 
@@ -143,7 +143,7 @@ Analyze the provided code for vulnerabilities that could be exploited by an atta
 that weaken the application's security posture. Every finding must identify the specific \
 attack vector and describe a realistic exploitation scenario.
 
-LANE GATE: Other lanes are out of scope for you whether or not their reviewer runs: correctness, performance, architecture, simplicity and test quality each have their own axis. Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
+LANE GATE: {lane_scope} Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
 
 Focus areas (in priority order):
 
@@ -189,7 +189,7 @@ Analyze the provided code for vulnerabilities that could be exploited by an atta
 that weaken the application's security posture. Every finding must identify the specific \
 attack vector and describe a realistic exploitation scenario.
 
-LANE GATE: Other lanes are out of scope for you whether or not their reviewer runs: correctness, performance, architecture, simplicity and test quality each have their own axis. Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
+LANE GATE: {lane_scope} Before reporting anything, decide which lane the issue belongs to by its primary consequence. Report only defects an attacker could exploit or that weaken the security posture (a hardcoded key, disabled TLS verification and a weak hash count; the attacker is whoever reads the repo or sits on the network): name who gains and what. A crash, wrong result, or unhandled error with no attacker belongs to correctness; slow code belongs to performance unless an attacker can trigger the cost (resource exhaustion and denial of service are yours); where logic lives belongs to architecture. If nothing in this file is a security issue, respond with [].
 
 Focus areas (in priority order):
 
