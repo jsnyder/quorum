@@ -323,3 +323,39 @@ fn a_candidate_without_a_mechanism_is_verified_and_counted() {
         "{stderr}"
     );
 }
+
+/// A kept verdict that comes without a finding does not fail the file
+/// (#893: two of three eval runs on main each lost one that way): the
+/// finding is built from the candidate, and the stderr line says so.
+/// `deep_verdict_without_finding` is synthetic (hand-written, like
+/// `deep_sparse_candidates`): one candidate on line 2 with a mechanism, and
+/// a `confirmed` verdict with a reason and no `finding`.
+#[test]
+fn a_kept_verdict_without_a_finding_is_built_from_the_candidate() {
+    let (out, sent) = deep_review("deep_verdict_without_finding", &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(1..=2)), "{stderr}");
+    assert_eq!(sent.len(), 3, "loop, candidates, verify: {stderr}");
+    assert!(
+        stderr.contains(
+            "candidates 1; confirmed 1, unconfirmed 0, refuted 0 (1 built from the candidate)"
+        ),
+        "{stderr}"
+    );
+    let files: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let llm: Vec<&serde_json::Value> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["findings"].as_array().into_iter().flatten())
+        .filter(|f| f["source"].get("llm").is_some())
+        .collect();
+    assert_eq!(llm.len(), 1, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        llm[0]["title"],
+        "text.parse::<i32>().unwrap() panics on non-numeric input"
+    );
+    assert_eq!(llm[0]["severity"], "medium");
+    assert_eq!(llm[0]["line_start"], 2);
+    assert_eq!(llm[0]["reasoning"], "confirmed: line 2 unwraps the parse");
+}

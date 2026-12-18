@@ -703,12 +703,18 @@ const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
 /// to a missing `line` and then to a missing `mechanism`. `file` says
 /// whether the verify turn owes a finding for it ([`in_file_under_review`]);
 /// missing or not a string, it is taken as the file under review.
-/// `described` is whether it carries any text beyond `file` and `line`
-/// (`mechanism`, `evidence`, or whatever the model named it).
-#[derive(Debug, PartialEq)]
+/// `text` is whatever it says beyond `file` and `line` (`mechanism`,
+/// `evidence`, or whatever the model named it), `mechanism` first, one
+/// string per line; `None` when it says nothing. `line` and `text` make the
+/// finding when VERIFY keeps the candidate without one (#893).
+#[derive(Debug, Default, PartialEq)]
 struct ListedCandidate {
     file: Option<String>,
-    described: bool,
+    line: Option<u32>,
+    text: Option<String>,
+    /// The `category` it gave, if any: a built finding keeps it, so a
+    /// security suspicion stays one (security findings are never disputed).
+    category: Option<String>,
 }
 
 /// Where a candidate's `file` is on disk, when it can be found: an
@@ -751,13 +757,13 @@ fn is_reviewed_file(
     }
 }
 
-/// Whether a JSON value holds any non-blank text.
-fn has_text(v: &serde_json::Value) -> bool {
+/// Every non-blank string in a JSON value, trimmed, in order.
+fn texts<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
     match v {
-        serde_json::Value::String(s) => !s.trim().is_empty(),
-        serde_json::Value::Array(a) => a.iter().any(has_text),
-        serde_json::Value::Object(o) => o.values().any(has_text),
-        _ => false,
+        serde_json::Value::String(s) if !s.trim().is_empty() => out.push(s.trim()),
+        serde_json::Value::Array(a) => a.iter().for_each(|v| texts(v, out)),
+        serde_json::Value::Object(o) => o.values().for_each(|v| texts(v, out)),
+        _ => {}
     }
 }
 
@@ -818,6 +824,9 @@ struct CandidateCounts {
     /// Confirmed or unconfirmed verdicts on candidates in other files: only
     /// the file under review gets findings, so none is kept for them.
     other_file: usize,
+    /// Kept verdicts that came without a finding, so it was built from the
+    /// candidate (#893).
+    built: usize,
 }
 
 /// The JSON value in a model answer: the whole text, else inside a
@@ -863,7 +872,7 @@ fn json_list(value: serde_json::Value, key: &str) -> Option<Vec<serde_json::Valu
 /// that is not a list of candidates is an error (fail fast).
 /// The candidates turn's list. An answer that is not a JSON list fails the
 /// file; a sparse item does not: it stays in the list VERIFY indexes, and
-/// `described` lets the stderr line count the ones with no text.
+/// `text` is `None` for one with no text, which the stderr line counts.
 fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
     let items = extract_json(text)
         .and_then(|v| json_list(v, "candidates"))
@@ -872,18 +881,52 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
         })?;
     Ok(items
         .iter()
-        .map(|item| match item {
-            serde_json::Value::Object(o) => ListedCandidate {
-                file: o.get("file").and_then(|f| f.as_str()).map(str::to_string),
-                described: o
-                    .iter()
-                    .any(|(k, v)| k != "file" && k != "line" && has_text(v)),
-            },
-            // A bare string is the suspicion itself.
-            other => ListedCandidate {
-                file: None,
-                described: has_text(other),
-            },
+        .map(|item| {
+            let mut said = Vec::new();
+            let mut category = None;
+            let (file, line) = match item {
+                serde_json::Value::Object(o) => {
+                    // The mechanism leads: it becomes a built finding's title.
+                    o.get("mechanism")
+                        .into_iter()
+                        .for_each(|v| texts(v, &mut said));
+                    o.iter()
+                        // A label is not a description: alone, it would
+                        // be a built finding's whole title.
+                        .filter(|(k, _)| {
+                            !matches!(
+                                k.as_str(),
+                                "file" | "line" | "mechanism" | "severity" | "category"
+                            )
+                        })
+                        .for_each(|(_, v)| texts(v, &mut said));
+                    category = o
+                        .get("category")
+                        .and_then(|c| c.as_str())
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
+                    (
+                        o.get("file").and_then(|f| f.as_str()).map(str::to_string),
+                        // A line no file has is no line, not a failed file.
+                        o.get("line").and_then(|l| match l {
+                            // "7" is line 7 too.
+                            serde_json::Value::String(s) => s.trim().parse().ok(),
+                            l => l.as_u64().and_then(|l| u32::try_from(l).ok()),
+                        }),
+                    )
+                }
+                // A bare string is the suspicion itself.
+                other => {
+                    texts(other, &mut said);
+                    (None, None)
+                }
+            };
+            ListedCandidate {
+                file,
+                line,
+                text: (!said.is_empty()).then(|| said.join("\n")),
+                category,
+            }
         })
         .collect())
 }
@@ -901,19 +944,21 @@ const UNCONFIRMED_TITLE_PREFIX: &str = "Unconfirmed: ";
 /// Every candidate gets exactly one verdict (fail fast, #882): either every
 /// verdict carries a `candidate` index, 1..=N each once, or none does and
 /// there are exactly N, taken in order. A confirmed or unconfirmed verdict
-/// on a candidate in the file under review must carry a finding; one in
+/// on a candidate in the file under review that carries no finding gets one
+/// built from the candidate's line and text (#893, counted in
+/// `counts.built`); only a candidate with no text fails there. One in
 /// another file may have none. Anything else, a verdict outside the three,
 /// or an answer that is not a list of verdicts, is an error that fails the
-/// file. `candidate_files` is each candidate's `file`, in list order.
+/// file. `candidates` is the candidates turn's list, in order.
 fn parse_verdicts(
     text: &str,
     model: &str,
-    candidate_files: &[Option<String>],
+    candidates: &[ListedCandidate],
     file_path: &str,
     tool_root: Option<&std::path::Path>,
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
-    let n = candidate_files.len();
+    let n = candidates.len();
     let canonical = std::fs::canonicalize(file_path).ok();
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
@@ -966,7 +1011,8 @@ fn parse_verdicts(
                 i + 1
             ),
         };
-        let candidate_file = candidate_files[c - 1].as_deref();
+        let candidate = &candidates[c - 1];
+        let candidate_file = candidate.file.as_deref();
         // Lexically, or on disk: the reviewed path or the candidate may be
         // a symlink, or the candidate an absolute path.
         if !is_reviewed_file(candidate_file, file_path, canonical.as_deref(), tool_root) {
@@ -975,7 +1021,28 @@ fn parse_verdicts(
             counts.other_file += 1;
             continue;
         }
-        match v.finding {
+        let verdict_finding = match (v.finding, &candidate.text) {
+            // A kept verdict without a finding does not cost the file its
+            // other findings (#893): the candidate says where and what.
+            (None | Some(serde_json::Value::Null), Some(text)) => {
+                counts.built += 1;
+                let line = candidate.line.unwrap_or(1);
+                // ponytail: medium whatever the candidate says (what an
+                // unknown severity maps to); its own category, else
+                // "correctness" (candidates are suspected defects). The
+                // title is its first line, cut at 120 characters.
+                Some(serde_json::json!({
+                    "title": text.lines().next().unwrap_or(text).chars().take(120).collect::<String>(),
+                    "description": text,
+                    "severity": "medium",
+                    "category": candidate.category.as_deref().unwrap_or("correctness"),
+                    "line_start": line,
+                    "line_end": line,
+                }))
+            }
+            (finding, _) => finding,
+        };
+        match verdict_finding {
             Some(mut f @ serde_json::Value::Object(_)) => {
                 // The reasoning starts with the verdict actually given, so
                 // eval/real reads it back from the JSON, not from prose.
@@ -1074,6 +1141,9 @@ fn candidates_line(
                 "candidates {}{described}; confirmed {}, unconfirmed {}, refuted {}",
                 counts.candidates, counts.confirmed, counts.unconfirmed, counts.refuted
             );
+            if counts.built > 0 {
+                o.push_str(&format!(" ({} built from the candidate)", counts.built));
+            }
             if counts.other_file > 0 {
                 o.push_str(&format!(
                     "; {} in other files without a finding",
@@ -1151,10 +1221,11 @@ fn candidates_then_verify(
         }));
         let listed = text_turn(reviewer, messages, model, usage, stage)?;
         let listed_candidates = parse_candidates(&listed)?;
-        counts.undescribed = listed_candidates.iter().filter(|c| !c.described).count();
-        let candidate_files: Vec<Option<String>> =
-            listed_candidates.into_iter().map(|c| c.file).collect();
-        counts.candidates = candidate_files.len();
+        counts.undescribed = listed_candidates
+            .iter()
+            .filter(|c| c.text.is_none())
+            .count();
+        counts.candidates = listed_candidates.len();
         if counts.candidates == 0 {
             return Ok(Vec::new());
         }
@@ -1165,7 +1236,7 @@ fn candidates_then_verify(
         parse_verdicts(
             &judged,
             model,
-            &candidate_files,
+            &listed_candidates,
             file_path,
             Some(tool_root),
             &mut counts,
@@ -3070,7 +3141,7 @@ mod tests {
         let got = parse_candidates(
             r#"[{"file":"a.py","line":3,"evidence":"x.unwrap() on line 3"},
                 {"file":"a.py","line":4,"mechanism":"  ","description":"races on the cache"},
-                {"file":"b.py","line":5},
+                {"file":"b.py","line":5,"severity":"high","category":"security"},
                 {"file":"a.py","mechanism":"","evidence":["",""]},
                 "a bare suspicion as a string"]"#,
         )
@@ -3080,23 +3151,33 @@ mod tests {
             vec![
                 ListedCandidate {
                     file: Some("a.py".into()),
-                    described: true
+                    line: Some(3),
+                    text: Some("x.unwrap() on line 3".into()),
+                    category: None
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
-                    described: true
+                    line: Some(4),
+                    text: Some("races on the cache".into()),
+                    category: None
                 },
                 ListedCandidate {
                     file: Some("b.py".into()),
-                    described: false
+                    line: Some(5),
+                    text: None,
+                    category: Some("security".into())
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
-                    described: false
+                    line: None,
+                    text: None,
+                    category: None
                 },
                 ListedCandidate {
                     file: None,
-                    described: true
+                    line: None,
+                    text: Some("a bare suspicion as a string".into()),
+                    category: None
                 },
             ]
         );
@@ -3119,14 +3200,21 @@ mod tests {
         );
     }
 
+    /// A candidate that names only its file.
+    fn in_file(file: &str) -> ListedCandidate {
+        ListedCandidate {
+            file: Some(file.to_string()),
+            ..ListedCandidate::default()
+        }
+    }
+
     /// The verify answer for two candidates in `a.rs` (or, for `other`,
     /// the first in `b.rs`), reviewing `src/a.rs`.
     fn verdicts_for(json: &str, other: bool) -> anyhow::Result<(Vec<Finding>, CandidateCounts)> {
-        let files = if other {
-            vec![Some("b.rs".to_string()), Some("a.rs".to_string())]
-        } else {
-            vec![Some("a.rs".to_string()); 2]
-        };
+        let files = [
+            in_file(if other { "b.rs" } else { "a.rs" }),
+            in_file("a.rs"),
+        ];
         let mut counts = CandidateCounts {
             candidates: 2,
             ..CandidateCounts::default()
@@ -3178,9 +3266,96 @@ mod tests {
         assert_eq!(ok.refuted, 2);
     }
 
-    /// A kept verdict on a candidate in the file under review must carry a
-    /// finding; one in another file may not (only the file under review gets
-    /// findings), and is counted for the stderr line.
+    /// Two of three eval runs on main each lost a file to one kept verdict
+    /// without a finding (#893). The candidate already says where and what:
+    /// its line and text make the finding, the verdict's reason its
+    /// reasoning, at medium severity, and the stderr line counts it.
+    #[test]
+    fn a_kept_verdict_without_a_finding_is_built_from_the_candidate() {
+        let candidates = parse_candidates(
+            r#"[{"file":"a.rs","line":"7","evidence":"line 7 has no guard","mechanism":"unwrap() panics on bad input","severity":"high","category":" security "},
+                {"file":"a.rs","evidence":"callers not read"},
+                {"file":"a.rs","line":9,"mechanism":"fine"}]"#,
+        )
+        .unwrap();
+        let mut counts = CandidateCounts::default();
+        let found = parse_verdicts(
+            r#"[{"candidate":1,"verdict":"confirmed","reason":"line 7 unwraps"},
+                {"candidate":2,"verdict":"unconfirmed","reason":"callers not seen","finding":null},
+                {"candidate":3,"verdict":"refuted"}]"#,
+            "m",
+            &candidates,
+            "/repo/src/a.rs",
+            None,
+            &mut counts,
+        )
+        .unwrap();
+        let got: Vec<_> = found
+            .iter()
+            .map(|f| {
+                (
+                    f.title.as_str(),
+                    f.description.as_str(),
+                    f.severity.clone(),
+                    f.category.to_string(),
+                    (f.line_start, f.line_end),
+                    f.reasoning.as_deref(),
+                    f.llm_confidence,
+                )
+            })
+            .collect();
+        use crate::finding::Severity::Medium;
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "unwrap() panics on bad input",
+                    "unwrap() panics on bad input\nline 7 has no guard",
+                    Medium,
+                    "security".to_string(),
+                    (7, 7),
+                    Some("confirmed: line 7 unwraps"),
+                    None
+                ),
+                (
+                    "Unconfirmed: callers not read",
+                    "callers not read",
+                    Medium,
+                    "correctness".to_string(),
+                    (1, 1),
+                    Some("unconfirmed: callers not seen"),
+                    Some(0.5)
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                counts.confirmed,
+                counts.unconfirmed,
+                counts.refuted,
+                counts.built
+            ),
+            (1, 1, 1, 2)
+        );
+        assert_eq!(
+            candidates_line(
+                "a.rs",
+                &CandidateCounts {
+                    candidates: 3,
+                    ..counts
+                },
+                None,
+                &[]
+            ),
+            "Deep candidates: a.rs: candidates 3; confirmed 1, unconfirmed 1, refuted 1 \
+             (2 built from the candidate); reads 0: none"
+        );
+    }
+
+    /// A kept verdict on a candidate in the file under review needs a
+    /// finding, and a candidate with no text cannot make one (#893), so the
+    /// file fails; one in another file may have none (only the file under
+    /// review gets findings), and is counted for the stderr line.
     #[test]
     fn a_kept_verdict_in_the_file_under_review_needs_a_finding() {
         let err = verdicts_for(
@@ -3305,7 +3480,7 @@ mod tests {
         let findings = parse_verdicts(
             r#"[{"verdict":"confirmed","finding":{"title":"t","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}}]"#,
             "m",
-            &[Some("src/a.rs".to_string())],
+            &[in_file("src/a.rs")],
             alias.to_str().unwrap(),
             None,
             &mut counts,
@@ -3336,7 +3511,7 @@ mod tests {
             parse_verdicts(
                 verdict,
                 "m",
-                &[Some(candidate.to_string())],
+                &[in_file(candidate)],
                 reviewed.to_str().unwrap(),
                 None,
                 &mut counts,
@@ -3355,7 +3530,7 @@ mod tests {
         let found = parse_verdicts(
             verdict,
             "m",
-            &[Some(abs.to_string_lossy().into_owned())],
+            &[in_file(&abs.to_string_lossy())],
             "src/agent.rs",
             None,
             &mut counts,
@@ -3388,7 +3563,7 @@ mod tests {
             parse_verdicts(
                 confirmed_without_finding,
                 "m",
-                &[Some(candidate.to_string())],
+                &[in_file(candidate)],
                 reviewed.to_str().unwrap(),
                 Some(root),
                 &mut counts,
@@ -3512,7 +3687,7 @@ mod tests {
         let err = parse_verdicts(
             r#"[{"candidate":1,"verdict":"likely"}]"#,
             "m",
-            &[None],
+            &[ListedCandidate::default()],
             "a.rs",
             None,
             &mut counts,
@@ -3616,6 +3791,7 @@ mod tests {
             unconfirmed: 0,
             refuted: 1,
             other_file: 1,
+            built: 0,
         };
         assert_eq!(
             candidates_line("a.rs", &other, None, &[]),
