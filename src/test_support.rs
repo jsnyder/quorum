@@ -85,13 +85,12 @@ pub mod fakes {
             _messages: &[serde_json::Value],
             _tools: &serde_json::Value,
             _model: &str,
-        ) -> anyhow::Result<crate::llm_client::LlmTurnResult> {
+        ) -> anyhow::Result<crate::llm_client::ChatTurn> {
             let mut q = self.turns.lock().unwrap();
-            if let Some(turn) = q.pop_front() {
-                Ok(turn)
-            } else {
-                Ok(crate::llm_client::LlmTurnResult::FinalContent("[]".into()))
-            }
+            let turn = q
+                .pop_front()
+                .unwrap_or_else(|| crate::llm_client::LlmTurnResult::FinalContent("[]".into()));
+            Ok(turn.into())
         }
     }
 }

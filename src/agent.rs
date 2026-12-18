@@ -38,7 +38,7 @@ pub trait AgentReviewer: Send + Sync {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         model: &str,
-    ) -> anyhow::Result<crate::llm_client::LlmTurnResult>;
+    ) -> anyhow::Result<crate::llm_client::ChatTurn>;
 }
 
 pub struct AgentConfig {
@@ -353,17 +353,48 @@ impl AgentState {
     }
 }
 
+/// What a `--deep` review produced: the findings and the tokens every turn
+/// of the loop spent, the forced final turn included (#870).
+#[derive(Debug)]
+pub struct AgentOutcome {
+    pub findings: Vec<Finding>,
+    pub usage: crate::llm_client::TokenUsage,
+}
+
+/// One model turn, its reported usage added to the loop's running total.
+fn counted_turn(
+    reviewer: &dyn AgentReviewer,
+    messages: &[serde_json::Value],
+    tools: &serde_json::Value,
+    model: &str,
+    usage: &mut crate::llm_client::TokenUsage,
+) -> anyhow::Result<crate::llm_client::LlmTurnResult> {
+    let turn = reviewer.chat_turn(messages, tools, model)?;
+    if let Some(u) = &turn.usage {
+        usage.accumulate(u);
+    }
+    Ok(turn.result)
+}
+
 fn force_final_turn(
     reviewer: &dyn AgentReviewer,
     messages: &mut Vec<serde_json::Value>,
     model: &str,
     prompt: &str,
-) -> anyhow::Result<Vec<Finding>> {
+    mut usage: crate::llm_client::TokenUsage,
+) -> anyhow::Result<AgentOutcome> {
     messages.push(serde_json::json!({"role": "user", "content": prompt}));
-    match reviewer.chat_turn(messages, &serde_json::json!([]), model)? {
-        crate::llm_client::LlmTurnResult::FinalContent(text) => {
-            crate::review::parse_llm_response(&text, model)
-        }
+    match counted_turn(
+        reviewer,
+        messages,
+        &serde_json::json!([]),
+        model,
+        &mut usage,
+    )? {
+        crate::llm_client::LlmTurnResult::FinalContent(text) => Ok(AgentOutcome {
+            findings: crate::review::parse_llm_response(&text, model)?,
+            usage,
+        }),
         crate::llm_client::LlmTurnResult::ToolCalls(_) => {
             // Model ignored the no-tools instruction. Surface this rather than
             // silently returning "no findings" — the caller can distinguish a
@@ -415,7 +446,7 @@ pub fn agent_loop(
     model: &str,
     tools: &ToolRegistry,
     config: &AgentConfig,
-) -> anyhow::Result<Vec<Finding>> {
+) -> anyhow::Result<AgentOutcome> {
     let tool_defs = crate::llm_client::format_tools_for_api(&tools.tool_definitions());
 
     let (code_block, diff_whole) =
@@ -434,13 +465,17 @@ pub fn agent_loop(
         total_bytes_read: 0,
         total_tool_calls: 0,
     };
+    let mut usage = crate::llm_client::TokenUsage::default();
 
     for _iteration in 0..config.max_iterations {
-        let result = reviewer.chat_turn(&messages, &tool_defs, model)?;
+        let result = counted_turn(reviewer, &messages, &tool_defs, model, &mut usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
-                return crate::review::parse_llm_response(&text, model);
+                return Ok(AgentOutcome {
+                    findings: crate::review::parse_llm_response(&text, model)?,
+                    usage,
+                });
             }
             crate::llm_client::LlmTurnResult::ToolCalls(calls) => {
                 // Execute first, then record only the calls we actually ran.
@@ -483,6 +518,7 @@ pub fn agent_loop(
                         &mut messages,
                         model,
                         "Limit reached. Produce your findings JSON array now based on what you have seen so far.",
+                        usage,
                     );
                 }
             }
@@ -495,6 +531,7 @@ pub fn agent_loop(
         &mut messages,
         model,
         "You've reached the investigation limit. Produce your findings JSON array now.",
+        usage,
     )
 }
 
@@ -1029,7 +1066,8 @@ mod tests {
             &tools,
             &config,
         )
-        .unwrap();
+        .unwrap()
+        .findings;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].title, "Dangerous eval");
     }
@@ -1065,7 +1103,8 @@ mod tests {
             &tools,
             &config,
         )
-        .unwrap();
+        .unwrap()
+        .findings;
         assert_eq!(result.len(), 1);
         assert!(result[0].title.contains("secret") || result[0].title.contains("Secret"));
     }
@@ -1087,14 +1126,15 @@ mod tests {
                 messages: &[serde_json::Value],
                 _tools: &serde_json::Value,
                 _model: &str,
-            ) -> anyhow::Result<LlmTurnResult> {
+            ) -> anyhow::Result<crate::llm_client::ChatTurn> {
                 self.captured_messages
                     .lock()
                     .unwrap()
                     .push(messages.to_vec());
                 let mut q = self.turns.lock().unwrap();
                 Ok(q.pop_front()
-                    .unwrap_or(LlmTurnResult::FinalContent("[]".into())))
+                    .unwrap_or(LlmTurnResult::FinalContent("[]".into()))
+                    .into())
             }
         }
 
@@ -1232,7 +1272,9 @@ mod tests {
             LlmTurnResult::FinalContent("[]".into()),
         ]);
 
-        let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config).unwrap();
+        let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config)
+            .unwrap()
+            .findings;
         assert!(result.is_empty());
     }
 
@@ -1270,7 +1312,9 @@ mod tests {
             LlmTurnResult::FinalContent("[]".into()),
         ]);
 
-        let result = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config).unwrap();
+        let result = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config)
+            .unwrap()
+            .findings;
         assert!(result.is_empty());
     }
 
@@ -1290,7 +1334,9 @@ mod tests {
             LlmTurnResult::FinalContent("[]".into()),
         ]);
 
-        let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config).unwrap();
+        let result = agent_loop("x = 1", "test.py", None, &reviewer, "m", &tools, &config)
+            .unwrap()
+            .findings;
         assert!(result.is_empty());
     }
 
@@ -1309,7 +1355,9 @@ mod tests {
             LlmTurnResult::FinalContent("[]".into()),
         ]);
 
-        let result = agent_loop("x", "test.py", None, &reviewer, "m", &tools, &config).unwrap();
+        let result = agent_loop("x", "test.py", None, &reviewer, "m", &tools, &config)
+            .unwrap()
+            .findings;
         assert!(result.is_empty());
     }
 
@@ -1331,6 +1379,80 @@ mod tests {
         // Should not panic on truncation at mid-multibyte boundary
         let result = agent_review("x = 1", "test.py", &reviewer, "m", &tools, &config);
         assert!(result.is_ok());
+    }
+
+    /// #870: the outcome carries the usage of every turn, the tool-call
+    /// turns inside the loop and the forced final turn after it; a turn the
+    /// provider reported no usage for adds nothing.
+    #[test]
+    fn agent_loop_sums_usage_over_every_turn() {
+        use crate::llm_client::{ChatTurn, TokenUsage};
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.py"), "x").unwrap();
+        let tools = ToolRegistry::new(dir.path());
+        let config = AgentConfig {
+            max_iterations: 3,
+            ..AgentConfig::default()
+        };
+
+        struct UsageReviewer(Mutex<VecDeque<ChatTurn>>);
+        impl AgentReviewer for UsageReviewer {
+            fn chat_turn(
+                &self,
+                _messages: &[serde_json::Value],
+                _tools: &serde_json::Value,
+                _model: &str,
+            ) -> anyhow::Result<ChatTurn> {
+                Ok(self.0.lock().unwrap().pop_front().expect("unexpected turn"))
+            }
+        }
+        let read = |id: &str| {
+            LlmTurnResult::ToolCalls(vec![ToolCall {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.py"}"#.into(),
+            }])
+        };
+        let usage = |p, c, k| {
+            Some(TokenUsage {
+                prompt_tokens: p,
+                completion_tokens: c,
+                cached_tokens: k,
+            })
+        };
+        let reviewer = UsageReviewer(Mutex::new(VecDeque::from([
+            ChatTurn {
+                result: read("c1"),
+                usage: usage(10, 1, 0),
+            },
+            ChatTurn {
+                result: read("c2"),
+                usage: None,
+            },
+            ChatTurn {
+                result: read("c3"),
+                usage: usage(100, 10, 50),
+            },
+            // The forced final turn after `max_iterations`.
+            ChatTurn {
+                result: LlmTurnResult::FinalContent("[]".into()),
+                usage: usage(1000, 100, 500),
+            },
+        ])));
+
+        let outcome = agent_loop("x", "a.py", None, &reviewer, "m", &tools, &config).unwrap();
+        assert!(
+            reviewer.0.lock().unwrap().is_empty(),
+            "every turn was taken"
+        );
+        assert_eq!(
+            (
+                outcome.usage.prompt_tokens,
+                outcome.usage.completion_tokens,
+                outcome.usage.cached_tokens
+            ),
+            (1110, 111, 550)
+        );
     }
 
     #[test]
@@ -1355,7 +1477,7 @@ mod tests {
                 _messages: &[serde_json::Value],
                 _tools: &serde_json::Value,
                 _model: &str,
-            ) -> anyhow::Result<LlmTurnResult> {
+            ) -> anyhow::Result<crate::llm_client::ChatTurn> {
                 let mut count = self.call_count.lock().unwrap();
                 *count += 1;
                 if *count == 1 {
@@ -1364,7 +1486,8 @@ mod tests {
                         id: "c1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"t.py"}"#.into(),
-                    }]))
+                    }])
+                    .into())
                 } else {
                     // Second call (force_final_turn): fail
                     anyhow::bail!("API connection refused")
@@ -1569,7 +1692,7 @@ mod tests {
                 messages: &[serde_json::Value],
                 _tools: &serde_json::Value,
                 _model: &str,
-            ) -> anyhow::Result<LlmTurnResult> {
+            ) -> anyhow::Result<crate::llm_client::ChatTurn> {
                 self.captured_messages
                     .lock()
                     .unwrap()
@@ -1579,7 +1702,8 @@ mod tests {
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .unwrap_or(LlmTurnResult::FinalContent("[]".into())))
+                    .unwrap_or(LlmTurnResult::FinalContent("[]".into()))
+                    .into())
             }
         }
 

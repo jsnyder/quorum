@@ -16,6 +16,14 @@ impl TokenUsage {
     pub fn total(&self) -> u64 {
         self.prompt_tokens + self.completion_tokens
     }
+
+    /// Add one call's usage to a running total (#870: every turn of a
+    /// `--deep` agent loop).
+    pub fn accumulate(&mut self, call: &TokenUsage) {
+        self.prompt_tokens += call.prompt_tokens;
+        self.completion_tokens += call.completion_tokens;
+        self.cached_tokens += call.cached_tokens;
+    }
 }
 
 /// Combined response from an LLM API call.
@@ -1423,13 +1431,14 @@ impl OpenAiClient {
     }
 
     /// Send a chat completion request with tool definitions.
-    /// Returns either final text content or a list of tool calls the model wants to make.
+    /// Returns either final text content or a list of tool calls the model
+    /// wants to make, with the turn's token usage (#870).
     pub async fn chat_with_tools(
         &self,
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         model: &str,
-    ) -> anyhow::Result<LlmTurnResult> {
+    ) -> anyhow::Result<ChatTurn> {
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -1457,7 +1466,10 @@ impl OpenAiClient {
         if let Some(e) = error_in_ok_body("API Error", status, &json) {
             return Err(e);
         }
-        parse_chat_response(&json)
+        Ok(ChatTurn {
+            result: parse_chat_response(&json)?,
+            usage: parse_usage(&json),
+        })
     }
 
     pub(crate) fn system_prompt() -> &'static str {
@@ -1605,7 +1617,7 @@ impl crate::agent::AgentReviewer for OpenAiClient {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         model: &str,
-    ) -> anyhow::Result<LlmTurnResult> {
+    ) -> anyhow::Result<ChatTurn> {
         block_on_async(self.chat_with_tools(messages, tools, model))
     }
 }
@@ -1636,6 +1648,25 @@ pub enum LlmTurnResult {
     FinalContent(String),
     /// Model wants to call tools.
     ToolCalls(Vec<ToolCall>),
+}
+
+/// One tool-calling turn: what the model answered and what it cost (#870).
+/// `usage` is `None` when the provider reported none.
+#[derive(Debug)]
+pub struct ChatTurn {
+    pub result: LlmTurnResult,
+    pub usage: Option<TokenUsage>,
+}
+
+#[cfg(test)]
+impl From<LlmTurnResult> for ChatTurn {
+    /// A turn with no usage reported, for test fakes.
+    fn from(result: LlmTurnResult) -> Self {
+        Self {
+            result,
+            usage: None,
+        }
+    }
 }
 
 /// A single tool call requested by the model.

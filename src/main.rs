@@ -2117,9 +2117,9 @@ fn record_failed_model_calls(
 
 /// Already finished findings as a file result, for `settle_file_findings`:
 /// a deep review's (grounded, `in_diff`-stamped and calibrated by
-/// `pipeline::finish_integrated_findings`, #838; `agent_loop` returns no
-/// usage) and a daemon review's (#786, stamped by the daemon). `suppressed`
-/// is what calibration removed.
+/// `pipeline::finish_integrated_findings`, #838; the caller sets the
+/// agent's usage, #870) and a daemon review's (#786, stamped by the
+/// daemon). `suppressed` is what calibration removed.
 fn file_result_from_findings(
     findings: Vec<finding::Finding>,
     file_display: &str,
@@ -2128,7 +2128,7 @@ fn file_result_from_findings(
     pipeline::FileReviewResult {
         file_path: file_display.to_owned(),
         findings,
-        // No usage to record: `agent_loop` does not return any.
+        // A deep review's caller sets the agent's usage (#870).
         usage: Default::default(),
         suppressed,
         hidden_out_of_diff: Vec::new(),
@@ -2287,7 +2287,7 @@ impl agent::AgentReviewer for BoundedClient {
         messages: &[serde_json::Value],
         tools: &serde_json::Value,
         model: &str,
-    ) -> anyhow::Result<llm_client::LlmTurnResult> {
+    ) -> anyhow::Result<llm_client::ChatTurn> {
         let _permit = self.permit();
         agent::AgentReviewer::chat_turn(&*self.client, messages, tools, model)
     }
@@ -3944,16 +3944,16 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let failed_cells: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     // #531 follow-up (CodeRabbit on #547): `llm_ran` is derived from
-    // `FileReviewResult.usage`, and neither `--deep` path records any. The
-    // sequential path never pushes a result at all (#481); the parallel path
-    // builds one with `usage: Default::default()`. So a deep review -- which
-    // always calls the model through `agent_loop` -- was being labelled
-    // `AST-only`, inverting the goal of the change that introduced the label.
+    // `FileReviewResult.usage`, and before #870 neither `--deep` path
+    // recorded any. The sequential path never pushed a result at all (#481);
+    // the parallel path built one with `usage: Default::default()`. So a deep
+    // review -- which always calls the model through `agent_loop` -- was
+    // being labelled `AST-only`, inverting the goal of the change that
+    // introduced the label.
     //
-    // `agent_loop` returns `Result<Vec<Finding>>` with no usage to propagate.
-    // Plumbing usage through it is the real fix and belongs with #481, where
-    // the missing result is already tracked; this flag is the honest signal
-    // available without that surgery.
+    // #870 carries the agent's usage into the result, but a provider that
+    // reports no usage would still read as `AST-only`, so this flag stays:
+    // it records that `agent_loop` succeeded, whatever usage came back.
     //
     // Set on success, deliberately not before the call. CodeRabbit asked for
     // the latter on #547; it would invert #531 again in the other direction.
@@ -4082,12 +4082,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     &tool_reg,
                     &agent_cfg,
                 ) {
-                    Ok(findings) => {
+                    Ok(outcome) => {
                         // #693, #838: the agent's findings are grounded,
                         // stamped and calibrated like the axes'. It builds no
                         // hydration context, so only the file itself counts.
                         let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
-                            findings,
+                            outcome.findings,
                             &source,
                             None,
                             &pipeline_cfg,
@@ -4095,6 +4095,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         );
                         let mut result =
                             file_result_from_findings(findings, &file_display, cal_suppressed);
+                        result.usage = outcome.usage;
                         let suppressed = settle_file_findings(
                             &mut result,
                             file_path,
@@ -4493,11 +4494,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         &tool_reg,
                         &agent_cfg,
                     ) {
-                        Ok(findings) => {
+                        Ok(outcome) => {
                             // #693, #838: as on the sequential path.
                             let (findings, cal_suppressed) =
                                 pipeline::finish_integrated_findings(
-                                    findings,
+                                    outcome.findings,
                                     &source,
                                     None,
                                     &pipeline_cfg,
@@ -4505,6 +4506,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 );
                             let mut result =
                                 file_result_from_findings(findings, &file_display, cal_suppressed);
+                            result.usage = outcome.usage;
                             let suppressed = settle_file_findings(
                                 &mut result,
                                 &file_path,
