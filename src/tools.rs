@@ -184,8 +184,9 @@ impl ToolRegistry {
         while line_no + 1 >= start && end.is_none_or(|e| line_no < e) {
             buf.clear();
             // Read at most one byte past the room left, so a huge line is
-            // never allocated whole.
-            let room = body_budget.saturating_sub(out.len()) as u64;
+            // never allocated whole. The room includes the notice reserve: a
+            // last line may use it, since no notice follows it.
+            let room = max_output_bytes.saturating_sub(out.len()) as u64;
             let n = std::io::BufRead::read_until(
                 &mut std::io::Read::take(&mut reader, room.saturating_add(1)),
                 b'\n',
@@ -203,7 +204,8 @@ impl ToolRegistry {
                 break;
             }
             line_no += 1;
-            if buf.ends_with(b"\n") {
+            let had_newline = buf.ends_with(b"\n");
+            if had_newline {
                 buf.pop();
                 if buf.ends_with(b"\r") {
                     buf.pop();
@@ -212,6 +214,13 @@ impl ToolRegistry {
             let sep = if out.is_empty() { "" } else { "\n" };
             let entry = format!("{sep}{line_no:>4} | {}", String::from_utf8_lossy(&buf));
             if out.len() + entry.len() > body_budget {
+                let at_eof = std::io::BufRead::fill_buf(&mut reader)?.is_empty()
+                    && !scan_was_cut(&mut reader)?;
+                let is_last = at_eof || (had_newline && end.is_some_and(|e| line_no >= e));
+                if is_last && out.len() + entry.len() <= max_output_bytes {
+                    out.push_str(&entry);
+                    break;
+                }
                 if out.is_empty() {
                     // A single line longer than the budget: show what fits.
                     out.push_str(&entry[..entry.floor_char_boundary(body_budget)]);
@@ -254,8 +263,9 @@ impl ToolRegistry {
                 // A follow-up read holds back the notice reserve and prefixes
                 // the line number, so it shows content only past both.
                 let left = max_output_bytes.saturating_sub(out.len() + advice.len());
+                // The first character can be up to four bytes of UTF-8.
                 let prefix = format!("{n:>4} | ").len();
-                if left > READ_NOTICE_RESERVE + prefix {
+                if left >= READ_NOTICE_RESERVE + prefix + 4 {
                     advice
                 } else {
                     format!(
@@ -931,16 +941,21 @@ mod tests {
     #[test]
     fn read_file_continuation_advice_needs_room_for_a_line_of_content() {
         // CodeRabbit on #872: the advice must leave room for the follow-up
-        // read's notice reserve, the line-number prefix, and one content byte.
+        // read's notice reserve, the line-number prefix, and one character of
+        // content, which can be four bytes of UTF-8.
         let budget = 2_000;
         let advice = "[truncated at line 2: it does not fit in this read; continue with start_line 2, or start_line 3 to skip it]";
         let prefix = "   2 | ".len();
-        for (spare, advised) in [(0usize, false), (1, true)] {
+        for (spare, advised) in [(3usize, false), (4, true)] {
             // left after this result = READ_NOTICE_RESERVE + prefix + spare
             let left = READ_NOTICE_RESERVE + prefix + spare;
             let first_len = budget - left - advice.len() - "   1 | ".len() - 1;
             let dir = TempDir::new().unwrap();
-            let content = format!("{}\n{}\n", "a".repeat(first_len), "x".repeat(5_000));
+            let content = format!(
+                "{}\n\u{1F600}{}\n",
+                "a".repeat(first_len),
+                "x".repeat(5_000)
+            );
             std::fs::write(dir.path().join("edge.txt"), content).unwrap();
             let reg = ToolRegistry::new(dir.path());
             let result = reg
@@ -957,7 +972,7 @@ mod tests {
                 "spare {spare}: ...{tail}"
             );
             if advised {
-                // At the boundary the follow-up shows exactly one content byte.
+                // At the boundary the follow-up shows exactly one character.
                 let follow_up = reg
                     .execute(
                         "read_file",
@@ -966,11 +981,46 @@ mod tests {
                     )
                     .unwrap();
                 assert!(
-                    follow_up.starts_with("   2 | x\n[truncated"),
+                    follow_up.starts_with("   2 | \u{1F600}\n[truncated"),
                     "advice given but the follow-up shows no content: {follow_up}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn read_file_reserves_notice_room_only_when_something_follows() {
+        // Quorum CI review on #872: a selection that fits the budget was cut
+        // because the notice reserve was held back even with nothing after it.
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("small.txt"),
+            format!("{}\n", "x".repeat(50)),
+        )
+        .unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let whole = format!("   1 | {}", "x".repeat(50));
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "small.txt"}),
+                whole.len(),
+            )
+            .unwrap();
+        assert_eq!(result, whole);
+
+        // The same holds for a range that ends before the file does.
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path());
+        let line = "  10 | let value_00010 = compute_something_long_enough(10);";
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 10, "end_line": 10}),
+                line.len(),
+            )
+            .unwrap();
+        assert_eq!(result, line);
     }
 
     #[test]
