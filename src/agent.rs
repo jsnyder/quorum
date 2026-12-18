@@ -748,6 +748,9 @@ struct Verdict {
     #[serde(default)]
     candidate: Option<usize>,
     verdict: String,
+    /// The one-line reason; the finding's reasoning when it gives none.
+    #[serde(default)]
+    reason: Option<String>,
     #[serde(default)]
     finding: Option<serde_json::Value>,
 }
@@ -859,6 +862,9 @@ fn parse_verdicts(
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
     let n = candidate_files.len();
+    let canonical = std::fs::canonicalize(file_path)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
         .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
@@ -910,7 +916,14 @@ fn parse_verdicts(
                 i + 1
             ),
         };
-        if !in_file_under_review(candidate_files[c - 1].as_deref(), file_path) {
+        let candidate_file = candidate_files[c - 1].as_deref();
+        // The reviewed path may be a symlink; the model names what the
+        // tools resolved, so the canonical path counts too.
+        if !in_file_under_review(candidate_file, file_path)
+            && !canonical
+                .as_deref()
+                .is_some_and(|p| in_file_under_review(candidate_file, p))
+        {
             // Only the file under review gets findings; one the model
             // attached anyway would land on unrelated lines.
             counts.other_file += 1;
@@ -928,7 +941,11 @@ fn parse_verdicts(
                 let said = f
                     .get("reasoning")
                     .and_then(serde_json::Value::as_str)
-                    .unwrap_or("");
+                    .filter(|r| !r.trim().is_empty())
+                    .or(v.reason.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                let said = said.as_str();
                 let lower = said.trim_start().to_ascii_lowercase();
                 let rest = ["unconfirmed:", "confirmed:"]
                     .iter()
@@ -937,6 +954,25 @@ fn parse_verdicts(
                         said.trim_start()[p.len()..].trim_start()
                     });
                 f["reasoning"] = serde_json::json!(format!("{verdict}: {rest}"));
+                // The label follows the verdict: a confirmed finding drops
+                // one the model wrote, an unconfirmed one gets it.
+                let title = f
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                if let Some(title) = title {
+                    let bare = title
+                        .get(..UNCONFIRMED_TITLE_PREFIX.len())
+                        .filter(|head| head.eq_ignore_ascii_case(UNCONFIRMED_TITLE_PREFIX))
+                        .map_or(title.as_str(), |_| {
+                            title[UNCONFIRMED_TITLE_PREFIX.len()..].trim_start()
+                        });
+                    f["title"] = serde_json::json!(if unconfirmed {
+                        format!("{UNCONFIRMED_TITLE_PREFIX}{bare}")
+                    } else {
+                        bare.to_string()
+                    });
+                }
                 if unconfirmed {
                     let capped = f
                         .get("confidence")
@@ -945,18 +981,6 @@ fn parse_verdicts(
                             c.min(UNCONFIRMED_CONFIDENCE_CAP)
                         });
                     f["confidence"] = serde_json::json!(capped);
-                    if let Some(title) = f.get("title").and_then(serde_json::Value::as_str) {
-                        let marked =
-                            title
-                                .get(..UNCONFIRMED_TITLE_PREFIX.len())
-                                .is_some_and(|head| {
-                                    head.eq_ignore_ascii_case(UNCONFIRMED_TITLE_PREFIX)
-                                });
-                        if !marked {
-                            f["title"] =
-                                serde_json::json!(format!("{UNCONFIRMED_TITLE_PREFIX}{title}"));
-                        }
-                    }
                 }
                 kept.push(f);
             }
@@ -3160,6 +3184,56 @@ mod tests {
         );
     }
 
+    /// A confirmed finding loses an "Unconfirmed: " the model put in its
+    /// title, and a finding with no reasoning takes the verdict's `reason`
+    /// (quorum and CodeRabbit on #884).
+    #[test]
+    fn the_title_and_reasoning_follow_the_verdict() {
+        let (findings, _) = verdicts_for(
+            r#"[{"verdict":"confirmed","reason":"line 1 unwraps","finding":{"title":"Unconfirmed: Panics","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}},
+                {"verdict":"unconfirmed","reason":"callers not seen","finding":{"title":"Race","description":"d","severity":"high","category":"c","line_start":1,"line_end":1,"reasoning":"  "}}]"#,
+            false,
+        )
+        .unwrap();
+        let got: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.title.as_str(), f.reasoning.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Panics", "confirmed: line 1 unwraps"),
+                ("Unconfirmed: Race", "unconfirmed: callers not seen")
+            ]
+        );
+    }
+
+    /// The file under review reached through a symlink: a candidate naming
+    /// the link's target is the same file (CodeRabbit on #884).
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_naming_the_symlink_target_is_the_file_under_review() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src/a.rs"), dir.path().join("alias.rs"))
+            .unwrap();
+        let alias = dir.path().join("alias.rs");
+        let mut counts = CandidateCounts {
+            candidates: 1,
+            ..CandidateCounts::default()
+        };
+        let findings = parse_verdicts(
+            r#"[{"verdict":"confirmed","finding":{"title":"t","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}}]"#,
+            "m",
+            &[Some("src/a.rs".to_string())],
+            alias.to_str().unwrap(),
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!((findings.len(), counts.other_file), (1, 0));
+    }
+
     #[test]
     fn a_candidate_file_matches_the_file_under_review_by_path_suffix() {
         for same in [
@@ -3191,7 +3265,7 @@ mod tests {
 
     /// An unconfirmed finding is labelled in its title, which every output
     /// shows; its severity is kept (maintainer decision on #884). A title
-    /// the model already marked is not marked twice.
+    /// the model already marked (in any case) is marked once, as ours.
     #[test]
     fn an_unconfirmed_finding_is_labelled_in_its_title() {
         let f = |title: &str, verdict: &str| {
@@ -3228,7 +3302,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(findings[0].title, "unconfirmed: Race on cache");
+        assert_eq!(findings[0].title, "Unconfirmed: Race on cache");
     }
 
     #[test]

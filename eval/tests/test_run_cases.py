@@ -110,7 +110,8 @@ def test_each_recorded_finding_keeps_its_description_and_verdict():
               '{"line_start": 12, "line_end": 12, "title": "panic", "description": "d2",'
               ' "reasoning": "confirmed: line 12 unwraps", "llm_confidence": 0.9},'
               '{"line_start": 30, "line_end": 30, "title": "rule", "description": "d3"}]}]')
-    r = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    r = run_cases.result_from_run(
+        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 2; ..."), "audit")
     assert [(f["description"], f["verdict"]) for f in r["all"]] == [
         ("d1", "unconfirmed"), ("d2", "confirmed"), ("d3", None)]
 
@@ -125,3 +126,16 @@ def test_summary_reports_completion_and_a_conservative_recall():
     text = run_cases.summary("m", [ok, bad])
     assert "1 of 2 case(s) completed (50%)" in text, text
     assert "conservative recall 1/3 (errored cases' defects counted as misses)" in text, text
+
+
+def test_a_run_without_verify_turns_records_no_verdicts():
+    # quorum on #884: a single-pass (or standard) finding whose prose happens
+    # to start with "confirmed:" went through no verify turn. Only a run whose
+    # stderr shows the candidates turn ("Deep candidates:") has verdicts.
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: x", "reasoning": "confirmed: y"}]}]')
+    single = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    assert [f["verdict"] for f in single["all"]] == [None]
+    deep = run_cases.result_from_run(
+        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 1; ..."), "audit")
+    assert [f["verdict"] for f in deep["all"]] == ["unconfirmed"]

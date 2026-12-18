@@ -103,6 +103,7 @@ def result_from_run(case, wt, p, audit):
     except json.JSONDecodeError:
         return {**base, "error": "stdout is not JSON", "stderr": p.stderr, "hits": [], "findings": 0}
     findings = []
+    verified = "Deep candidates:" in p.stderr
     for f in out:
         for x in f.get("findings", []) if isinstance(f, dict) else []:
             # Rule findings are kept too; `source` and the `rule-name:` title prefix tell them apart.
@@ -114,7 +115,8 @@ def result_from_run(case, wt, p, audit):
                              # unconfirmed finding at 0.5 (#882). None for rule findings.
                              "llm_confidence": x.get("llm_confidence"),
                              "description": (x.get("description") or "")[:1000],
-                             "verdict": deep_verdict(x)})
+                             # Only a run whose candidates turn ran has verdicts.
+                             "verdict": deep_verdict(x) if verified else None})
     hits = []
     for d in case["defects"]:
         lo, hi = d["start_line"] - SLACK, d["line"] + SLACK
