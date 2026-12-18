@@ -385,7 +385,8 @@ pub fn with_cassette_judge_status<T>(
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
     let base = quorum(home);
-    serve_cassettes(200, cassette, Some((judge_status, judge_cassette)), |env| {
+    let judge = Some(("</findings_to_judge>", judge_status, judge_cassette));
+    serve_cassettes(200, cassette, judge, |env| {
         let mut cmd = base;
         cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
         f(cmd)
@@ -577,29 +578,55 @@ fn load_cassette(cassette: &str) -> serde_json::Value {
     .unwrap_or_else(|e| panic!("cassette {} is not valid JSON: {e}", fixture.display()))
 }
 
-/// The mock behind every cassette helper. `judge`, when set, answers judge
-/// prompts with its own status and body ahead of the catch-all.
+/// [`with_cassette`] that answers the requests for one model apart from the
+/// rest (#809): a request whose body names `model` gets `model_status` with
+/// `model_cassette`, every other call 200 with `cassette`. An `--ensemble`
+/// test of one failing model needs the others to answer, or it cannot show
+/// that their findings are kept.
+pub fn with_cassette_model_status<T>(
+    home: &Path,
+    cassette: &str,
+    model: &str,
+    model_status: u16,
+    model_cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
+    let base = quorum(home);
+    // The request body is compact JSON (serde_json), so the model field is
+    // exactly this text.
+    let marker = format!("\"model\":\"{model}\"");
+    let only = Some((marker.as_str(), model_status, model_cassette));
+    serve_cassettes(200, cassette, only, |env| {
+        let mut cmd = base;
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        f(cmd)
+    })
+}
+
+/// The mock behind every cassette helper. `only`, when set, answers the
+/// requests whose body contains its text (a judge prompt, one model) with
+/// its own status and body ahead of the catch-all.
 fn serve_cassettes<T>(
     status: u16,
     cassette: &str,
-    judge: Option<(u16, &str)>,
+    only: Option<(&str, u16, &str)>,
     f: impl FnOnce(&[(&'static str, String)]) -> T,
 ) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let body = load_cassette(cassette);
-    let judge = judge.map(|(s, c)| (s, load_cassette(c)));
+    let only = only.map(|(m, s, c)| (m.to_owned(), s, load_cassette(c)));
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the cassette server");
     let server = rt.block_on(async {
         let server = MockServer::start().await;
-        if let Some((judge_status, judge_body)) = judge {
+        if let Some((marker, only_status, only_body)) = only {
             // Priority 1 outranks the catch-all below (default priority 5).
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
-                .and(body_string_contains("</findings_to_judge>"))
-                .respond_with(ResponseTemplate::new(judge_status).set_body_json(judge_body))
+                .and(body_string_contains(marker))
+                .respond_with(ResponseTemplate::new(only_status).set_body_json(only_body))
                 .with_priority(1)
                 .mount(&server)
                 .await;
