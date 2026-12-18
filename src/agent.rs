@@ -430,6 +430,80 @@ impl AgentState {
     }
 }
 
+// ponytail: always-on stderr trace for the prototype branch; no gate, no
+// tests. It shows tool arguments (model-chosen repository text), which main
+// deliberately keeps off stderr (#884), so this must not be merged as is.
+fn trace_call(
+    file_path: &str,
+    round: usize,
+    tc: &crate::llm_client::ToolCall,
+    result: Option<&str>,
+) {
+    let args: serde_json::Value =
+        serde_json::from_str(&tc.arguments).unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    let summary = match tc.name.as_str() {
+        "read_file" => {
+            let n = |k: &str| args[k].as_u64().map_or("-".to_string(), |v| v.to_string());
+            match (args["start_line"].is_null(), args["end_line"].is_null()) {
+                (true, true) => s("path"),
+                _ => format!("{}:{}..{}", s("path"), n("start_line"), n("end_line")),
+            }
+        }
+        "grep" => format!("{:?} in {}", s("pattern"), {
+            let g = s("path_glob");
+            if g.is_empty() { "*".to_string() } else { g }
+        }),
+        "list_files" => {
+            let (dir, glob) = (s("path"), s("pattern"));
+            let dir = if dir.is_empty() { ".".to_string() } else { dir };
+            if glob.is_empty() {
+                dir
+            } else {
+                format!("{dir} ({glob})")
+            }
+        }
+        _ => "?".to_string(),
+    };
+    let summary = crate::redact::for_log(&summary, 200);
+    let outcome = match result {
+        None => "not run, error: tool call limit".to_string(),
+        Some(r) => {
+            // ponytail: truncation is read off the tools' own trailing
+            // "[truncated ...]" / "(truncated ...)" notices.
+            let truncated = r.lines().last().is_some_and(|l| l.contains("truncated"));
+            let error = if r.starts_with("Error: malformed arguments") {
+                ", error: malformed arguments"
+            } else if r.starts_with("Error: ") {
+                ", error: tool error"
+            } else {
+                ""
+            };
+            format!(
+                "{} bytes{}{error}",
+                r.len(),
+                if truncated { ", truncated" } else { "" }
+            )
+        }
+    };
+    let tool = match tc.name.as_str() {
+        known @ ("read_file" | "grep" | "list_files") => known,
+        _ => "other",
+    };
+    eprintln!(
+        "Deep trace: {}: round {round} {tool} {summary} -> {outcome}",
+        sanitize_path_for_prompt(file_path)
+    );
+}
+
+/// Once per file: what ended the investigation.
+fn trace_end(file_path: &str, limit: &str) {
+    eprintln!(
+        "Deep trace: {}: investigation ended by: {limit}",
+        sanitize_path_for_prompt(file_path)
+    );
+}
+
 /// What a `--deep` review produced: the findings, or why there are none,
 /// and the tokens every turn of the loop spent, the forced final turn
 /// included (#870). `usage` is filled on failure too: a review that fails
@@ -574,12 +648,13 @@ fn run_agent_turns(
     };
     // The tools the loop ran, for the candidates diagnostics line.
     let mut reads: Vec<String> = Vec::new();
-    for _iteration in 0..config.max_iterations {
+    for iteration in 0..config.max_iterations {
         let (result, notes) =
             counted_turn_with_text(reviewer, &messages, &tool_defs, model, usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
+                trace_end(file_path, "model stopped");
                 if config.candidates {
                     // The model's own answer stays in the history as its
                     // first take; the candidates turn builds on it.
@@ -607,8 +682,14 @@ fn run_agent_turns(
                 let mut executed: Vec<(crate::llm_client::ToolCall, String)> = Vec::new();
                 for tc in calls {
                     match state.execute_tool_call(&tc, tools, config) {
-                        Some(r) => executed.push((tc, r)),
-                        None => break,
+                        Some(r) => {
+                            trace_call(file_path, iteration + 1, &tc, Some(&r));
+                            executed.push((tc, r));
+                        }
+                        None => {
+                            trace_call(file_path, iteration + 1, &tc, None);
+                            break;
+                        }
                     }
                 }
                 let notes = notes.filter(|_| config.candidates);
@@ -645,6 +726,14 @@ fn run_agent_turns(
                 }
 
                 if state.limit_reached(config) {
+                    trace_end(
+                        file_path,
+                        if state.total_tool_calls > config.max_tool_calls {
+                            "tool calls"
+                        } else {
+                            "bytes read"
+                        },
+                    );
                     if config.candidates {
                         return candidates_then_verify(
                             reviewer,
@@ -671,6 +760,7 @@ fn run_agent_turns(
     }
 
     eprintln!("Agent: iteration limit ({}) reached", config.max_iterations);
+    trace_end(file_path, "rounds");
     if config.candidates {
         return candidates_then_verify(
             reviewer,
