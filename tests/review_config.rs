@@ -857,6 +857,17 @@ fn deep_tools_keep_a_non_test_file_with_only_a_test_only_axis() {
         "{stderr}"
     );
     assert!(!stderr.contains("withheld"), "{stderr}");
+
+    // The agent chooses the path, so the read that looks for test markers
+    // is bounded (2 MiB). A larger file is not shown to be a test: its
+    // marker, past the bound, does not let it through.
+    let large = format!(
+        "{PLANTED}{}#[test]\nfn t() {{}}\n",
+        "// padding\n".repeat(2 * 1024 * 1024 / 11 + 1)
+    );
+    let (_out, sent, stderr) = deep_review_reaching_for_fixture(TEST_ONLY, &large, "", |_| {});
+    assert!(!reached_the_model(&sent), "{stderr}");
+    assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
 }
 
 /// #891: whether the fixture is a test is asked of its path in the

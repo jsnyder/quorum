@@ -1561,10 +1561,13 @@ impl RepoScopes {
     /// same decision that keeps it from review ([`Self::asks_nothing`]),
     /// asked about a file the agent reaches for while reviewing another one.
     ///
-    /// `file` is canonical, so whether it is a test is asked of its path
-    /// under the config's directory: a checkout below a directory named
-    /// `test` does not make every file one. The file is read only when a
-    /// test-only axis needs to know.
+    /// `file` is canonical, so whether it is a test is asked of its path in
+    /// its repository: a checkout below a directory named `test` does not
+    /// make every file one, and a `tests/` directory inside it still counts
+    /// when the config sits in it. The file is read only when a test-only
+    /// axis needs to know and its path does not say, and then at most
+    /// [`TOOL_TEST_SCAN_LIMIT`] bytes of it: a larger one is not shown to be
+    /// a test, so it is kept from the model.
     ///
     /// Fails closed, and says so: the agent can reach a file under a nested
     /// config that startup validation never saw (no reviewed file is under
@@ -1598,18 +1601,17 @@ impl RepoScopes {
                 .insert(e);
             return true;
         }
-        let Some(rel) = review_config::relative_to_root(file, &root) else {
+        let Some(rel) = review_config::relative_to_repository(file) else {
             return true;
         };
         let is_test = std::cell::OnceCell::new();
         self.asks_nothing_when(file, || {
             *is_test.get_or_init(|| {
-                std::fs::read(file).is_ok_and(|bytes| {
-                    quorum::skill_executor::ReviewFile::is_test_source(
-                        &rel,
-                        &String::from_utf8_lossy(&bytes),
-                    )
-                })
+                use quorum::skill_executor::ReviewFile;
+                ReviewFile::is_test_source(&rel, "")
+                    || read_at_most(file, TOOL_TEST_SCAN_LIMIT).is_some_and(|bytes| {
+                        ReviewFile::is_test_source(&rel, &String::from_utf8_lossy(&bytes))
+                    })
             })
         })
     }
@@ -1682,6 +1684,24 @@ impl RepoScopes {
         v.dedup();
         v
     }
+}
+
+/// Most bytes of a file [`RepoScopes::keeps_from_tools`] reads to learn
+/// whether it is a test (#891). The agent chooses the path, so the read is
+/// bounded like the tools' own.
+const TOOL_TEST_SCAN_LIMIT: u64 = 2 * 1024 * 1024;
+
+/// The whole of `file` when it is at most `limit` bytes; `None` when it is
+/// larger or cannot be read. Never holds more than `limit + 1` bytes.
+fn read_at_most(file: &std::path::Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
 /// Axis names from a scope, resolved the way `--axes` resolves them: set

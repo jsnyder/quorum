@@ -403,6 +403,21 @@ impl ReviewConfig {
 /// `file` relative to `root`, `/`-separated, both resolved through the
 /// filesystem (so a symlink is matched as its target). `None` when the
 /// file is not under the root or does not exist: such a file has no scope.
+/// `file` relative to its git repository (the nearest ancestor holding
+/// `.git`, where [`find_config_root`] stops), `/`-separated. For questions
+/// about a path that must not depend on where the repository is checked
+/// out, nor on which directory inside it holds the config (#891).
+pub fn relative_to_repository(file: &Path) -> Option<String> {
+    let abs = std::fs::canonicalize(file).ok()?;
+    let repo = abs.ancestors().skip(1).find(|d| d.join(".git").exists())?;
+    Some(
+        abs.strip_prefix(repo)
+            .ok()?
+            .to_string_lossy()
+            .replace('\\', "/"),
+    )
+}
+
 pub fn relative_to_root(file: &Path, root: &Path) -> Option<String> {
     let abs = std::fs::canonicalize(file).ok()?;
     let root = std::fs::canonicalize(root).ok()?;
@@ -416,6 +431,27 @@ pub fn relative_to_root(file: &Path, root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// The path is taken from the repository, whatever is above it and
+    /// whichever directory inside it holds a config.
+    #[test]
+    fn relative_to_repository_starts_at_the_git_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("test/repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("tests/.quorum")).unwrap();
+        std::fs::write(repo.join("tests/.quorum/review.toml"), "").unwrap();
+        let file = repo.join("tests/helpers.py");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(
+            super::relative_to_repository(&file).as_deref(),
+            Some("tests/helpers.py")
+        );
+        // Outside any repository there is no such path.
+        let loose = tmp.path().join("loose.py");
+        std::fs::write(&loose, "").unwrap();
+        assert_eq!(super::relative_to_repository(&loose), None);
+    }
+
     /// The repository's own config must not suppress anything the evals
     /// review: run_axes.py passes --axes, which bypasses [[scope]] but not
     /// [[suppress]], so a fixture-style suppression there zeroes every eval
