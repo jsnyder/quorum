@@ -753,8 +753,8 @@ struct CandidateCounts {
     confirmed: usize,
     unconfirmed: usize,
     refuted: usize,
-    /// Confirmed or unconfirmed verdicts on candidates in other files that
-    /// came without a finding (allowed: only the file under review gets one).
+    /// Confirmed or unconfirmed verdicts on candidates in other files: only
+    /// the file under review gets findings, so none is kept for them.
     other_file: usize,
 }
 
@@ -892,8 +892,33 @@ fn parse_verdicts(
                 i + 1
             ),
         };
+        if !in_file_under_review(candidate_files[c - 1].as_deref(), file_path) {
+            // Only the file under review gets findings; one the model
+            // attached anyway would land on unrelated lines.
+            counts.other_file += 1;
+            continue;
+        }
         match v.finding {
             Some(mut f @ serde_json::Value::Object(_)) => {
+                // The reasoning starts with the verdict actually given, so
+                // eval/real reads it back from the JSON, not from prose.
+                let verdict = if unconfirmed {
+                    "unconfirmed"
+                } else {
+                    "confirmed"
+                };
+                let said = f
+                    .get("reasoning")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let lower = said.trim_start().to_ascii_lowercase();
+                let rest = ["unconfirmed:", "confirmed:"]
+                    .iter()
+                    .find(|p| lower.starts_with(*p))
+                    .map_or(said.trim_start(), |p| {
+                        said.trim_start()[p.len()..].trim_start()
+                    });
+                f["reasoning"] = serde_json::json!(format!("{verdict}: {rest}"));
                 if unconfirmed {
                     let capped = f
                         .get("confidence")
@@ -916,11 +941,6 @@ fn parse_verdicts(
                     }
                 }
                 kept.push(f);
-            }
-            None | Some(serde_json::Value::Null)
-                if !in_file_under_review(candidate_files[c - 1].as_deref(), file_path) =>
-            {
-                counts.other_file += 1;
             }
             None | Some(serde_json::Value::Null) => anyhow::bail!(
                 "agent: verify turn: verdict {}: candidate {c} is {} in the file under review but has no finding",
@@ -3026,6 +3046,49 @@ mod tests {
         .unwrap();
         assert!(findings.is_empty());
         assert_eq!((counts.confirmed, counts.other_file), (1, 1));
+    }
+
+    /// A finding on a candidate in another file is dropped, not attached
+    /// to the file under review (quorum on #884), and counted.
+    #[test]
+    fn a_finding_on_another_files_candidate_is_dropped() {
+        let (findings, counts) = verdicts_for(
+            r#"[{"candidate":1,"verdict":"confirmed","finding":{"title":"in b","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}},
+                {"candidate":2,"verdict":"refuted"}]"#,
+            true,
+        )
+        .unwrap();
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(counts.other_file, 1);
+    }
+
+    /// The finding's reasoning starts with the verdict the verify turn
+    /// gave, whatever the model wrote there, so eval/real can read the
+    /// verdict back (quorum on #884: it was model prose).
+    #[test]
+    fn the_reasoning_carries_the_actual_verdict() {
+        let f = |verdict: &str, reasoning: &str| {
+            format!(
+                r#"{{"verdict":"{verdict}","finding":{{"title":"t","description":"d","severity":"high","category":"c","line_start":1,"line_end":1,"reasoning":"{reasoning}"}}}}"#
+            )
+        };
+        let (findings, _) = verdicts_for(
+            &format!(
+                "[{},{}]",
+                f("confirmed", "unconfirmed: line 1 unwraps"),
+                f("unconfirmed", "callers not seen")
+            ),
+            false,
+        )
+        .unwrap();
+        let got: Vec<&str> = findings
+            .iter()
+            .map(|f| f.reasoning.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            got,
+            vec!["confirmed: line 1 unwraps", "unconfirmed: callers not seen"]
+        );
     }
 
     #[test]
