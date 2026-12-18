@@ -375,7 +375,7 @@ fn counted_turn(
     if let Some(u) = &turn.usage {
         usage.accumulate(u);
     }
-    Ok(turn.result)
+    turn.result
 }
 
 fn force_final_turn(
@@ -1434,20 +1434,20 @@ mod tests {
         };
         let reviewer = UsageReviewer(Mutex::new(VecDeque::from([
             ChatTurn {
-                result: read("c1"),
+                result: Ok(read("c1")),
                 usage: usage(10, 1, 0),
             },
             ChatTurn {
-                result: read("c2"),
+                result: Ok(read("c2")),
                 usage: None,
             },
             ChatTurn {
-                result: read("c3"),
+                result: Ok(read("c3")),
                 usage: usage(100, 10, 50),
             },
             // The forced final turn after `max_iterations`.
             ChatTurn {
-                result: LlmTurnResult::FinalContent("[]".into()),
+                result: Ok(LlmTurnResult::FinalContent("[]".into())),
                 usage: usage(1000, 100, 500),
             },
         ])));
@@ -1496,11 +1496,11 @@ mod tests {
                 if *count == 1 {
                     // First call: request a tool call to consume the iteration
                     Ok(crate::llm_client::ChatTurn {
-                        result: LlmTurnResult::ToolCalls(vec![ToolCall {
+                        result: Ok(LlmTurnResult::ToolCalls(vec![ToolCall {
                             id: "c1".into(),
                             name: "read_file".into(),
                             arguments: r#"{"path":"t.py"}"#.into(),
-                        }]),
+                        }])),
                         usage: Some(crate::llm_client::TokenUsage {
                             prompt_tokens: 7,
                             completion_tokens: 3,

@@ -106,3 +106,36 @@ fn a_failed_deep_review_still_records_the_tokens_it_spent() {
         );
     }
 }
+
+/// A turn whose body the chat parser refuses was still billed (#875 review):
+/// `truncated_response` stops at `finish_reason=length`, so
+/// `parse_chat_response` fails before the agent sees an answer. Its `usage`
+/// (412 prompt, 87 completion) must still reach the log; before the fix the
+/// parse error returned ahead of `parse_usage` and the run logged zero.
+#[test]
+fn a_deep_turn_whose_answer_does_not_parse_still_records_its_tokens() {
+    for parallel in ["1", "4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = subjects(tmp.path());
+        let home = tempfile::tempdir().unwrap();
+        let (out, _sent) = support::with_cassette(home.path(), "truncated_response", |mut cmd| {
+            cmd.args(["review", "--json", "--skip-context7", "--deep"])
+                .args(["--parallel", parallel])
+                .args(&files)
+                .output()
+                .unwrap()
+        });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "--parallel {parallel}: a truncated deep answer fails the review: {stderr}"
+        );
+        let n = files.len() as i64;
+        assert_eq!(
+            logged_usage(home.path()),
+            (1, PROMPT * n, COMPLETION * n, 0),
+            "--parallel {parallel}: (flag_deep, tokens_in, tokens_out, tokens_cache_read)"
+        );
+    }
+}

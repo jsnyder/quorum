@@ -1466,8 +1466,11 @@ impl OpenAiClient {
         if let Some(e) = error_in_ok_body("API Error", status, &json) {
             return Err(e);
         }
+        // A body the parser refuses (truncated at `finish_reason=length`,
+        // no message) was still billed: the parse error travels inside the
+        // turn, beside its usage, so the agent counts it before failing.
         Ok(ChatTurn {
-            result: parse_chat_response(&json)?,
+            result: parse_chat_response(&json),
             usage: parse_usage(&json),
         })
     }
@@ -1651,10 +1654,13 @@ pub enum LlmTurnResult {
 }
 
 /// One tool-calling turn: what the model answered and what it cost (#870).
-/// `usage` is `None` when the provider reported none.
+/// `usage` is `None` when the provider reported none. `result` is an error
+/// when the provider answered (and billed) but the answer does not parse, so
+/// the usage survives the failure; a call that got no answer is the outer
+/// error of `chat_with_tools` instead.
 #[derive(Debug)]
 pub struct ChatTurn {
-    pub result: LlmTurnResult,
+    pub result: anyhow::Result<LlmTurnResult>,
     pub usage: Option<TokenUsage>,
 }
 
@@ -1663,7 +1669,7 @@ impl From<LlmTurnResult> for ChatTurn {
     /// A turn with no usage reported, for test fakes.
     fn from(result: LlmTurnResult) -> Self {
         Self {
-            result,
+            result: Ok(result),
             usage: None,
         }
     }
@@ -3875,6 +3881,42 @@ mod tests {
                  post_json, not at the call site"
             );
         }
+    }
+
+    /// #875 review: a tool-calling turn the provider answered and billed,
+    /// but whose answer does not parse (here truncated at the token cap),
+    /// still reports its usage; the parse error rides inside the turn.
+    #[tokio::test]
+    async fn chat_with_tools_keeps_usage_when_the_answer_does_not_parse() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "[{\"title\": \"cut"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 5}}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = build_test_client(&server.uri());
+        let turn = client
+            .chat_with_tools(
+                &[serde_json::json!({"role": "user", "content": "p"})],
+                &serde_json::json!([]),
+                "gpt-4o",
+            )
+            .await
+            .expect("the provider answered; only the answer is bad");
+        let err = turn.result.expect_err("a truncated answer does not parse");
+        assert!(err.to_string().contains("truncated"), "{err}");
+        let u = turn.usage.expect("the billed usage is kept");
+        assert_eq!(
+            (u.prompt_tokens, u.completion_tokens, u.cached_tokens),
+            (40, 9, 5)
+        );
     }
 
     #[tokio::test]
