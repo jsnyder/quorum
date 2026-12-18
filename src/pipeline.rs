@@ -390,6 +390,11 @@ pub struct PipelineConfig {
     /// read and verdicts are not written. Set by the CLI to
     /// `<state dir>/judge_cache.jsonl` (#716, #558).
     pub judge_cache_path: Option<std::path::PathBuf>,
+    /// PROTOTYPE context experiments (`QUORUM_EXP_DEPS`, `QUORUM_EXP_CALLERS`,
+    /// `QUORUM_EXP_TS_ARROWS`, `QUORUM_EXP_DUMP_CONTEXT`), read once by the
+    /// CLI where it builds this config. All off by default (and on every
+    /// other path: daemon, MCP, tests).
+    pub experiments: quorum::context_deps::ContextExperiments,
 }
 
 impl Default for PipelineConfig {
@@ -423,6 +428,7 @@ impl Default for PipelineConfig {
             framework_versions: None,
             user_rules_dir: None,
             judge_cache_path: None,
+            experiments: Default::default(),
         }
     }
 }
@@ -1032,6 +1038,16 @@ pub async fn review_file(
         );
     }
 
+    // PROTOTYPE debug: with no model call to carry the section, still build
+    // and dump it, so the context can be checked on an AST-only run.
+    if (llm.is_none() || pipeline_config.models.is_empty())
+        && pipeline_config.experiments.dump_dir.is_some()
+        && let Some(ref ast_ctx) = ast
+    {
+        let changed = hydration_ranges_changed(pipeline_config, &file_str);
+        let _ = experimental_repository_code(file_path, source, ast_ctx, pipeline_config, &changed);
+    }
+
     // Source 3: LLM review (if configured and models specified)
     if let Some(reviewer) = llm {
         if pipeline_config.models.is_empty() {
@@ -1508,6 +1524,13 @@ pub async fn build_file_context(
                     .map(|s| redact::redact_secrets(s))
                     .collect(),
                 qualified_names: ctx.qualified_names.clone(),
+                repository_code: experimental_repository_code(
+                    file_path,
+                    source,
+                    ast_ctx,
+                    pipeline_config,
+                    &hydration_ranges_changed(pipeline_config, &file_str),
+                ),
             })
         }
     } else {
@@ -1751,6 +1774,81 @@ pub async fn build_file_context(
         enrichment_metrics,
         context_telemetry,
     })
+}
+
+/// The changed lines the diff names for this file; empty without a diff.
+fn hydration_ranges_changed(cfg: &PipelineConfig, file_str: &str) -> Vec<(u32, u32)> {
+    let Some(diff_ranges) = cfg.diff_ranges.as_ref() else {
+        return Vec::new();
+    };
+    let resolver = ReviewPathResolver::for_diff(file_str);
+    diff_ranges
+        .iter()
+        .filter(|(path, _)| resolver.matches(path))
+        .flat_map(|(_, ranges)| ranges.clone())
+        .collect()
+}
+
+/// PROTOTYPE: `context_deps::gather` for one file, redacted (as the rest of
+/// the hydration is; `post_json` redacts again at the wire), and written to
+/// `QUORUM_EXP_DUMP_CONTEXT` when that is set. Empty with every toggle off.
+pub fn experimental_repository_code(
+    file_path: &Path,
+    source: &str,
+    ast: &AstContext<'_>,
+    cfg: &PipelineConfig,
+    changed: &[(u32, u32)],
+) -> Vec<quorum::context_deps::Excerpt> {
+    let exp = &cfg.experiments;
+    if !exp.builds_context() || cfg.mode.is_prose() {
+        return Vec::new();
+    }
+    let t0 = std::time::Instant::now();
+    let mut excerpts = quorum::context_deps::gather(
+        &quorum::context_deps::Request {
+            file_path,
+            source,
+            tree: ast.tree,
+            lang: ast.language,
+            changed,
+        },
+        exp,
+    );
+    for e in &mut excerpts {
+        e.text = redact::redact_secrets(&e.text);
+    }
+    let elapsed = t0.elapsed();
+    if let Some(dir) = &exp.dump_dir {
+        let rendered = review::render_repository_code(&excerpts);
+        let name: String = file_path
+            .to_string_lossy()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let meta = format!(
+            "<!-- file={} excerpts={} bytes={} approx_tokens={} ms={} -->\n",
+            file_path.display(),
+            excerpts.len(),
+            rendered.len(),
+            rendered.len() / 4,
+            elapsed.as_millis()
+        );
+        if let Err(e) = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(dir.join(format!("{name}.md")), meta + &rendered))
+        {
+            eprintln!(
+                "Note: QUORUM_EXP_DUMP_CONTEXT: cannot write to {}: {e}",
+                dir.display()
+            );
+        }
+    }
+    excerpts
 }
 
 /// Say on stderr, once per process (one run for the CLI), that library docs
@@ -2102,7 +2200,9 @@ pub fn change_view(
             // No changed line, no span to find.
             let spans = ast
                 .filter(|_| !changed.is_empty())
-                .map(|a| hydration::function_spans(a.tree, a.language))
+                .map(|a| {
+                    hydration::function_spans_with(a.tree, a.language, cfg.experiments.ts_arrows)
+                })
                 .unwrap_or_default();
             quorum::focus::diff_view(source, &changed, &spans, hunks.as_ref(), whole_cap)
         }

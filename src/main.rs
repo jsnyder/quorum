@@ -3827,6 +3827,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // feedback and the review store.
         user_rules_dir: Some(quorum::state_dir::user_rules_dir(&qhome)),
         judge_cache_path: Some(quorum::state_dir::judge_cache_path(&qhome)),
+        experiments: quorum::context_deps::ContextExperiments::from_env(),
         ..Default::default()
     };
 

@@ -21,6 +21,10 @@ pub struct HydrationContext {
     /// `callee_signatures` / `import_targets` which carry the
     /// richer LLM-facing context.
     pub qualified_names: Vec<String>,
+    /// PROTOTYPE (`QUORUM_EXP_DEPS` / `QUORUM_EXP_CALLERS`): code from
+    /// other places in the repository, `crate::context_deps::gather`.
+    /// Empty unless a toggle is on.
+    pub repository_code: Vec<crate::context_deps::Excerpt>,
 }
 
 /// Hydrate context for a set of changed line ranges within a single file.
@@ -614,9 +618,48 @@ fn collect_import_refs_in_range(
 /// in source order. Used by the diff-first focus view to expand a changed
 /// range to the function that contains it.
 pub fn function_spans(tree: &tree_sitter::Tree, lang: Language) -> Vec<(u32, u32)> {
+    function_spans_with(tree, lang, false)
+}
+
+/// [`function_spans`], and with `ts_arrows` (PROTOTYPE toggle
+/// `QUORUM_EXP_TS_ARROWS`, `context_deps::ContextExperiments`) TS/JS arrow
+/// functions and function expressions bound to a name count too: `const f =
+/// () => {}` (span from the declaration), `{ f: () => {} }`, `f = () => {}`
+/// as a class field, and `x.f = function () {}`. A callback passed as an
+/// argument is not bound to a name and does not count.
+pub fn function_spans_with(
+    tree: &tree_sitter::Tree,
+    lang: Language,
+    ts_arrows: bool,
+) -> Vec<(u32, u32)> {
     let kinds = function_def_kinds(lang);
+    let is_ts = matches!(lang, Language::TypeScript | Language::Tsx);
     crate::parser::preorder(tree.root_node())
-        .filter(|node| kinds.contains(&node.kind()))
+        .filter_map(|node| {
+            if kinds.contains(&node.kind()) {
+                return Some(node);
+            }
+            if !(ts_arrows
+                && is_ts
+                && matches!(node.kind(), "arrow_function" | "function_expression"))
+            {
+                return None;
+            }
+            let parent = node.parent()?;
+            match parent.kind() {
+                // `const f = () => ...`: from the `const`, so the name shows.
+                "variable_declarator" => Some(
+                    parent
+                        .parent()
+                        .filter(|d| {
+                            matches!(d.kind(), "lexical_declaration" | "variable_declaration")
+                        })
+                        .unwrap_or(parent),
+                ),
+                "pair" | "public_field_definition" | "assignment_expression" => Some(parent),
+                _ => None,
+            }
+        })
         .map(|node| {
             (
                 node.start_position().row as u32 + 1,
@@ -788,6 +831,27 @@ fn handle(req: Request) {
     /// Bash had no function kind, so a change inside a long shell function
     /// got 20 lines of context instead of the function. Found by CodeRabbit
     /// on #610.
+    #[test]
+    fn ts_arrow_spans_only_with_the_toggle() {
+        let source = "\
+const handler = async (x: number) => {
+  const doubled = [x].map((y) => y * 2);
+  return doubled;
+};
+const obj = {
+  run: function () {
+    return 1;
+  },
+};
+";
+        let tree = parse(source, Language::TypeScript).unwrap();
+        assert!(function_spans_with(&tree, Language::TypeScript, false).is_empty());
+        let spans = function_spans_with(&tree, Language::TypeScript, true);
+        // The const arrow from its declaration, the object method; not the
+        // `.map` callback.
+        assert_eq!(spans, vec![(1, 4), (6, 8)]);
+    }
+
     #[test]
     fn function_spans_cover_bash_functions() {
         let src = "#!/bin/bash\nset -e\n\ndeploy() {\n    echo one\n    echo two\n}\n\nfunction cleanup {\n    rm -f x\n}\n";

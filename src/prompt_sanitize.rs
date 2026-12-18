@@ -35,6 +35,8 @@ pub const SANDBOX_TAGS: &[&str] = &[
     // #815: the PR's title and description, in every call when the run
     // knows its PR.
     "pr_description",
+    // PROTOTYPE: other files' code (`context_deps`).
+    "repository_code",
 ];
 
 /// Replace each closing tag for a known sandbox tag with a defanged form
