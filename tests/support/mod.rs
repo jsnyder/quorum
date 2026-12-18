@@ -592,41 +592,43 @@ pub fn with_cassette_model_status<T>(
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
     let base = quorum(home);
-    // The request body is compact JSON (serde_json), so the model field is
-    // exactly this text.
+    // `post_json` sends the body with reqwest's `.json()`, which writes
+    // compact serde_json, so the model field is exactly this text. If the
+    // body were ever pretty-printed the marker would miss and the tests that
+    // use it go red (no call fails), not green.
     let marker = format!("\"model\":\"{model}\"");
-    let only = Some((marker.as_str(), model_status, model_cassette));
-    serve_cassettes(200, cassette, only, |env| {
+    let matching = Some((marker.as_str(), model_status, model_cassette));
+    serve_cassettes(200, cassette, matching, |env| {
         let mut cmd = base;
         cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
         f(cmd)
     })
 }
 
-/// The mock behind every cassette helper. `only`, when set, answers the
+/// The mock behind every cassette helper. `matching`, when set, answers the
 /// requests whose body contains its text (a judge prompt, one model) with
 /// its own status and body ahead of the catch-all.
 fn serve_cassettes<T>(
     status: u16,
     cassette: &str,
-    only: Option<(&str, u16, &str)>,
+    matching: Option<(&str, u16, &str)>,
     f: impl FnOnce(&[(&'static str, String)]) -> T,
 ) -> (T, Vec<serde_json::Value>) {
     use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let body = load_cassette(cassette);
-    let only = only.map(|(m, s, c)| (m.to_owned(), s, load_cassette(c)));
+    let matching = matching.map(|(m, s, c)| (m.to_owned(), s, load_cassette(c)));
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime for the cassette server");
     let server = rt.block_on(async {
         let server = MockServer::start().await;
-        if let Some((marker, only_status, only_body)) = only {
+        if let Some((marker, matched_status, matched_body)) = matching {
             // Priority 1 outranks the catch-all below (default priority 5).
             Mock::given(method("POST"))
                 .and(path("/chat/completions"))
                 .and(body_string_contains(marker))
-                .respond_with(ResponseTemplate::new(only_status).set_body_json(only_body))
+                .respond_with(ResponseTemplate::new(matched_status).set_body_json(matched_body))
                 .with_priority(1)
                 .mount(&server)
                 .await;

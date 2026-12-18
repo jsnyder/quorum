@@ -131,6 +131,64 @@ fn one_failed_ensemble_model_keeps_the_other_models_findings() {
     );
 }
 
+/// #809 on the parallel path (`--parallel` > 1 with more than one file), a
+/// second copy of the per-file loop: each file names only the refused model
+/// and keeps the other model's finding.
+#[test]
+fn one_failed_ensemble_model_keeps_the_rest_on_the_parallel_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = "fn parse(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n";
+    let a = tmp.path().join("a.rs");
+    let b = tmp.path().join("b.rs");
+    std::fs::write(&a, src).unwrap();
+    std::fs::write(&b, src).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_model_status(
+        home.path(),
+        "rust_unwrap_finding",
+        "m-two",
+        400,
+        "litellm_budget_exceeded",
+        |mut cmd| {
+            cmd.args([
+                "review",
+                "--json",
+                "--skip-context7",
+                "--ensemble",
+                "--model",
+                "m-one,m-two",
+                "--parallel",
+                "2",
+            ])
+            .arg(&a)
+            .arg(&b)
+            .output()
+            .unwrap()
+        },
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(sent.len(), 4, "one call per model per file:\n{stderr}");
+    assert_eq!(out.status.code(), Some(3), "{stderr}");
+    let failed = files_failed(&stdout);
+    assert_eq!(failed.len(), 2, "one entry per file: {failed:?}");
+    for name in ["a.rs", "b.rs"] {
+        assert!(
+            failed
+                .iter()
+                .any(|f| f.contains(name) && f.contains("m-two") && !f.contains("m-one")),
+            "{failed:?}"
+        );
+    }
+    assert_eq!(
+        stdout
+            .matches("unwrap() on a fallible parse can panic")
+            .count(),
+        2,
+        "m-one's finding must be kept for both files:\n{stdout}"
+    );
+}
+
 /// The summary line of a run whose every model call failed says so. It
 /// used to say "AST-only", which reads as a run configured without a model.
 fn assert_summary_says_all_calls_failed(stderr: &str) {
