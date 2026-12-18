@@ -3237,6 +3237,7 @@ mod skill_integration_tests {
             audit_writer: None,
             whole_diff: None,
             warmup: std::sync::Arc::default(),
+            candidates: false,
         };
         let files = vec![quorum::skill_executor::ReviewFile::whole(
             "test.rs".into(),
@@ -4012,6 +4013,18 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // Prototype (`QUORUM_STD_CANDIDATES=1`): the axes ask each call to
+    // enumerate candidates first. Read once per run, before any model call;
+    // a value other than 0 or 1 is exit 3.
+    let std_candidates =
+        match quorum::skill_executor::std_candidates_from_env(|k| std::env::var(k).ok()) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        };
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
@@ -4232,6 +4245,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             audit_writer: skill_audit_writer.clone(),
                             whole_diff: pipeline_cfg.whole_diff.clone(),
                             warmup: cache_warmup.clone(),
+                            candidates: std_candidates,
                         };
                         let mut axes_fc = if file_skills.is_empty() {
                             None
@@ -4633,6 +4647,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     audit_writer: skill_audit_writer.clone(),
                                     whole_diff: pipeline_cfg.whole_diff.clone(),
                                     warmup: cache_warmup.clone(),
+                                    candidates: std_candidates,
                                 };
                                 let mut axes_fc = if file_skills.is_empty() {
  None

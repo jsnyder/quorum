@@ -90,6 +90,46 @@ fn severity_ceiling_line(max_severity: &Severity) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Prototype: enumerate candidates first (`QUORUM_STD_CANDIDATES=1`)
+// ---------------------------------------------------------------------------
+
+/// The prototype switch for [`SkillExecutorConfig::candidates`].
+pub const ENV_STD_CANDIDATES: &str = "QUORUM_STD_CANDIDATES";
+
+/// Read [`ENV_STD_CANDIDATES`] through `lookup` (the environment in
+/// production, a closure in tests: tests never mutate the process
+/// environment). Unset, empty or `0` is off, `1` is on, anything else is an
+/// error naming the variable (fail fast: a typo must not quietly run the
+/// control arm).
+pub fn std_candidates_from_env(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match lookup(ENV_STD_CANDIDATES).as_deref().map(str::trim) {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!("{ENV_STD_CANDIDATES}={other:?}: expected 0 or 1")),
+    }
+}
+
+/// Under the prototype, the method each axis call is asked to follow before
+/// it decides findings: enumerate every suspect, every further instance of
+/// the same slip separately, then decide each one. The same call and the
+/// same output schema: the work is internal, because the parser takes the
+/// first balanced `[...]` in the answer and leading prose that contains a
+/// bracket (`v[0]`, `&[u8]`) would be taken for the findings array. Sits in
+/// the user message between the axis's instructions and the output schema,
+/// so the system message (the cached prefix) is unchanged.
+pub const CANDIDATES_INSTRUCTION: &str = "Before you decide any findings, work through these steps internally. \
+     Do not write them out: your response is still only the JSON array described below. \
+     1. List every suspected defect in the code under review (the changed lines, when a diff follows the code) \
+     that this axis asks about, as candidates. Include suspects you are unsure of: \
+     do not filter for confidence at this stage. \
+     2. For each suspect, search all of <code_to_review> for other instances of the same pattern or slip, \
+     and list each instance separately, as its own candidate; do not let one instance stand for the rest. \
+     3. Decide each candidate separately against the code: drop it when the code shows the defect \
+     does not happen (a guard, a type, a caller, or a misreading); keep it when you judge it real. \
+     Then report a finding for each candidate you kept. Each kept instance of a repeated slip is its own \
+     finding, with its own line_start and line_end.";
+
+// ---------------------------------------------------------------------------
 // BudgetExhausted
 // ---------------------------------------------------------------------------
 
@@ -167,6 +207,9 @@ pub struct SkillExecutorConfig {
     /// Shared by every `execute_matrix` call of one run, so the run's first
     /// cell goes alone (#847). A fresh one per call warms nothing.
     pub warmup: Arc<CacheWarmup>,
+    /// Prototype (`QUORUM_STD_CANDIDATES=1`): every cell carries
+    /// [`CANDIDATES_INSTRUCTION`]. Off, every request is what `main` sent.
+    pub candidates: bool,
 }
 
 /// Sends a run's first model call alone and holds every other until it has
@@ -333,6 +376,9 @@ pub struct CellSpec {
     /// This axis's Context7 docs (#843), rendered after its instructions in
     /// the user message, so the system message stays axis-independent.
     pub axis_docs: Option<String>,
+    /// Prototype: ask for [`CANDIDATES_INSTRUCTION`] (from
+    /// [`SkillExecutorConfig::candidates`]).
+    pub candidates: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -405,6 +451,7 @@ pub fn expand_matrix(
                     context: f.context.clone(),
                     whole_diff: config.whole_diff.clone(),
                     axis_docs: f.axis_docs.get(&skill.manifest.name).cloned(),
+                    candidates: config.candidates,
                 });
             }
         }
@@ -582,6 +629,13 @@ pub(crate) fn execute_cell(
         "{OUTPUT_SCHEMA}\n{}",
         severity_ceiling_line(&cell.skill.manifest.max_severity)
     );
+    // Prototype: the method goes between the axis's instructions (and docs)
+    // and the output schema it ends in.
+    let output_schema = if cell.candidates {
+        format!("{CANDIDATES_INSTRUCTION}\n{output_schema}")
+    } else {
+        output_schema
+    };
     let assembled = model_family::assemble_prompt(
         BASE_SYSTEM_PROMPT,
         &wrapped_skill,
@@ -981,6 +1035,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let r = execute_cell(&cell, &Failing, &BudgetTracker::new(1_000_000, 100));
         let detail = r
@@ -1032,6 +1087,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let reviewer = Truncating(AtomicU64::new(0));
         let budget = BudgetTracker::new(10, 0);
@@ -1093,6 +1149,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let run = |f: fn() -> anyhow::Error| {
             execute_cell(&cell, &Failing(f), &BudgetTracker::new(1_000_000, 100))
@@ -1490,6 +1547,7 @@ mod tests {
             audit_writer: None,
             whole_diff: None,
             warmup: Arc::default(),
+            candidates: false,
         }
     }
 
@@ -1533,6 +1591,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let reviewer = CapturingReviewer {
             prompts: Mutex::new(Vec::new()),
@@ -1689,6 +1748,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1711,6 +1771,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1732,6 +1793,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1762,6 +1824,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1790,6 +1853,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1833,6 +1897,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell(&cell, &reviewer, &budget);
@@ -1873,6 +1938,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(1, 0);
         // Use the one allowed call
@@ -1908,6 +1974,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1938,6 +2005,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -1970,6 +2038,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let (r, note) = run_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
         assert_eq!(r.actual_model, "gemini-2.5-pro");
@@ -2003,6 +2072,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2060,6 +2130,7 @@ mod tests {
                 context: None,
                 whole_diff: None,
                 axis_docs: None,
+                candidates: false,
             };
             let r = execute_cell_with_fallback(&cell, &reviewer, &BudgetTracker::new(0, 0));
             assert_eq!(r.failure_reason, Some(reason), "{kind:?}");
@@ -2105,6 +2176,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let (r, note) = run_with_fallback(&cell, &PrimaryRefused, &BudgetTracker::new(0, 0));
         assert_eq!(r.exit_status, ExitStatus::Ok);
@@ -2130,6 +2202,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(0, 0);
         let result = execute_cell_with_fallback(&cell, &reviewer, &budget);
@@ -2184,6 +2257,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let budget = BudgetTracker::new(1, 0);
         let _ = execute_cell(&cell, &reviewer, &budget);
@@ -2209,6 +2283,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2259,6 +2334,7 @@ mod tests {
             context: None,
             whole_diff: None,
             axis_docs: None,
+            candidates: false,
         };
         let result = CellResult {
             skill_name: "security".to_owned(),
@@ -2516,6 +2592,7 @@ mod tests {
                     context: None,
                     whole_diff: None,
                     axis_docs: None,
+                    candidates: false,
                 };
                 let reviewer = PairCapturingReviewer {
                     calls: Mutex::new(Vec::new()),
@@ -2668,5 +2745,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Prototype golden: every request the axes send, as `main` sent them
+    // -----------------------------------------------------------------------
+
+    /// Records every request it is given (model, system, user) and answers
+    /// with no findings.
+    struct RequestRecorder(Mutex<Vec<serde_json::Value>>);
+
+    impl LlmReviewer for RequestRecorder {
+        fn review(
+            &self,
+            prompt: &str,
+            model: &str,
+            system_prompt: &str,
+        ) -> anyhow::Result<LlmResponse> {
+            self.0.lock().unwrap().push(serde_json::json!({
+                "model": model,
+                "system": system_prompt,
+                "user": prompt,
+            }));
+            Ok(LlmResponse {
+                content: "[]".to_owned(),
+                usage: Some(TokenUsage::default()),
+            })
+        }
+    }
+
+    /// Every request a run of the built-in axes sends over a spread of
+    /// cells: a whole source file, a focused view with context, a whole
+    /// diff and one axis's docs, and a test file (which gets the
+    /// test-only axis), each under an OpenAI- and an Anthropic-family model.
+    fn golden_axis_requests(cfg: &SkillExecutorConfig) -> serde_json::Value {
+        let empty = tempfile::tempdir().unwrap();
+        let skills =
+            crate::skill_manifest::load_skills_without_beside_binary(empty.path()).unwrap();
+        let mut focused = ReviewFile::focused(
+            "src/lib.rs".to_owned(),
+            "f".repeat(64),
+            "10| fn a(x: u32) -> u32 {\n11|     x - 1\n12| }\n... lines 13-40 omitted ...\n"
+                .to_owned(),
+            FocusMeta {
+                line_range: (10, 40),
+                view: crate::skill_prompt_defense::ViewMeta {
+                    regions: 1,
+                    kind: crate::focus::ViewKind::Focused,
+                },
+            },
+            Some("<hydration_context>\n- fn b()\n</hydration_context>\n".to_owned()),
+            "fn a(x: u32) -> u32 {\n    x - 1\n}\n",
+        );
+        focused.axis_docs.insert(
+            "correctness".to_owned(),
+            "u32 subtraction panics".to_owned(),
+        );
+        let files = vec![
+            ReviewFile::whole(
+                "src/main.rs".to_owned(),
+                "a".repeat(64),
+                "fn main() {\n    let v: Vec<u8> = vec![];\n    println!(\"{}\", v[0]);\n}\n"
+                    .to_owned(),
+            ),
+            focused,
+            ReviewFile::whole(
+                "tests/cli.rs".to_owned(),
+                "b".repeat(64),
+                "#[test]\nfn t() {\n    assert!(true);\n}\n".to_owned(),
+            ),
+        ];
+        let reviewer = RequestRecorder(Mutex::new(Vec::new()));
+        let results = execute_matrix(&skills, &files, &reviewer, cfg);
+        assert!(results.iter().all(|r| r.exit_status == ExitStatus::Ok));
+        serde_json::Value::Array(reviewer.0.into_inner().unwrap())
+    }
+
+    fn golden_config() -> SkillExecutorConfig {
+        SkillExecutorConfig {
+            global_models: vec!["gpt-6.1-terra".to_owned(), "claude-opus-5".to_owned()],
+            max_tokens_per_review: 10_000_000,
+            max_calls_per_review: 1_000,
+            whole_diff: Some(Arc::from("<whole_diff>\n+ x - 1\n</whole_diff>")),
+            ..default_config()
+        }
+    }
+
+    /// Dumped by running `golden_axis_requests(&golden_config())` on `main`
+    /// (4d63707), before the prototype existed.
+    const GOLDEN: &str = include_str!("../tests/fixtures/std_candidates/control_requests.json");
+
+    /// With the prototype off, every axis request is what `main` sent, byte
+    /// for byte: model, system message and user message of all 32 cells.
+    #[test]
+    fn with_candidates_off_every_axis_request_is_what_main_sent() {
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        assert_eq!(golden.as_array().unwrap().len(), 32);
+        assert_eq!(golden_axis_requests(&golden_config()), golden);
+    }
+
+    /// With it on, every axis request carries the instruction once, right
+    /// before the output schema, and differs from `main`'s in nothing else:
+    /// the system message (the cached prefix) is untouched.
+    #[test]
+    fn with_candidates_on_every_axis_request_adds_the_instruction_and_nothing_else() {
+        let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
+        let cfg = SkillExecutorConfig {
+            candidates: true,
+            ..golden_config()
+        };
+        let ran = golden_axis_requests(&cfg);
+        let (ran, golden) = (ran.as_array().unwrap(), golden.as_array().unwrap());
+        assert_eq!(ran.len(), golden.len());
+        for (r, g) in ran.iter().zip(golden) {
+            assert_eq!(r["model"], g["model"]);
+            assert_eq!(r["system"], g["system"], "system message unchanged");
+            let g_user = g["user"].as_str().unwrap();
+            let at = g_user.find(OUTPUT_SCHEMA).expect("schema in user message");
+            let expected = format!(
+                "{}{CANDIDATES_INSTRUCTION}\n{}",
+                &g_user[..at],
+                &g_user[at..]
+            );
+            assert_eq!(r["user"].as_str().unwrap(), expected);
+            assert_eq!(expected.matches(CANDIDATES_INSTRUCTION).count(), 1);
+        }
+    }
+
+    #[test]
+    fn std_candidates_switch_reads_0_and_1_and_rejects_anything_else() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                assert_eq!(k, ENV_STD_CANDIDATES);
+                v.map(str::to_string)
+            }
+        };
+        assert_eq!(std_candidates_from_env(env(None)), Ok(false));
+        assert_eq!(std_candidates_from_env(env(Some(""))), Ok(false));
+        assert_eq!(std_candidates_from_env(env(Some("0"))), Ok(false));
+        assert_eq!(std_candidates_from_env(env(Some("1"))), Ok(true));
+        let err = std_candidates_from_env(env(Some("yes"))).unwrap_err();
+        assert!(
+            err.contains(ENV_STD_CANDIDATES) && err.contains("yes"),
+            "{err}"
+        );
     }
 }

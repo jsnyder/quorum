@@ -94,6 +94,8 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_RUBRIC_GATE",
     "QUORUM_TRACE",
     "QUORUM_ALLOWED_AGENTS",
+    // Prototype: the axes' candidates-first instruction.
+    "QUORUM_STD_CANDIDATES",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.
