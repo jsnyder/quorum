@@ -87,7 +87,7 @@ pub fn deep_candidates(
     single_pass: bool,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<bool, String> {
-    let from_env = match lookup(ENV_CANDIDATES).as_deref().map(str::trim) {
+    let from_env = match lookup(ENV_CANDIDATES).as_deref() {
         None | Some("" | "1") => true,
         Some("0") => false,
         Some(other) => {
@@ -2669,6 +2669,13 @@ mod tests {
             let err = deep_candidates(single_pass, env(Some("yes"))).unwrap_err();
             assert!(err.contains(ENV_CANDIDATES) && err.contains("yes"), "{err}");
         }
+        // Padded values are not 0 or 1 either (quorum on #884).
+        for padded in [" 1 ", "0 ", " "] {
+            assert!(
+                deep_candidates(false, env(Some(padded))).is_err(),
+                "{padded:?}"
+            );
+        }
     }
 
     fn candidates_config() -> AgentConfig {
@@ -3366,15 +3373,22 @@ mod tests {
                 &mut counts,
             )
             .map(|_| counts.other_file == 1)
-            .unwrap_or(false)
+        };
+        // The reviewed file owes a finding, so a verdict without one fails
+        // for exactly that reason (quorum on #884: any error used to pass).
+        let owes = |candidate: &str| {
+            other_file(candidate)
+                .unwrap_err()
+                .to_string()
+                .contains("in the file under review but has no finding")
         };
         // `alias.rs` under the root is its own file, though src/alias.rs
         // links to the reviewed one.
-        assert!(other_file("alias.rs"));
-        assert!(other_file("src/../b.rs"));
+        assert!(other_file("alias.rs").unwrap());
+        assert!(other_file("src/../b.rs").unwrap());
         // A link under the root to the reviewed file is the reviewed file.
-        assert!(!other_file("link.rs"));
-        assert!(!other_file("src/a.rs"));
+        assert!(owes("link.rs"));
+        assert!(owes("src/a.rs"));
     }
 
     /// Every leading label goes, then the verdict decides: none for
