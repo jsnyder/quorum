@@ -98,3 +98,30 @@ def test_each_recorded_finding_keeps_the_model_confidence():
               '{"line_start": 30, "line_end": 30, "title": "rule"}]}]')
     r = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
     assert [(f["title"], f["llm_confidence"]) for f in r["all"]] == [("confirmed", 0.9), ("rule", None)]
+
+
+def test_each_recorded_finding_keeps_its_description_and_verdict():
+    # Codex on #884: judging a hit needs the description, and a --deep run
+    # splits into confirmed and unconfirmed findings (the title label, or the
+    # verify turn's reasoning prefix).
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: race", "description": "d1",'
+              ' "reasoning": "unconfirmed: callers not seen", "llm_confidence": 0.5},'
+              '{"line_start": 12, "line_end": 12, "title": "panic", "description": "d2",'
+              ' "reasoning": "confirmed: line 12 unwraps", "llm_confidence": 0.9},'
+              '{"line_start": 30, "line_end": 30, "title": "rule", "description": "d3"}]}]')
+    r = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    assert [(f["description"], f["verdict"]) for f in r["all"]] == [
+        ("d1", "unconfirmed"), ("d2", "confirmed"), ("d3", None)]
+
+
+def test_summary_reports_completion_and_a_conservative_recall():
+    # Codex on #884: recall over completed cases alone flatters a run whose
+    # failures fell on hard cases, so the summary also counts an errored
+    # case's defects as misses.
+    ok = run_cases.result_from_run(CASE, WT, proc(1), "audit")
+    two = dict(CASE, id="o/r#2@def", defects=CASE["defects"] * 2)
+    bad = run_cases.result_from_run(two, WT, proc(3, stderr=FAILED_STDERR), "audit")
+    text = run_cases.summary("m", [ok, bad])
+    assert "1 of 2 case(s) completed (50%)" in text, text
+    assert "conservative recall 1/3 (errored cases' defects counted as misses)" in text, text

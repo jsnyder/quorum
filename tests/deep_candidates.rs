@@ -257,3 +257,50 @@ fn a_non_unicode_value_is_exit_3_before_any_call() {
     assert!(stderr.contains("QUORUM_DEEP_CANDIDATES"), "{stderr}");
     assert!(sent.is_empty(), "no model call: {sent:?}");
 }
+
+/// An unconfirmed finding carries the label in its title, so `--json` and
+/// `--compact` (and the human output and PR comments, which print the
+/// title) show it; its severity is kept and its confidence capped at 0.5.
+/// `deep_unconfirmed_candidates` is `deep_unwrap_candidates` with the
+/// verdict `unconfirmed` at 0.8 (synthetic, like it).
+#[test]
+fn an_unconfirmed_finding_is_labelled_in_every_output() {
+    let (out, _) = deep_review("deep_unconfirmed_candidates", &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(1..=2)), "{stderr}");
+    let files: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let llm: Vec<&serde_json::Value> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["findings"].as_array().into_iter().flatten())
+        .filter(|f| f["source"].get("llm").is_some())
+        .collect();
+    assert_eq!(llm.len(), 1, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(
+        llm[0]["title"],
+        "Unconfirmed: unwrap() on a fallible parse can panic"
+    );
+    assert_eq!(llm[0]["severity"], "high");
+    assert_eq!(llm[0]["llm_confidence"].as_f64(), Some(0.5));
+
+    // --compact without --json (--json would win).
+    let tmp = tempfile::tempdir().unwrap();
+    let file = subject(tmp.path());
+    let home = tempfile::tempdir().unwrap();
+    let (out, _) = support::with_cassette(home.path(), "deep_unconfirmed_candidates", |mut cmd| {
+        cmd.args(["review", "--compact", "--skip-context7", "--deep"])
+            .arg(&file)
+            .output()
+            .unwrap()
+    });
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.trim_start().starts_with('['),
+        "compact, not JSON: {stdout}"
+    );
+    assert!(
+        stdout.contains("Unconfirmed: unwrap() on a fallible parse can panic"),
+        "{stdout}"
+    );
+}

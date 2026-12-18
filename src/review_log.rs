@@ -2708,6 +2708,45 @@ mod tests {
         assert_eq!(result, Some("F1".to_string()));
     }
 
+    /// #882: an unconfirmed `--deep` finding's title starts with
+    /// "Unconfirmed: ". A verdict quoting the title as the PR comment shows
+    /// it (`feedback --pull`) or without the label (`feedback --finding`)
+    /// links to the same finding.
+    #[test]
+    fn resolve_finding_id_matches_an_unconfirmed_title_with_or_without_its_label() {
+        let dir = TempDir::new().unwrap();
+        let log = sqlite_review_log(&dir);
+        let mut record = sample_record();
+        record.finding_ids = vec!["F1".into(), "F2".into()];
+        let meta = vec![
+            FindingMeta {
+                id: "F1".into(),
+                title: "Unconfirmed: unwrap() on a fallible parse can panic".into(),
+                file_path: "src/auth.rs".into(),
+                rule_id: None,
+                ..Default::default()
+            },
+            FindingMeta {
+                id: "F2".into(),
+                title: "Token compared with == leaks timing".into(),
+                file_path: "src/auth.rs".into(),
+                rule_id: None,
+                ..Default::default()
+            },
+        ];
+        log.record_with_meta(&record, &meta).unwrap();
+        for query in [
+            "Unconfirmed: unwrap() on a fallible parse can panic",
+            "unwrap() on a fallible parse can panic",
+        ] {
+            assert_eq!(
+                log.resolve_finding_id("src/auth.rs", query).unwrap(),
+                Some("F1".to_string()),
+                "{query}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_finding_id_partial_match() {
         let dir = TempDir::new().unwrap();

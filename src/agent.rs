@@ -675,15 +675,15 @@ pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list a
      \"refuted\" (the code shows it does not: a guard, a type, a caller, or a misreading), \
      or \"unconfirmed\" (plausible, but the decisive code is not in view). \
      Give a one-line reason tied to specific code (file and line). \
-     Respond with only a JSON array, one object per candidate, in the order of your list: \
+     Respond with only a JSON array with exactly one verdict for every candidate, in the order of your list: \
      {\"candidate\": its 1-based position in your list, \"verdict\": \"confirmed\" | \"unconfirmed\" | \"refuted\", \
-     \"reason\": one line, \"finding\": a finding, or null when refuted}. \
+     \"reason\": one line, \"finding\": a finding, or null when refuted or when the candidate is in another file}. \
      A finding has: title, description, severity (critical/high/medium/low/info), category, \
      line_start, line_end (lines of the file under review; for a candidate without a line, the lines where the defect shows, or 1 when it is about the file as a whole), evidence (array of strings), \
      reasoning (start with \"confirmed:\" or \"unconfirmed:\" and the reason), \
      and confidence (a number from 0 to 1: 0.7 or more when confirmed, 0.5 or less when unconfirmed). \
      Rate severity by the impact if the defect is real. \
-     Only defects in the file under review get a finding.";
+     Only defects in the file under review get a finding, and every confirmed or unconfirmed one there must have one.";
 
 /// The highest `confidence` an unconfirmed candidate's finding keeps.
 const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
@@ -691,14 +691,40 @@ const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
 /// One candidate from the candidates turn. `mechanism` is required.
 /// `line` may be missing or null: a suspicion about the file as a whole
 /// (#882: four eval/real files failed when it was required). It is not
-/// read, so any JSON value is accepted.
+/// read, so any JSON value is accepted. `file` says whether the verify
+/// turn owes a finding for it ([`in_file_under_review`]); missing or not a
+/// string, it is taken as the file under review.
 #[derive(serde::Deserialize)]
 struct Candidate {
+    #[serde(default)]
+    file: Option<serde_json::Value>,
     #[allow(dead_code)]
     #[serde(default)]
     line: Option<serde_json::Value>,
     #[allow(dead_code)]
     mechanism: String,
+}
+
+/// Whether a candidate's `file` names the file under review: no file, or
+/// one path a component-wise suffix of the other (the model may write
+/// `src/a.rs` for `/repo/src/a.rs`, or the reverse). A bare `a.rs` matches
+/// any `a.rs`, which errs toward owing a finding.
+fn in_file_under_review(candidate_file: Option<&str>, file_path: &str) -> bool {
+    let Some(file) = candidate_file.map(str::trim).filter(|f| !f.is_empty()) else {
+        return true;
+    };
+    let parts = |p: &str| -> Vec<String> {
+        std::path::Path::new(p.strip_prefix("./").unwrap_or(p))
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect()
+    };
+    let (a, b) = (parts(file), parts(file_path));
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !short.is_empty() && long.ends_with(&short)
 }
 
 /// One verdict from the verify turn.
@@ -720,8 +746,9 @@ struct CandidateCounts {
     confirmed: usize,
     unconfirmed: usize,
     refuted: usize,
-    /// Confirmed or unconfirmed verdicts that came without a finding.
-    without_finding: usize,
+    /// Confirmed or unconfirmed verdicts on candidates in other files that
+    /// came without a finding (allowed: only the file under review gets one).
+    other_file: usize,
 }
 
 /// The JSON value in a model answer: the whole text, else inside a
@@ -765,66 +792,79 @@ fn json_list(value: serde_json::Value, key: &str) -> Option<Vec<serde_json::Valu
 
 /// The candidates turn's answer: how many candidates it lists. An answer
 /// that is not a list of candidates is an error (fail fast).
-fn parse_candidates(text: &str) -> anyhow::Result<usize> {
+fn parse_candidates(text: &str) -> anyhow::Result<Vec<Option<String>>> {
     let items = extract_json(text)
         .and_then(|v| json_list(v, "candidates"))
         .ok_or_else(|| {
             anyhow::anyhow!("agent: candidates turn did not answer with a JSON array")
         })?;
-    for (i, item) in items.iter().enumerate() {
-        serde_json::from_value::<Candidate>(item.clone())
-            .map_err(|e| anyhow::anyhow!("agent: candidates turn: candidate {}: {e}", i + 1))?;
-    }
-    Ok(items.len())
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let c: Candidate = serde_json::from_value(item)
+                .map_err(|e| anyhow::anyhow!("agent: candidates turn: candidate {}: {e}", i + 1))?;
+            Ok(c.file.and_then(|f| f.as_str().map(str::to_string)))
+        })
+        .collect()
 }
 
+/// The prefix an unconfirmed finding's title carries, so every output
+/// (human, JSON, PR comments) shows it was not confirmed (#882; severity
+/// is kept).
+const UNCONFIRMED_TITLE_PREFIX: &str = "Unconfirmed: ";
+
 /// The verify turn's answer: the findings of confirmed and unconfirmed
-/// candidates (refuted ones dropped, whatever they carry), unconfirmed
-/// confidence capped at [`UNCONFIRMED_CONFIDENCE_CAP`]. An answer that is
-/// not a list of verdicts, a verdict outside the three, or a `candidate`
-/// index out of range or repeated, is an error.
+/// candidates (refuted ones dropped, whatever they carry); an unconfirmed
+/// finding's title gets [`UNCONFIRMED_TITLE_PREFIX`] and its confidence is
+/// capped at [`UNCONFIRMED_CONFIDENCE_CAP`].
+///
+/// Every candidate gets exactly one verdict (fail fast, #882): either every
+/// verdict carries a `candidate` index, 1..=N each once, or none does and
+/// there are exactly N, taken in order. A confirmed or unconfirmed verdict
+/// on a candidate in the file under review must carry a finding; one in
+/// another file may have none. Anything else, a verdict outside the three,
+/// or an answer that is not a list of verdicts, is an error that fails the
+/// file. `candidate_files` is each candidate's `file`, in list order.
 fn parse_verdicts(
     text: &str,
     model: &str,
+    candidate_files: &[Option<String>],
+    file_path: &str,
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
+    let n = candidate_files.len();
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
         .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
+    if items.len() != n {
+        anyhow::bail!(
+            "agent: verify turn: {} verdicts for {n} candidates; every candidate needs exactly one",
+            items.len()
+        );
+    }
     let indexed = items
         .iter()
         .filter(|v| v.get("candidate").is_some_and(|c| !c.is_null()))
         .count();
-    if indexed != 0 && indexed != items.len() {
+    if indexed != 0 && indexed != n {
         anyhow::bail!("agent: verify turn: some verdicts have a candidate index and some do not");
-    }
-    // Without indices the verdicts are taken by position: more of them than
-    // candidates would hide a skipped one from the "without a verdict" count.
-    if indexed == 0 && items.len() > counts.candidates {
-        anyhow::bail!(
-            "agent: verify turn: {} verdicts for {} candidates",
-            items.len(),
-            counts.candidates
-        );
     }
     let mut kept: Vec<serde_json::Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, item) in items.into_iter().enumerate() {
         let v: Verdict = serde_json::from_value(item)
             .map_err(|e| anyhow::anyhow!("agent: verify turn: verdict {}: {e}", i + 1))?;
-        // A repeated index could stand in for a skipped candidate and hide
-        // it from the "without a verdict" count, so it fails the turn.
-        if let Some(c) = v.candidate {
-            if c == 0 || c > counts.candidates {
-                anyhow::bail!(
-                    "agent: verify turn: verdict {}: candidate {c} is not in the list of {}",
-                    i + 1,
-                    counts.candidates
-                );
-            }
-            if !seen.insert(c) {
-                anyhow::bail!("agent: verify turn: verdict {}: candidate {c} twice", i + 1);
-            }
+        let c = v.candidate.unwrap_or(i + 1);
+        if c == 0 || c > n {
+            anyhow::bail!(
+                "agent: verify turn: verdict {}: candidate {c} is not in the list of {n}",
+                i + 1
+            );
+        }
+        // With N verdicts and no index repeated, every candidate has one.
+        if !seen.insert(c) {
+            anyhow::bail!("agent: verify turn: verdict {}: candidate {c} twice", i + 1);
         }
         let unconfirmed = match v.verdict.trim().to_ascii_lowercase().as_str() {
             "confirmed" => {
@@ -855,10 +895,39 @@ fn parse_verdicts(
                             c.min(UNCONFIRMED_CONFIDENCE_CAP)
                         });
                     f["confidence"] = serde_json::json!(capped);
+                    if let Some(title) = f.get("title").and_then(serde_json::Value::as_str) {
+                        let marked =
+                            title
+                                .get(..UNCONFIRMED_TITLE_PREFIX.len())
+                                .is_some_and(|head| {
+                                    head.eq_ignore_ascii_case(UNCONFIRMED_TITLE_PREFIX)
+                                });
+                        if !marked {
+                            f["title"] =
+                                serde_json::json!(format!("{UNCONFIRMED_TITLE_PREFIX}{title}"));
+                        }
+                    }
                 }
                 kept.push(f);
             }
-            _ => counts.without_finding += 1,
+            None | Some(serde_json::Value::Null)
+                if !in_file_under_review(candidate_files[c - 1].as_deref(), file_path) =>
+            {
+                counts.other_file += 1;
+            }
+            None | Some(serde_json::Value::Null) => anyhow::bail!(
+                "agent: verify turn: verdict {}: candidate {c} is {} in the file under review but has no finding",
+                i + 1,
+                if unconfirmed {
+                    "unconfirmed"
+                } else {
+                    "confirmed"
+                }
+            ),
+            Some(_) => anyhow::bail!(
+                "agent: verify turn: verdict {}: candidate {c}: finding is not an object",
+                i + 1
+            ),
         }
     }
     crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)
@@ -882,18 +951,11 @@ fn candidates_line(
                 "candidates {}; confirmed {}, unconfirmed {}, refuted {}",
                 counts.candidates, counts.confirmed, counts.unconfirmed, counts.refuted
             );
-            if counts.without_finding > 0 {
+            if counts.other_file > 0 {
                 o.push_str(&format!(
-                    "; {} kept without a finding",
-                    counts.without_finding
+                    "; {} in other files without a finding",
+                    counts.other_file
                 ));
-            }
-            // A verify answer may skip candidates; their suspicions are
-            // dropped, so say how many rather than let them vanish.
-            let judged = counts.confirmed + counts.unconfirmed + counts.refuted;
-            let unjudged = counts.candidates.saturating_sub(judged);
-            if unjudged > 0 {
-                o.push_str(&format!("; {unjudged} without a verdict"));
             }
             o
         }
@@ -958,7 +1020,8 @@ fn candidates_then_verify(
             "content": format!("{lead} {CANDIDATES_PROMPT}")
         }));
         let listed = text_turn(reviewer, messages, model, usage, stage)?;
-        counts.candidates = parse_candidates(&listed)?;
+        let candidate_files = parse_candidates(&listed)?;
+        counts.candidates = candidate_files.len();
         if counts.candidates == 0 {
             return Ok(Vec::new());
         }
@@ -966,7 +1029,7 @@ fn candidates_then_verify(
         messages.push(serde_json::json!({"role": "assistant", "content": listed}));
         messages.push(serde_json::json!({"role": "user", "content": VERIFY_PROMPT}));
         let judged = text_turn(reviewer, messages, model, usage, stage)?;
-        parse_verdicts(&judged, model, &mut counts)
+        parse_verdicts(&judged, model, &candidate_files, file_path, &mut counts)
     })();
     eprintln!(
         "{}",
@@ -2687,7 +2750,7 @@ mod tests {
             got,
             vec![
                 ("kept-confirmed", Some(0.9)),
-                ("kept-unconfirmed", Some(0.5))
+                ("Unconfirmed: kept-unconfirmed", Some(0.5))
             ]
         );
     }
@@ -2770,7 +2833,8 @@ mod tests {
                 r#"[{"file":"a.py","mechanism":"no lock around the cache"},
                     {"file":"a.py","line":null,"mechanism":"m"}]"#
             )
-            .unwrap(),
+            .unwrap()
+            .len(),
             2
         );
         let err = parse_candidates(r#"[{"file":"a.py"}]"#).unwrap_err();
@@ -2816,7 +2880,7 @@ mod tests {
             .into_iter()
             .map(|f| f.title)
             .collect();
-        assert_eq!(titles, vec!["whole-file".to_string()]);
+        assert_eq!(titles, vec!["Unconfirmed: whole-file".to_string()]);
         let requests = reviewer.requests();
         let candidates_prompt = last_message(&requests[1])["content"].as_str().unwrap();
         assert!(
@@ -2828,51 +2892,191 @@ mod tests {
             verify_prompt.contains("a candidate without a line"),
             "{verify_prompt}"
         );
+        assert!(
+            verify_prompt.contains("exactly one verdict for every candidate")
+                && verify_prompt
+                    .contains("or null when refuted or when the candidate is in another file"),
+            "{verify_prompt}"
+        );
     }
 
     #[test]
     fn a_candidate_without_a_mechanism_fails_the_candidates_turn() {
         let err = parse_candidates(r#"[{"file":"a.py","line":3}]"#).unwrap_err();
         assert!(err.to_string().contains("candidate 1"), "{err}");
-        assert_eq!(parse_candidates(r#"{"candidates": []}"#).unwrap(), 0);
+        assert!(
+            parse_candidates(r#"{"candidates": []}"#)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             parse_candidates(&format!("```json\n{THREE_CANDIDATES}\n```")).unwrap(),
-            3
+            vec![Some("a.py".to_string()); 3]
         );
     }
 
-    /// Two verdicts for one candidate would hide a skipped one from the
-    /// "without a verdict" count (CodeRabbit on #884), so a repeated or
-    /// out-of-range `candidate` fails the verify turn. Without indices the
-    /// verdicts are taken by position, so a mix of the two, or more verdicts
-    /// than candidates, fails it too (quorum on #884).
-    #[test]
-    fn a_repeated_or_out_of_range_candidate_index_fails_the_verify_turn() {
-        let verdicts = |json: &str| {
-            let mut counts = CandidateCounts {
-                candidates: 2,
-                ..CandidateCounts::default()
-            };
-            parse_verdicts(json, "m", &mut counts).map(|_| counts)
+    /// The verify answer for two candidates in `a.rs` (or, for `other`,
+    /// the first in `b.rs`), reviewing `src/a.rs`.
+    fn verdicts_for(json: &str, other: bool) -> anyhow::Result<(Vec<Finding>, CandidateCounts)> {
+        let files = if other {
+            vec![Some("b.rs".to_string()), Some("a.rs".to_string())]
+        } else {
+            vec![Some("a.rs".to_string()); 2]
         };
-        let err = verdicts(
-            r#"[{"candidate":1,"verdict":"refuted"},{"candidate":1,"verdict":"refuted"}]"#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("candidate 1 twice"), "{err}");
-        let err = verdicts(r#"[{"candidate":3,"verdict":"refuted"}]"#).unwrap_err();
-        assert!(err.to_string().contains("candidate 3"), "{err}");
-        let err = verdicts(r#"[{"candidate":0,"verdict":"refuted"}]"#).unwrap_err();
-        assert!(err.to_string().contains("candidate 0"), "{err}");
-        let err =
-            verdicts(r#"[{"candidate":2,"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap_err();
-        assert!(err.to_string().contains("some verdicts"), "{err}");
-        let err =
-            verdicts(r#"[{"verdict":"refuted"},{"verdict":"refuted"},{"verdict":"refuted"}]"#)
-                .unwrap_err();
-        assert!(err.to_string().contains("3 verdicts for 2"), "{err}");
-        let ok = verdicts(r#"[{"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap();
+        let mut counts = CandidateCounts {
+            candidates: 2,
+            ..CandidateCounts::default()
+        };
+        parse_verdicts(json, "m", &files, "/repo/src/a.rs", &mut counts).map(|f| (f, counts))
+    }
+
+    /// Every candidate gets exactly one verdict, or the verify turn fails the
+    /// file (#882, Codex on #884): an answer that skips candidates used to
+    /// succeed with fewer findings and nothing but a count on stderr.
+    #[test]
+    fn every_candidate_needs_exactly_one_verdict() {
+        let err = |json: &str| verdicts_for(json, false).unwrap_err().to_string();
+        assert_eq!(
+            err("[]"),
+            "agent: verify turn: 0 verdicts for 2 candidates; every candidate needs exactly one"
+        );
+        assert!(
+            err(r#"[{"candidate":1,"verdict":"refuted"}]"#).contains("1 verdicts for 2 candidates"),
+        );
+        assert!(
+            err(r#"[{"verdict":"refuted"},{"verdict":"refuted"},{"verdict":"refuted"}]"#)
+                .contains("3 verdicts for 2 candidates")
+        );
+        assert_eq!(
+            err(r#"[{"candidate":1,"verdict":"refuted"},{"candidate":1,"verdict":"refuted"}]"#),
+            "agent: verify turn: verdict 2: candidate 1 twice"
+        );
+        assert_eq!(
+            err(r#"[{"candidate":1,"verdict":"refuted"},{"candidate":3,"verdict":"refuted"}]"#),
+            "agent: verify turn: verdict 2: candidate 3 is not in the list of 2"
+        );
+        assert!(
+            err(r#"[{"candidate":0,"verdict":"refuted"},{"candidate":1,"verdict":"refuted"}]"#)
+                .contains("candidate 0 is not in the list")
+        );
+        assert_eq!(
+            err(r#"[{"candidate":2,"verdict":"refuted"},{"verdict":"refuted"}]"#),
+            "agent: verify turn: some verdicts have a candidate index and some do not"
+        );
+        let (_, ok) =
+            verdicts_for(r#"[{"verdict":"refuted"},{"verdict":"refuted"}]"#, false).unwrap();
         assert_eq!(ok.refuted, 2);
+        let (_, ok) = verdicts_for(
+            r#"[{"candidate":2,"verdict":"refuted"},{"candidate":1,"verdict":"refuted"}]"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ok.refuted, 2);
+    }
+
+    /// A kept verdict on a candidate in the file under review must carry a
+    /// finding; one in another file may not (only the file under review gets
+    /// findings), and is counted for the stderr line.
+    #[test]
+    fn a_kept_verdict_in_the_file_under_review_needs_a_finding() {
+        let err = verdicts_for(
+            r#"[{"candidate":1,"verdict":"confirmed"},{"candidate":2,"verdict":"refuted"}]"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "agent: verify turn: verdict 1: candidate 1 is confirmed in the file under review but has no finding"
+        );
+        let err = verdicts_for(
+            r#"[{"verdict":"refuted"},{"verdict":"unconfirmed","finding":null}]"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("candidate 2 is unconfirmed in the file under review"),
+            "{err}"
+        );
+        let err = verdicts_for(
+            r#"[{"verdict":"confirmed","finding":"line 2"},{"verdict":"refuted"}]"#,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("finding is not an object"), "{err}");
+        // Candidate 1 is in b.rs: no finding is fine, and counted.
+        let (findings, counts) = verdicts_for(
+            r#"[{"candidate":1,"verdict":"confirmed"},{"candidate":2,"verdict":"refuted"}]"#,
+            true,
+        )
+        .unwrap();
+        assert!(findings.is_empty());
+        assert_eq!((counts.confirmed, counts.other_file), (1, 1));
+    }
+
+    #[test]
+    fn a_candidate_file_matches_the_file_under_review_by_path_suffix() {
+        for same in [
+            None,
+            Some(""),
+            Some("a.rs"),
+            Some("src/a.rs"),
+            Some("./src/a.rs"),
+            Some("/repo/src/a.rs"),
+        ] {
+            assert!(in_file_under_review(same, "/repo/src/a.rs"), "{same:?}");
+        }
+        for other in ["b.rs", "lib/a.rs", "src/a.rs.bak"] {
+            assert!(
+                !in_file_under_review(Some(other), "/repo/src/a.rs"),
+                "{other}"
+            );
+        }
+        assert!(in_file_under_review(Some("/repo/src/a.rs"), "src/a.rs"));
+    }
+
+    /// An unconfirmed finding is labelled in its title, which every output
+    /// shows; its severity is kept (maintainer decision on #884). A title
+    /// the model already marked is not marked twice.
+    #[test]
+    fn an_unconfirmed_finding_is_labelled_in_its_title() {
+        let f = |title: &str, verdict: &str| {
+            format!(
+                r#"{{"verdict":"{verdict}","finding":{{"title":"{title}","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}}}}"#
+            )
+        };
+        let (findings, _) = verdicts_for(
+            &format!(
+                "[{},{}]",
+                f("Race on cache", "unconfirmed"),
+                f("Panics", "confirmed")
+            ),
+            false,
+        )
+        .unwrap();
+        let got: Vec<(&str, crate::finding::Severity)> = findings
+            .iter()
+            .map(|f| (f.title.as_str(), f.severity.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Unconfirmed: Race on cache", crate::finding::Severity::High),
+                ("Panics", crate::finding::Severity::High)
+            ]
+        );
+        let (findings, _) = verdicts_for(
+            &format!(
+                "[{},{}]",
+                f("unconfirmed: Race on cache", "unconfirmed"),
+                f("x", "unconfirmed")
+            ),
+            false,
+        )
+        .unwrap();
+        assert_eq!(findings[0].title, "unconfirmed: Race on cache");
     }
 
     #[test]
@@ -2881,8 +3085,14 @@ mod tests {
             candidates: 1,
             ..CandidateCounts::default()
         };
-        let err = parse_verdicts(r#"[{"candidate":1,"verdict":"likely"}]"#, "m", &mut counts)
-            .unwrap_err();
+        let err = parse_verdicts(
+            r#"[{"candidate":1,"verdict":"likely"}]"#,
+            "m",
+            &[None],
+            "a.rs",
+            &mut counts,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("likely"), "{err}");
     }
 
@@ -2951,7 +3161,7 @@ mod tests {
             confirmed: 2,
             unconfirmed: 1,
             refuted: 2,
-            without_finding: 0,
+            other_file: 0,
         };
         assert_eq!(
             candidates_line("a.rs", &counts, None, &reads),
@@ -2962,19 +3172,19 @@ mod tests {
             candidates_line("a.rs", &counts, Some("verify"), &[]),
             "Deep candidates: a.rs: failed at the verify turn; reads 0: none"
         );
-        // A verify answer that skips candidates says how many it skipped
-        // (review of #882: they used to vanish without a word).
-        let short = CandidateCounts {
-            candidates: 5,
+        // Kept verdicts on candidates in other files have no finding to
+        // show, so the line counts them.
+        let other = CandidateCounts {
+            candidates: 2,
             confirmed: 1,
             unconfirmed: 0,
             refuted: 1,
-            without_finding: 1,
+            other_file: 1,
         };
         assert_eq!(
-            candidates_line("a.rs", &short, None, &[]),
-            "Deep candidates: a.rs: candidates 5; confirmed 1, unconfirmed 0, refuted 1; \
-             1 kept without a finding; 3 without a verdict; reads 0: none"
+            candidates_line("a.rs", &other, None, &[]),
+            "Deep candidates: a.rs: candidates 2; confirmed 1, unconfirmed 0, refuted 1; \
+             1 in other files without a finding; reads 0: none"
         );
     }
 }

@@ -3142,6 +3142,25 @@ mod integration_tests {
         );
     }
 
+    /// #882: an unconfirmed `--deep` finding's label is part of its title,
+    /// so the inline comment shows it and `feedback --pull` reads the same
+    /// title (label included) back, which the review log then matches.
+    #[test]
+    fn an_unconfirmed_title_round_trips_through_the_inline_comment() {
+        let mut f = finding_spanning(7, 7);
+        f.title = "Unconfirmed: unwrap() on a fallible parse can panic".into();
+        let rendered = render_inline_comment(&f, "0.38.0");
+        assert!(
+            rendered.contains("Unconfirmed: unwrap() on a fallible parse can panic"),
+            "{rendered}"
+        );
+        let parsed = crate::feedback_pull::parse_inline(&rendered).expect("ours");
+        assert_eq!(
+            parsed.title,
+            "Unconfirmed: unwrap() on a fallible parse can panic"
+        );
+    }
+
     #[test]
     fn parse_inline_fingerprint_rejects_malformed_markers() {
         assert_eq!(
