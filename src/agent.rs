@@ -880,14 +880,23 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
                         .into_iter()
                         .for_each(|v| texts(v, &mut said));
                     o.iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "file" | "line" | "mechanism"))
+                        // A label is not a description: alone, it would
+                        // be a built finding's whole title.
+                        .filter(|(k, _)| {
+                            !matches!(
+                                k.as_str(),
+                                "file" | "line" | "mechanism" | "severity" | "category"
+                            )
+                        })
                         .for_each(|(_, v)| texts(v, &mut said));
                     (
                         o.get("file").and_then(|f| f.as_str()).map(str::to_string),
                         // A line no file has is no line, not a failed file.
-                        o.get("line")
-                            .and_then(serde_json::Value::as_u64)
-                            .and_then(|l| u32::try_from(l).ok()),
+                        o.get("line").and_then(|l| match l {
+                            // "7" is line 7 too.
+                            serde_json::Value::String(s) => s.trim().parse().ok(),
+                            l => l.as_u64().and_then(|l| u32::try_from(l).ok()),
+                        }),
                     )
                 }
                 // A bare string is the suspicion itself.
@@ -985,7 +994,8 @@ fn parse_verdicts(
                 i + 1
             ),
         };
-        let candidate_file = candidates[c - 1].file.as_deref();
+        let candidate = &candidates[c - 1];
+        let candidate_file = candidate.file.as_deref();
         // Lexically, or on disk: the reviewed path or the candidate may be
         // a symlink, or the candidate an absolute path.
         if !is_reviewed_file(candidate_file, file_path, canonical.as_deref(), tool_root) {
@@ -994,12 +1004,12 @@ fn parse_verdicts(
             counts.other_file += 1;
             continue;
         }
-        let verdict_finding = match (v.finding, &candidates[c - 1].text) {
+        let verdict_finding = match (v.finding, &candidate.text) {
             // A kept verdict without a finding does not cost the file its
             // other findings (#893): the candidate says where and what.
             (None | Some(serde_json::Value::Null), Some(text)) => {
                 counts.built += 1;
-                let line = candidates[c - 1].line.unwrap_or(1);
+                let line = candidate.line.unwrap_or(1);
                 // ponytail: the candidate has no severity or category, so
                 // medium (what an unknown severity maps to) and
                 // "correctness" (candidates are suspected defects). The
@@ -3100,7 +3110,7 @@ mod tests {
         let got = parse_candidates(
             r#"[{"file":"a.py","line":3,"evidence":"x.unwrap() on line 3"},
                 {"file":"a.py","line":4,"mechanism":"  ","description":"races on the cache"},
-                {"file":"b.py","line":5},
+                {"file":"b.py","line":5,"severity":"high","category":"security"},
                 {"file":"a.py","mechanism":"","evidence":["",""]},
                 "a bare suspicion as a string"]"#,
         )
@@ -3227,7 +3237,7 @@ mod tests {
     #[test]
     fn a_kept_verdict_without_a_finding_is_built_from_the_candidate() {
         let candidates = parse_candidates(
-            r#"[{"file":"a.rs","line":7,"evidence":"line 7 has no guard","mechanism":"unwrap() panics on bad input"},
+            r#"[{"file":"a.rs","line":"7","evidence":"line 7 has no guard","mechanism":"unwrap() panics on bad input","severity":"high"},
                 {"file":"a.rs","evidence":"callers not read"},
                 {"file":"a.rs","line":9,"mechanism":"fine"}]"#,
         )
