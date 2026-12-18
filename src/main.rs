@@ -4140,6 +4140,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // ponytail: prototype gates (proto/deep-verify-lookups), read once per run.
+    let deep_proto = agent::DeepProto::from_lookup(|k| {
+        std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
+    });
 
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
@@ -4196,6 +4200,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
+                    proto: deep_proto,
                     project_notes: repo_scopes.with_notes(file_path, None),
                     ..agent::AgentConfig::default()
                 };
@@ -4633,6 +4638,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
+                    proto: deep_proto,
                         project_notes: repo_scopes.with_notes(&file_path, None),
                         ..agent::AgentConfig::default()
                     };

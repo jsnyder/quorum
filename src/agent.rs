@@ -64,6 +64,34 @@ pub struct AgentConfig {
     /// before the prompt that names the file, so files of one repository
     /// still share a cacheable prefix.
     pub project_notes: Option<String>,
+    /// ponytail: throwaway prototype gates (proto/deep-verify-lookups).
+    pub proto: DeepProto,
+}
+
+/// ponytail: prototype gates for the end of a `--deep` loop, each on only
+/// when its variable is exactly `1`. Any other value is off, silently: a
+/// throwaway branch, so no fail-fast validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeepProto {
+    /// `QUORUM_DEEP_VERIFY_LOOKUPS=1`: a settling phase with tools between
+    /// the candidates and verify turns.
+    pub verify_lookups: bool,
+    /// `QUORUM_DEEP_VERIFY_IMPACT=1`: verdicts carry `impact`; `none`
+    /// demotes the finding.
+    pub verify_impact: bool,
+}
+
+pub const ENV_VERIFY_LOOKUPS: &str = "QUORUM_DEEP_VERIFY_LOOKUPS";
+pub const ENV_VERIFY_IMPACT: &str = "QUORUM_DEEP_VERIFY_IMPACT";
+
+impl DeepProto {
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let on = |k: &str| lookup(k).as_deref() == Some("1");
+        Self {
+            verify_lookups: on(ENV_VERIFY_LOOKUPS),
+            verify_impact: on(ENV_VERIFY_IMPACT),
+        }
+    }
 }
 
 impl Default for AgentConfig {
@@ -76,6 +104,7 @@ impl Default for AgentConfig {
             whole_diff: None,
             candidates: false,
             project_notes: None,
+            proto: DeepProto::default(),
         }
     }
 }
@@ -396,6 +425,92 @@ impl AgentState {
     }
 }
 
+// ponytail: always-on stderr trace for the prototype branch; no gate, no
+// tests. It shows tool arguments (model-chosen repository text), which main
+// deliberately keeps off stderr (#884), so this must not be merged as is.
+// `phase` is "" for the investigation and "phase settle " for the settling
+// phase's calls.
+fn trace_call(
+    file_path: &str,
+    phase: &str,
+    round: usize,
+    tc: &crate::llm_client::ToolCall,
+    result: Option<&str>,
+) {
+    let args: serde_json::Value =
+        serde_json::from_str(&tc.arguments).unwrap_or(serde_json::Value::Null);
+    let s = |k: &str| args[k].as_str().unwrap_or("").to_string();
+    let summary = match tc.name.as_str() {
+        "read_file" => {
+            let n = |k: &str| args[k].as_u64().map_or("-".to_string(), |v| v.to_string());
+            match (args["start_line"].is_null(), args["end_line"].is_null()) {
+                (true, true) => s("path"),
+                _ => format!("{}:{}..{}", s("path"), n("start_line"), n("end_line")),
+            }
+        }
+        "grep" => format!("{:?} in {}", s("pattern"), {
+            let g = s("path_glob");
+            if g.is_empty() { "*".to_string() } else { g }
+        }),
+        "list_files" => {
+            let (dir, glob) = (s("path"), s("pattern"));
+            let dir = if dir.is_empty() { ".".to_string() } else { dir };
+            if glob.is_empty() {
+                dir
+            } else {
+                format!("{dir} ({glob})")
+            }
+        }
+        _ => "?".to_string(),
+    };
+    let summary = crate::redact::for_log(&summary, 200);
+    let outcome = match result {
+        None => "not run, error: tool call limit".to_string(),
+        Some(r) => {
+            // ponytail: truncation is read off the tools' own trailing
+            // "[truncated ...]" / "(truncated ...)" notices.
+            let truncated = r.lines().last().is_some_and(|l| l.contains("truncated"));
+            let error = if r.starts_with("Error: malformed arguments") {
+                ", error: malformed arguments"
+            } else if r.starts_with("Error: ") {
+                ", error: tool error"
+            } else {
+                ""
+            };
+            format!(
+                "{} bytes{}{error}",
+                r.len(),
+                if truncated { ", truncated" } else { "" }
+            )
+        }
+    };
+    let tool = match tc.name.as_str() {
+        known @ ("read_file" | "grep" | "list_files") => known,
+        _ => "other",
+    };
+    eprintln!(
+        "Deep trace: {}: {phase}round {round} {tool} {summary} -> {outcome}",
+        sanitize_path_for_prompt(file_path)
+    );
+}
+
+/// Once per file and phase: what ended the investigation (or the settling).
+fn trace_end(file_path: &str, what: &str, limit: &str) {
+    eprintln!(
+        "Deep trace: {}: {what} ended by: {limit}",
+        sanitize_path_for_prompt(file_path)
+    );
+}
+
+/// `trace_end`'s name for the budget that tripped `limit_reached`.
+fn tripped(state: &AgentState, config: &AgentConfig) -> &'static str {
+    if state.total_tool_calls > config.max_tool_calls {
+        "tool calls"
+    } else {
+        "bytes read"
+    }
+}
+
 /// What a `--deep` review produced: the findings, or why there are none,
 /// and the tokens every turn of the loop spent, the forced final turn
 /// included (#870). `usage` is filled on failure too: a review that fails
@@ -540,12 +655,13 @@ fn run_agent_turns(
     };
     // The tools the loop ran, for the candidates diagnostics line.
     let mut reads: Vec<String> = Vec::new();
-    for _iteration in 0..config.max_iterations {
+    for iteration in 0..config.max_iterations {
         let (result, notes) =
             counted_turn_with_text(reviewer, &messages, &tool_defs, model, usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
+                trace_end(file_path, "investigation", "model stopped");
                 if config.candidates {
                     // The model's own answer stays in the history as its
                     // first take; the candidates turn builds on it.
@@ -557,7 +673,8 @@ fn run_agent_turns(
                         "Your investigation is over.",
                         usage,
                         file_path,
-                        tools.root(),
+                        tools,
+                        config,
                         &reads,
                     );
                 }
@@ -572,8 +689,14 @@ fn run_agent_turns(
                 let mut executed: Vec<(crate::llm_client::ToolCall, String)> = Vec::new();
                 for tc in calls {
                     match state.execute_tool_call(&tc, tools, config) {
-                        Some(r) => executed.push((tc, r)),
-                        None => break,
+                        Some(r) => {
+                            trace_call(file_path, "", iteration + 1, &tc, Some(&r));
+                            executed.push((tc, r));
+                        }
+                        None => {
+                            trace_call(file_path, "", iteration + 1, &tc, None);
+                            break;
+                        }
                     }
                 }
                 let notes = notes.filter(|_| config.candidates);
@@ -610,6 +733,7 @@ fn run_agent_turns(
                 }
 
                 if state.limit_reached(config) {
+                    trace_end(file_path, "investigation", tripped(&state, config));
                     if config.candidates {
                         return candidates_then_verify(
                             reviewer,
@@ -618,7 +742,8 @@ fn run_agent_turns(
                             "Limit reached.",
                             usage,
                             file_path,
-                            tools.root(),
+                            tools,
+                            config,
                             &reads,
                         );
                     }
@@ -635,6 +760,7 @@ fn run_agent_turns(
     }
 
     eprintln!("Agent: iteration limit ({}) reached", config.max_iterations);
+    trace_end(file_path, "investigation", "rounds");
     if config.candidates {
         return candidates_then_verify(
             reviewer,
@@ -643,7 +769,8 @@ fn run_agent_turns(
             "You've reached the investigation limit.",
             usage,
             file_path,
-            tools.root(),
+            tools,
+            config,
             &reads,
         );
     }
@@ -694,6 +821,51 @@ pub(crate) const VERIFY_PROMPT: &str = "Now verify each candidate in your list a
      and confidence (a number from 0 to 1: 0.7 or more when confirmed, 0.5 or less when unconfirmed). \
      Rate severity by the impact if the defect is real. \
      Only defects in the file under review get a finding, and every confirmed or unconfirmed one there must have one.";
+
+// ponytail: the settling phase's budget (QUORUM_DEEP_VERIFY_LOOKUPS=1), its
+// own and not the investigation's; constants, not configuration.
+const SETTLE_MAX_ROUNDS: usize = 2;
+const SETTLE_MAX_TOOL_CALLS: usize = 8;
+const SETTLE_MAX_BYTES: usize = 30_000;
+
+/// The settling phase (prototype gate A): after the candidates turn, with
+/// tools.
+pub(crate) const SETTLE_PROMPT: &str = "Tools are available again, for a short round of lookups before you verify. \
+     For each candidate, name the single fact that would settle whether it is real \
+     (the guard, the caller's guarantee, the type, the sibling implementation, the config value) \
+     and look it up now. Batch all lookups in one turn. Do not re-read what you have already seen. \
+     Skip candidates that are already demonstrated or already contradicted by what you have read. \
+     If no candidate needs a lookup, say so and call no tools.";
+
+/// Follows [`VERIFY_PROMPT`] after a settling phase (prototype gate A).
+pub(crate) const VERIFY_LOOKUPS_ADDENDUM: &str = " The lookups are over and no more tools are available. \
+     Use what the lookups showed. A candidate whose settling fact you looked up and found \
+     is confirmed or refuted, not unconfirmed. Unconfirmed is only for candidates whose settling fact \
+     you could not find; name that fact in the reason.";
+
+/// Follows [`VERIFY_PROMPT`] under prototype gate B.
+pub(crate) const VERIFY_IMPACT_ADDENDUM: &str = " Every verdict object also has a required field \"impact\": \
+     one of \"wrong_result\" | \"crash\" | \"data_loss\" | \"security\" | \"resource_leak\" | \"performance\" | \"none\". \
+     impact is the observable consequence for a user or caller if the defect is real; \
+     \"none\" if it is a matter of style, naming, defensive preference or has no realistic effect. \
+     Judge impact separately from the verdict: a confirmed candidate can have impact \"none\".";
+
+/// The verify turn's prompt: [`VERIFY_PROMPT`] alone unless a prototype
+/// gate is on.
+fn verify_prompt(proto: DeepProto) -> String {
+    let mut p = VERIFY_PROMPT.to_string();
+    if proto.verify_lookups {
+        p.push_str(VERIFY_LOOKUPS_ADDENDUM);
+    }
+    if proto.verify_impact {
+        p.push_str(VERIFY_IMPACT_ADDENDUM);
+    }
+    p
+}
+
+/// The title label of a kept finding whose verdict says impact `none`
+/// (prototype gate B); after any [`UNCONFIRMED_TITLE_PREFIX`].
+const MINOR_TITLE_PREFIX: &str = "Minor: ";
 
 /// The highest `confidence` an unconfirmed candidate's finding keeps.
 const UNCONFIRMED_CONFIDENCE_CAP: f64 = 0.5;
@@ -810,6 +982,10 @@ struct Verdict {
     reason: Option<String>,
     #[serde(default)]
     finding: Option<serde_json::Value>,
+    /// Prototype gate B. Any JSON, so a wrong type never fails the file;
+    /// only the string `none` means anything.
+    #[serde(default)]
+    impact: Option<serde_json::Value>,
 }
 
 /// What the candidates and verify turns decided, for the diagnostics line.
@@ -827,6 +1003,12 @@ struct CandidateCounts {
     /// Kept verdicts that came without a finding, so it was built from the
     /// candidate (#893).
     built: usize,
+    /// Prototype gate B is on; `minor` is shown only then.
+    impact: bool,
+    /// Kept verdicts with impact `none`: severity low, title "Minor: ".
+    minor: usize,
+    /// Prototype gate A: tool calls the settling phase ran, when it ran.
+    settle_lookups: Option<usize>,
 }
 
 /// The JSON value in a model answer: the whole text, else inside a
@@ -953,6 +1135,7 @@ const UNCONFIRMED_TITLE_PREFIX: &str = "Unconfirmed: ";
 /// another file may have none. Anything else, a verdict outside the three,
 /// or an answer that is not a list of verdicts, is an error that fails the
 /// file. `candidates` is the candidates turn's list, in order.
+#[cfg(test)]
 fn parse_verdicts(
     text: &str,
     model: &str,
@@ -961,6 +1144,22 @@ fn parse_verdicts(
     tool_root: Option<&std::path::Path>,
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
+    parse_verdicts_with(text, model, candidates, file_path, tool_root, counts, false)
+}
+
+/// [`parse_verdicts`]; `impact_gate` (prototype gate B) reads each
+/// verdict's `impact` and demotes a kept finding whose impact is `none`.
+/// A missing or unknown impact is not `none`.
+fn parse_verdicts_with(
+    text: &str,
+    model: &str,
+    candidates: &[ListedCandidate],
+    file_path: &str,
+    tool_root: Option<&std::path::Path>,
+    counts: &mut CandidateCounts,
+    impact_gate: bool,
+) -> anyhow::Result<Vec<Finding>> {
+    counts.impact = impact_gate;
     let n = candidates.len();
     let canonical = std::fs::canonicalize(file_path).ok();
     let items = extract_json(text)
@@ -1026,6 +1225,11 @@ fn parse_verdicts(
             counts.other_file += 1;
             continue;
         }
+        let minor = impact_gate
+            && v.impact
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|i| i.trim().eq_ignore_ascii_case("none"));
         let verdict_finding = match (v.finding, &candidate.text) {
             // A kept verdict without a finding does not cost the file its
             // other findings (#893): the candidate says where and what.
@@ -1088,11 +1292,16 @@ fn parse_verdicts(
                     {
                         bare = bare[label.len()..].trim_start();
                     }
+                    let minor_label = if minor { MINOR_TITLE_PREFIX } else { "" };
                     f["title"] = serde_json::json!(if unconfirmed {
-                        format!("{UNCONFIRMED_TITLE_PREFIX}{bare}")
+                        format!("{UNCONFIRMED_TITLE_PREFIX}{minor_label}{bare}")
                     } else {
-                        bare.to_string()
+                        format!("{minor_label}{bare}")
                     });
+                }
+                if minor {
+                    counts.minor += 1;
+                    f["severity"] = serde_json::json!("low");
                 }
                 if unconfirmed {
                     let capped = f
@@ -1168,6 +1377,9 @@ fn candidates_line(
                 "candidates {}{described}; confirmed {}, unconfirmed {}, refuted {}",
                 counts.candidates, counts.confirmed, counts.unconfirmed, counts.refuted
             );
+            if counts.impact {
+                o.push_str(&format!(", {} minor", counts.minor));
+            }
             if counts.built > 0 {
                 o.push_str(&format!(" ({} built from the candidate)", counts.built));
             }
@@ -1179,6 +1391,10 @@ fn candidates_line(
             }
             o
         }
+    };
+    let outcome = match counts.settle_lookups {
+        Some(n) => format!("{outcome}; settle lookups {n}"),
+        None => outcome,
     };
     let line = format!(
         "Deep candidates: {}: {outcome}; reads {}: {}",
@@ -1236,9 +1452,11 @@ fn candidates_then_verify(
     lead: &str,
     usage: &mut crate::llm_client::TokenUsage,
     file_path: &str,
-    tool_root: &std::path::Path,
+    tools: &ToolRegistry,
+    config: &AgentConfig,
     reads: &[String],
 ) -> anyhow::Result<Vec<Finding>> {
+    let proto = config.proto;
     let mut counts = CandidateCounts::default();
     let mut stage = "candidates";
     let result = (|| {
@@ -1256,17 +1474,31 @@ fn candidates_then_verify(
         if counts.candidates == 0 {
             return Ok(Vec::new());
         }
-        stage = "verify";
         messages.push(serde_json::json!({"role": "assistant", "content": listed}));
-        messages.push(serde_json::json!({"role": "user", "content": VERIFY_PROMPT}));
+        if proto.verify_lookups {
+            stage = "settle";
+            counts.settle_lookups = Some(0);
+            settle_candidates(
+                reviewer,
+                messages,
+                model,
+                usage,
+                file_path,
+                tools,
+                counts.settle_lookups.as_mut().expect("just set"),
+            )?;
+        }
+        stage = "verify";
+        messages.push(serde_json::json!({"role": "user", "content": verify_prompt(proto)}));
         let judged = text_turn(reviewer, messages, model, usage, stage)?;
-        parse_verdicts(
+        parse_verdicts_with(
             &judged,
             model,
             &listed_candidates,
             file_path,
-            Some(tool_root),
+            Some(tools.root()),
             &mut counts,
+            proto.verify_impact,
         )
     })();
     eprintln!(
@@ -1274,6 +1506,84 @@ fn candidates_then_verify(
         candidates_line(file_path, &counts, result.is_err().then_some(stage), reads)
     );
     result
+}
+
+/// Prototype gate A: the settling phase. One user message
+/// ([`SETTLE_PROMPT`]), then up to [`SETTLE_MAX_ROUNDS`] turns with tools
+/// under its own budget; a turn that answers in text ends it. Every call
+/// that ran is added to `lookups` (as it runs, so a later error keeps the
+/// count) and traced with `phase settle`.
+// ponytail: the tool-output wrapping repeats the investigation loop's
+// instead of sharing a helper with it.
+fn settle_candidates(
+    reviewer: &dyn AgentReviewer,
+    messages: &mut Vec<serde_json::Value>,
+    model: &str,
+    usage: &mut crate::llm_client::TokenUsage,
+    file_path: &str,
+    tools: &ToolRegistry,
+    lookups: &mut usize,
+) -> anyhow::Result<()> {
+    let tool_defs = crate::llm_client::format_tools_for_api(&tools.tool_definitions());
+    let budget = AgentConfig {
+        max_tool_calls: SETTLE_MAX_TOOL_CALLS,
+        max_bytes_read: SETTLE_MAX_BYTES,
+        ..AgentConfig::default()
+    };
+    let mut state = AgentState {
+        total_bytes_read: 0,
+        total_tool_calls: 0,
+    };
+    messages.push(serde_json::json!({"role": "user", "content": SETTLE_PROMPT}));
+    for round in 1..=SETTLE_MAX_ROUNDS {
+        let (result, notes) = counted_turn_with_text(reviewer, messages, &tool_defs, model, usage)?;
+        let calls = match result {
+            crate::llm_client::LlmTurnResult::FinalContent(text) => {
+                if !text.trim().is_empty() {
+                    messages.push(serde_json::json!({"role": "assistant", "content": text}));
+                }
+                trace_end(file_path, "settling", "model stopped");
+                return Ok(());
+            }
+            crate::llm_client::LlmTurnResult::ToolCalls(calls) => calls,
+        };
+        let mut executed: Vec<(crate::llm_client::ToolCall, String)> = Vec::new();
+        for tc in calls {
+            match state.execute_tool_call(&tc, tools, &budget) {
+                Some(r) => {
+                    trace_call(file_path, "phase settle ", round, &tc, Some(&r));
+                    executed.push((tc, r));
+                }
+                None => {
+                    trace_call(file_path, "phase settle ", round, &tc, None);
+                    break;
+                }
+            }
+        }
+        *lookups += executed.len();
+        if executed.is_empty() {
+            if let Some(note) = &notes {
+                messages.push(serde_json::json!({"role": "assistant", "content": note}));
+            }
+        } else {
+            let ran: Vec<crate::llm_client::ToolCall> =
+                executed.iter().map(|(tc, _)| tc.clone()).collect();
+            append_assistant_tool_calls(messages, &ran, notes.as_deref());
+            for (tc, result) in &executed {
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": format!("<tool_output>{}</tool_output>", escape_for_xml_wrap(result)),
+                }));
+            }
+        }
+        if state.limit_reached(&budget) {
+            trace_end(file_path, "settling", tripped(&state, &budget));
+            return Ok(());
+        }
+    }
+    trace_end(file_path, "settling", "rounds");
+    Ok(())
 }
 
 /// Sanitize a path for safe interpolation into an LLM prompt. Strips control
@@ -3867,11 +4177,170 @@ mod tests {
             refuted: 1,
             other_file: 1,
             built: 0,
+            ..CandidateCounts::default()
         };
         assert_eq!(
             candidates_line("a.rs", &other, None, &[]),
             "Deep candidates: a.rs: candidates 2 (1 without a description); confirmed 1, \
              unconfirmed 0, refuted 1; 1 in other files without a finding; reads 0: none"
+        );
+    }
+    // -- prototype gates (proto/deep-verify-lookups) --
+
+    #[test]
+    fn proto_gates_are_on_only_for_exactly_1() {
+        let with = |a: Option<&str>, b: Option<&str>| {
+            let (a, b) = (a.map(str::to_string), b.map(str::to_string));
+            DeepProto::from_lookup(move |k| match k {
+                ENV_VERIFY_LOOKUPS => a.clone(),
+                ENV_VERIFY_IMPACT => b.clone(),
+                _ => None,
+            })
+        };
+        assert_eq!(with(None, None), DeepProto::default());
+        assert_eq!(with(Some("true"), Some("")), DeepProto::default());
+        assert_eq!(
+            with(Some("1"), Some("0")),
+            DeepProto {
+                verify_lookups: true,
+                verify_impact: false
+            }
+        );
+        // Off, the verify prompt is main's, byte for byte.
+        assert_eq!(verify_prompt(DeepProto::default()), VERIFY_PROMPT);
+    }
+
+    /// Gate A: candidates, then a settling turn with tools and its own
+    /// budget, then the verify turn without tools and with the addendum.
+    #[test]
+    fn verify_lookups_gate_inserts_a_settling_phase_with_tools() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), None, None),
+            answer(
+                LlmTurnResult::FinalContent(THREE_CANDIDATES.into()),
+                None,
+                None,
+            ),
+            // Settling round 1: one lookup, with a note.
+            answer(
+                LlmTurnResult::ToolCalls(vec![tc("s1", "grep", r#"{"pattern":"y"}"#)]),
+                Some("candidate 2 turns on whether y is set"),
+                None,
+            ),
+            // Settling round 2: nothing more to look up.
+            answer(LlmTurnResult::FinalContent("done".into()), None, None),
+            answer(LlmTurnResult::FinalContent(three_verdicts()), None, None),
+        ]);
+        let config = AgentConfig {
+            // The investigation's budget is spent by its one read; the
+            // settling phase still runs its lookup on its own budget.
+            max_tool_calls: 1,
+            max_iterations: 1,
+            proto: DeepProto {
+                verify_lookups: true,
+                verify_impact: false,
+            },
+            ..candidates_config()
+        };
+        let outcome = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config);
+        assert_eq!(outcome.findings.unwrap().len(), 2);
+        let requests = reviewer.requests();
+        assert_eq!(
+            requests.len(),
+            5,
+            "loop, candidates, two settling turns, verify"
+        );
+        let settle = &requests[2];
+        assert_eq!(last_message(settle)["content"], SETTLE_PROMPT);
+        assert_ne!(settle["tools"], serde_json::json!([]), "tools are back");
+        let verify = &requests[4];
+        assert_eq!(verify["tools"], serde_json::json!([]));
+        assert_eq!(
+            last_message(verify)["content"],
+            format!("{VERIFY_PROMPT}{VERIFY_LOOKUPS_ADDENDUM}")
+        );
+        // The verify turn sees the lookup: the call with its note, its
+        // wrapped output, and the model's closing text.
+        let msgs = verify["messages"].as_array().unwrap();
+        let tail: Vec<&str> = msgs[msgs.len() - 5..]
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(tail, ["user", "assistant", "tool", "assistant", "user"]);
+        let call = &msgs[msgs.len() - 4];
+        assert_eq!(call["content"], "candidate 2 turns on whether y is set");
+        assert_eq!(call["tool_calls"][0]["id"], "s1");
+        let output = msgs[msgs.len() - 3]["content"].as_str().unwrap();
+        assert!(
+            output.starts_with("<tool_output>") && output.contains("y = 2"),
+            "{output}"
+        );
+    }
+
+    /// Gate B: the prompt asks for `impact`; a kept verdict with impact
+    /// `none` is low and "Minor: " (after "Unconfirmed: "); a missing or
+    /// unknown impact changes nothing; the stderr line counts them.
+    #[test]
+    fn verify_impact_gate_demotes_kept_verdicts_with_no_impact() {
+        let proto = DeepProto {
+            verify_lookups: false,
+            verify_impact: true,
+        };
+        assert_eq!(
+            verify_prompt(proto),
+            format!("{VERIFY_PROMPT}{VERIFY_IMPACT_ADDENDUM}")
+        );
+        let candidates = parse_candidates(
+            r#"[{"line":1,"mechanism":"m1"},{"line":1,"mechanism":"m2"},
+                {"line":1,"mechanism":"m3"},{"line":1,"mechanism":"m4"}]"#,
+        )
+        .unwrap();
+        let verdicts = format!(
+            r#"[{{"candidate":1,"verdict":"confirmed","reason":"r","impact":"none","finding":{}}},
+                {{"candidate":2,"verdict":"unconfirmed","reason":"r","impact":" None ","finding":{}}},
+                {{"candidate":3,"verdict":"confirmed","reason":"r","impact":"crash","finding":{}}},
+                {{"candidate":4,"verdict":"confirmed","reason":"r","impact":7,"finding":{}}}]"#,
+            finding_json("nit", 0.9),
+            finding_json("maybe-nit", 0.9),
+            finding_json("crash", 0.9),
+            finding_json("odd-impact", 0.9),
+        );
+        let run = |gate: bool| {
+            let mut counts = CandidateCounts::default();
+            let findings =
+                parse_verdicts_with(&verdicts, "m", &candidates, "a.py", None, &mut counts, gate)
+                    .unwrap();
+            let shown: Vec<(String, crate::finding::Severity)> = findings
+                .into_iter()
+                .map(|f| (f.title, f.severity))
+                .collect();
+            (shown, counts)
+        };
+        use crate::finding::Severity::{High, Low};
+        let (shown, counts) = run(true);
+        assert_eq!(
+            shown,
+            [
+                ("Minor: nit".to_string(), Low),
+                ("Unconfirmed: Minor: maybe-nit".to_string(), Low),
+                ("crash".to_string(), High),
+                ("odd-impact".to_string(), High),
+            ]
+        );
+        assert_eq!(counts.minor, 2);
+        assert_eq!(
+            candidates_line("a.py", &counts, None, &[]),
+            "Deep candidates: a.py: candidates 0; confirmed 3, unconfirmed 1, refuted 0, 2 minor; reads 0: none"
+        );
+        // Gate off: `impact` is ignored and the line is main's.
+        let (shown, counts) = run(false);
+        assert_eq!(shown[0], ("nit".to_string(), High));
+        assert_eq!(shown[1], ("Unconfirmed: maybe-nit".to_string(), High));
+        assert_eq!(
+            candidates_line("a.py", &counts, None, &[]),
+            "Deep candidates: a.py: candidates 0; confirmed 3, unconfirmed 1, refuted 0; reads 0: none"
         );
     }
 }
