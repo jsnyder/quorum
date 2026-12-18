@@ -4140,10 +4140,22 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
-    // ponytail: prototype gates (proto/deep-verify-lookups), read once per run.
-    let deep_proto = agent::DeepProto::from_lookup(|k| {
-        std::env::var_os(k).map(|v| v.to_string_lossy().into_owned())
-    });
+    // ponytail: prototype gates (eval build cand/deep-v2), read once per run.
+    let proto_lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    let deep_proto = agent::DeepProto::from_lookup(proto_lookup);
+    // ponytail: QUORUM_DEEP_TOOL_CALLS, the investigation's tool-call cap;
+    // checked only under --deep, exit 3 when it is not an integer 1..=40.
+    let deep_max_tool_calls = if opts.deep {
+        match agent::deep_tool_calls(proto_lookup) {
+            Ok(n) => n.unwrap_or(agent::AgentConfig::default().max_tool_calls),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        agent::AgentConfig::default().max_tool_calls
+    };
 
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
@@ -4201,6 +4213,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
                     proto: deep_proto,
+                    max_tool_calls: deep_max_tool_calls,
                     project_notes: repo_scopes.with_notes(file_path, None),
                     ..agent::AgentConfig::default()
                 };
@@ -4639,6 +4652,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
                     proto: deep_proto,
+                    max_tool_calls: deep_max_tool_calls,
                         project_notes: repo_scopes.with_notes(&file_path, None),
                         ..agent::AgentConfig::default()
                     };
