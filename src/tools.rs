@@ -9,6 +9,9 @@ const MAX_GREP_RESULTS: usize = 20;
 /// longest notice is about 105 bytes with a 20-digit line number; 160 leaves
 /// headroom for rewording.
 const READ_NOTICE_RESERVE: usize = 160;
+/// Most bytes one `read_file` call scans, skipped lines included. Without it a
+/// late `start_line` in a huge file read the whole file first.
+const READ_SCAN_LIMIT: u64 = 64 * 1024 * 1024;
 
 struct AccumulatorState<'a> {
     results: &'a mut Vec<String>,
@@ -37,13 +40,21 @@ pub struct ToolDefinition {
 
 pub struct ToolRegistry {
     root: PathBuf,
+    read_scan_limit: u64,
 }
 
 impl ToolRegistry {
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
+            read_scan_limit: READ_SCAN_LIMIT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_read_scan_limit(mut self, limit: u64) -> Self {
+        self.read_scan_limit = limit;
+        self
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -51,7 +62,7 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "read_file".into(),
                 description:
-                    "Read file contents with line numbers. Use start_line/end_line to read a specific range; output that exceeds the budget ends with a note saying where it stopped.".into(),
+                    "Read file contents with line numbers. Use start_line/end_line to read a specific range; the byte budget is shared by every tool call in this review, so request only the ranges you need; output that exceeds it ends with a note saying where it stopped.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -154,8 +165,11 @@ impl ToolRegistry {
 
         // Stream by lines: the budget applies to the selected output, not to a
         // prefix of the file, so a late range is as readable as an early one
-        // (#871). Lines before `start` are skipped without being buffered.
-        let mut reader = std::io::BufReader::new(std::fs::File::open(&resolved)?);
+        // (#871). Lines before `start` are skipped without being buffered, and
+        // the whole call scans at most `read_scan_limit` bytes.
+        let limit = self.read_scan_limit;
+        let mut reader =
+            std::io::BufReader::new(std::io::Read::take(std::fs::File::open(&resolved)?, limit));
         let mut line_no = 0usize; // lines consumed so far
         while line_no + 1 < start && skip_line(&mut reader)? {
             line_no += 1;
@@ -166,6 +180,7 @@ impl ToolRegistry {
         let mut out = String::new();
         let mut buf = Vec::new();
         let mut overflow_at = None;
+        let mut scan_cut_at = None;
         while line_no + 1 >= start && end.is_none_or(|e| line_no < e) {
             buf.clear();
             // Read at most one byte past the room left, so a huge line is
@@ -177,6 +192,14 @@ impl ToolRegistry {
                 &mut buf,
             )?;
             if n == 0 {
+                if scan_was_cut(&mut reader)? {
+                    scan_cut_at = Some(line_no + 1);
+                }
+                break;
+            }
+            if !buf.ends_with(b"\n") && scan_was_cut(&mut reader)? {
+                // A line cut by the scan limit, not by its end: not shown.
+                scan_cut_at = Some(line_no + 1);
                 break;
             }
             line_no += 1;
@@ -201,7 +224,11 @@ impl ToolRegistry {
 
         if line_no < start {
             // Never return a silent empty: say why there is nothing.
-            return Ok(if line_no == 0 {
+            return Ok(if scan_cut_at.is_some() || scan_was_cut(&mut reader)? {
+                format!(
+                    "[start_line {start} not reached: stopped after scanning the first {limit} bytes; the file is too large to read this far]"
+                )
+            } else if line_no == 0 {
                 "[file is empty]".to_string()
             } else {
                 format!("[start_line {start} is past end of file ({line_no} lines)]")
@@ -217,11 +244,20 @@ impl ToolRegistry {
             } else if n == start {
                 format!("[truncated: line {n} is longer than the remaining output budget]")
             } else {
+                // No continuation advice: the budget is the agent's cumulative
+                // remainder, so what is left cannot show another line.
                 format!(
-                    "[truncated at line {n}: output budget reached; continue with start_line {n}]"
+                    "[truncated at line {n}: read budget used up; lines from {n} on were not read]"
                 )
             };
             out.push_str(&notice);
+        } else if let Some(n) = scan_cut_at {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "[stopped at line {n}: file scan limit of {limit} bytes reached]"
+            ));
         }
         Ok(out)
     }
@@ -401,6 +437,18 @@ impl ToolRegistry {
         }
         Ok(())
     }
+}
+
+/// Whether the scan limit, not the end of the file, stopped the reader: the
+/// limited bytes are all consumed and the file has more.
+fn scan_was_cut(
+    reader: &mut std::io::BufReader<std::io::Take<std::fs::File>>,
+) -> std::io::Result<bool> {
+    if !reader.buffer().is_empty() || reader.get_ref().limit() > 0 {
+        return Ok(false);
+    }
+    let mut probe = [0u8; 1];
+    Ok(std::io::Read::read(reader.get_mut().get_mut(), &mut probe)? > 0)
 }
 
 /// Consume one line (through its `\n`, or to EOF) without buffering it.
@@ -817,11 +865,23 @@ mod tests {
         assert_eq!(
             last,
             format!(
-                "[truncated at line {next}: output budget reached; continue with start_line {next}]"
+                "[truncated at line {next}: read budget used up; lines from {next} on were not read]"
             )
         );
         // The line the notice names really is the first one not shown.
         assert!(!result.contains(&format!("{next} | ")));
+        // The budget is the agent's cumulative remainder: what is left after
+        // a truncated read cannot show another line, so the notice must not
+        // invite a continuation read (CodeRabbit on #872).
+        let follow_up = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": next}),
+                budget - result.len(),
+            )
+            .unwrap();
+        assert!(!follow_up.contains(" | "), "got: {follow_up}");
+        assert!(!result.contains("start_line"), "got: {result}");
     }
 
     #[test]
@@ -859,6 +919,61 @@ mod tests {
             )
             .unwrap();
         assert_eq!(result, "[truncated: output budget exhausted before line 2]");
+    }
+
+    #[test]
+    fn read_file_stops_skipping_at_the_scan_limit_and_says_so() {
+        // Quorum CI review on #872: skipping to a late start_line read the
+        // whole preceding file with no byte bound. The scan is now capped.
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path()).with_read_scan_limit(1_000);
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 4800}),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            "[start_line 4800 not reached: stopped after scanning the first 1000 bytes; the file is too large to read this far]"
+        );
+    }
+
+    #[test]
+    fn read_file_output_cut_by_the_scan_limit_says_so() {
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path()).with_read_scan_limit(1_000);
+        let result = reg
+            .execute("read_file", &serde_json::json!({"path": "long.rs"}), 50_000)
+            .unwrap();
+        assert!(
+            result.starts_with("   1 | let value_00001"),
+            "got: {result}"
+        );
+        assert!(
+            result.ends_with("\n[stopped at line 20: file scan limit of 1000 bytes reached]"),
+            "got: {result}"
+        );
+    }
+
+    #[test]
+    fn read_file_exactly_at_the_scan_limit_is_not_reported_as_cut() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("ten.txt"), "123456789\n").unwrap();
+        let reg = ToolRegistry::new(dir.path()).with_read_scan_limit(10);
+        let whole = reg
+            .execute("read_file", &serde_json::json!({"path": "ten.txt"}), 50_000)
+            .unwrap();
+        assert_eq!(whole, "   1 | 123456789");
+        let past = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "ten.txt", "start_line": 3}),
+                50_000,
+            )
+            .unwrap();
+        assert_eq!(past, "[start_line 3 is past end of file (1 lines)]");
     }
 
     #[test]
