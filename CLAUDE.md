@@ -89,6 +89,10 @@ QUORUM_MODEL_INIT_TIMEOUT=120  # seconds to wait for model init before degrading
                                # fastembed drives the download through ureq with no deadline of
                                # its own, so a network stall would otherwise hang indefinitely.
 
+# --deep (#882)
+QUORUM_DEEP_CANDIDATES=0       # end --deep with one findings turn (as --deep-single-pass); unset or 1 runs the
+                               # candidates and verify turns (the default); any other value is exit 3
+
 # HTTP timeouts (#117, v0.18.0+)
 QUORUM_HTTP_TIMEOUT=300        # total request timeout, seconds (default 300)
 QUORUM_HTTP_READ_TIMEOUT=120   # idle/read timeout, seconds (default 120)

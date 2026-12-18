@@ -870,6 +870,13 @@ fn candidates_line(
                     counts.without_finding
                 ));
             }
+            // A verify answer may skip candidates; their suspicions are
+            // dropped, so say how many rather than let them vanish.
+            let judged = counts.confirmed + counts.unconfirmed + counts.refuted;
+            let unjudged = counts.candidates.saturating_sub(judged);
+            if unjudged > 0 {
+                o.push_str(&format!("; {unjudged} without a verdict"));
+            }
             o
         }
     };
@@ -2834,6 +2841,20 @@ mod tests {
         assert_eq!(
             candidates_line("a.rs", &counts, Some("verify"), &[]),
             "Deep candidates: a.rs: failed at the verify turn; reads 0: none"
+        );
+        // A verify answer that skips candidates says how many it skipped
+        // (review of #882: they used to vanish without a word).
+        let short = CandidateCounts {
+            candidates: 5,
+            confirmed: 1,
+            unconfirmed: 0,
+            refuted: 1,
+            without_finding: 1,
+        };
+        assert_eq!(
+            candidates_line("a.rs", &short, None, &[]),
+            "Deep candidates: a.rs: candidates 5; confirmed 1, unconfirmed 0, refuted 1; \
+             1 kept without a finding; 3 without a verdict; reads 0: none"
         );
     }
 }

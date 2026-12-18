@@ -16,6 +16,8 @@
 mod support;
 
 const CANDIDATES_MARKER: &str = "list every suspected defect";
+/// From the system-prompt line candidates mode adds (`NOTES_INSTRUCTION`).
+const NOTES_MARKER: &str = "also write a short note in the same message";
 
 fn subject(dir: &std::path::Path) -> std::path::PathBuf {
     let p = dir.join("a.rs");
@@ -68,6 +70,7 @@ fn by_default_the_deep_loop_ends_with_a_candidates_turn() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(sent.len(), 2, "loop turn, then the candidates turn");
+    assert!(request_text(&sent[0]).contains(NOTES_MARKER));
     assert!(request_text(&sent[1]).contains(CANDIDATES_MARKER));
     assert!(
         stderr.contains("Deep candidates: ") && stderr.contains("candidates 0"),
@@ -87,6 +90,9 @@ fn deep_single_pass_sends_one_turn_and_no_candidates_prompt() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(sent.len(), 1, "one agent turn: {sent:?}");
     assert!(!request_text(&sent[0]).contains(CANDIDATES_MARKER));
+    // The request is the pre-#882 one: no notes instruction either (the
+    // byte-for-byte golden is `with_candidates_off_every_request_is_what_main_sent`).
+    assert!(!request_text(&sent[0]).contains(NOTES_MARKER));
     assert!(!stderr.contains("Deep candidates:"), "{stderr}");
 }
 
@@ -101,6 +107,7 @@ fn quorum_deep_candidates_0_sends_one_turn_and_no_candidates_prompt() {
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(sent.len(), 1, "one agent turn: {sent:?}");
     assert!(!request_text(&sent[0]).contains(CANDIDATES_MARKER));
+    assert!(!request_text(&sent[0]).contains(NOTES_MARKER));
 }
 
 #[test]
