@@ -13,10 +13,7 @@
 
 mod support;
 
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
 
 const SUBJECT: &str = "fn parse(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n";
 
@@ -40,94 +37,15 @@ fn assert_every_request_bypasses(sent: &[serde_json::Value], want: bool, stderr:
     );
 }
 
-/// Drive `quorum serve` over stdio: initialize, then one `review` tool call
-/// on `code`. Returns the tool call's response and the server's stderr. The
-/// server is killed afterwards, pass or fail.
-fn mcp_review(mut cmd: std::process::Command, code: &str) -> (serde_json::Value, String) {
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut child = Kill(
-        cmd.arg("serve")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stderr = child.0.stderr.take().unwrap();
-    let stderr_log = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = std::io::Read::read_to_string(&mut BufReader::new(stderr), &mut s);
-        s
-    });
-    let stdout = child.0.stdout.take().unwrap();
-    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str(&line) {
-                let _ = tx.send(v);
-            }
-        }
-    });
-    let mut stdin = child.0.stdin.take().unwrap();
-    let mut send = |v: serde_json::Value| {
-        writeln!(stdin, "{v}").unwrap();
-        stdin.flush().unwrap();
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let wait_for = |id: u64| -> Option<serde_json::Value> {
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(v) if v.get("id").and_then(|i| i.as_u64()) == Some(id) => return Some(v),
-                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return None,
-            }
-            if Instant::now() > deadline {
-                return None;
-            }
-        }
-    };
-
-    send(serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-06-18",
-            "capabilities": {},
-            "clientInfo": {"name": "bypass-test", "version": "0"}
-        }
-    }));
-    let init = wait_for(1);
-    let response = init.and_then(|_| {
-        send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-        send(serde_json::json!({
-            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "review", "arguments": {"code": code, "filePath": "subject.rs"}}
-        }));
-        wait_for(2)
-    });
-    drop(child);
-    let stderr = stderr_log.join().unwrap();
-    let response =
-        response.unwrap_or_else(|| panic!("no answer to the review call; stderr:\n{stderr}"));
-    (response, stderr)
-}
-
 #[test]
 fn mcp_server_honours_env_bypass() {
     let home = tempfile::tempdir().unwrap();
-    let ((response, stderr), sent) =
-        support::with_cassette_env(200, "rust_unwrap_finding", |env| {
-            let mut cmd = support::quorum_std_with_quorum_home(home.path());
-            cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())))
-                .env("QUORUM_BYPASS_PROXY_CACHE", "1")
-                .current_dir(home.path());
-            mcp_review(cmd, SUBJECT)
-        });
+    let ((response, stderr), sent) = support::mcp::review_on_cassette(
+        home.path(),
+        "rust_unwrap_finding",
+        &[("QUORUM_BYPASS_PROXY_CACHE", "1")],
+        SUBJECT,
+    );
     assert!(response.get("result").is_some(), "{response}");
     assert_every_request_bypasses(&sent, true, &stderr);
 }
@@ -138,12 +56,7 @@ fn mcp_server_honours_env_bypass() {
 fn mcp_server_sends_no_bypass_without_env() {
     let home = tempfile::tempdir().unwrap();
     let ((response, stderr), sent) =
-        support::with_cassette_env(200, "rust_unwrap_finding", |env| {
-            let mut cmd = support::quorum_std_with_quorum_home(home.path());
-            cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())))
-                .current_dir(home.path());
-            mcp_review(cmd, SUBJECT)
-        });
+        support::mcp::review_on_cassette(home.path(), "rust_unwrap_finding", &[], SUBJECT);
     assert!(response.get("result").is_some(), "{response}");
     assert_every_request_bypasses(&sent, false, &stderr);
 }

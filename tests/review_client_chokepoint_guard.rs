@@ -4,6 +4,11 @@
 //! (`--no-cache` or `QUORUM_BYPASS_PROXY_CACHE`). The daemon and the MCP
 //! server each called `OpenAiClient::new` themselves and sent no effort at
 //! all, and the MCP server never read the bypass variable.
+//!
+//! A substring scan: it does not see a renamed import (`use OpenAiClient as
+//! C`), nor a builder call that overrides the effort or bypass after
+//! `review_client`. The wire tests in `tests/reasoning_effort.rs` and
+//! `tests/bypass_proxy_cache.rs` cover those per entry point.
 //! This fails when any file under `src/` other than `src/llm_client.rs`
 //! constructs the client directly again.
 

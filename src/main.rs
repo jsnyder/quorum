@@ -721,11 +721,20 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
+        // A server that cannot start (a bad QUORUM_* value, a port in use)
+        // is a tool error: exit 3, as for `review`. Returning the error from
+        // `main` exited 1, the warnings code.
         cli::Command::Serve => {
-            run_mcp_server().await?;
+            if let Err(e) = run_mcp_server().await {
+                eprintln!("Error: {e:#}");
+                std::process::exit(3);
+            }
         }
         cli::Command::Daemon(opts) => {
-            run_daemon(opts).await?;
+            if let Err(e) = run_daemon(opts).await {
+                eprintln!("Error: {e:#}");
+                std::process::exit(3);
+            }
         }
         cli::Command::Feedback(opts) if opts.pull.is_some() => {
             std::process::exit(run_feedback_pull(opts).await)

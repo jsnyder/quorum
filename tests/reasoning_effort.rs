@@ -160,8 +160,9 @@ fn daemon_sends_default_effort_when_env_unset() {
     assert_every_request_sends(&sent, "low", &stderr);
 }
 
-/// The daemon checks the variable at start and exits, naming it, rather
-/// than listening and sending the value on every request.
+/// The daemon checks the variable at start and exits 3 (a tool error, as
+/// for `review`), naming it, rather than listening and sending the value on
+/// every request. Startup errors here used to exit 1, the warnings code.
 #[test]
 fn daemon_refuses_to_start_on_invalid_env_effort() {
     let home = tempfile::tempdir().unwrap();
@@ -172,14 +173,34 @@ fn daemon_refuses_to_start_on_invalid_env_effort() {
         .arg(home.path());
     let out = output_within_30s(cmd);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "stderr:\n{stderr}");
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
     assert!(stderr.contains("QUORUM_REASONING_EFFORT"), "{stderr}");
     assert!(!stderr.contains("Listening on"), "{stderr}");
 }
 
+#[test]
+fn mcp_server_sends_env_effort() {
+    let home = tempfile::tempdir().unwrap();
+    let ((response, stderr), sent) = support::mcp::review_on_cassette(
+        home.path(),
+        "rust_unwrap_finding",
+        &[("QUORUM_REASONING_EFFORT", "high")],
+        SUBJECT,
+    );
+    assert!(response.get("result").is_some(), "{response}");
+    assert_every_request_sends(&sent, "high", &stderr);
+}
+
+#[test]
+fn mcp_server_sends_default_effort_when_env_unset() {
+    let home = tempfile::tempdir().unwrap();
+    let ((response, stderr), sent) =
+        support::mcp::review_on_cassette(home.path(), "rust_unwrap_finding", &[], SUBJECT);
+    assert!(response.get("result").is_some(), "{response}");
+    assert_every_request_sends(&sent, "low", &stderr);
+}
+
 /// The MCP server reads the same variable through the same check, at start.
-/// (That it sends the resolved effort is pinned at unit level, on
-/// `llm_client::review_client`, which it shares with the CLI and daemon.)
 #[test]
 fn mcp_server_refuses_to_start_on_invalid_env_effort() {
     let home = tempfile::tempdir().unwrap();
@@ -189,6 +210,6 @@ fn mcp_server_refuses_to_start_on_invalid_env_effort() {
         .arg("serve");
     let out = output_within_30s(cmd);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "stderr:\n{stderr}");
+    assert_eq!(out.status.code(), Some(3), "stderr:\n{stderr}");
     assert!(stderr.contains("QUORUM_REASONING_EFFORT"), "{stderr}");
 }
