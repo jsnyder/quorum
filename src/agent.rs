@@ -550,6 +550,7 @@ fn run_agent_turns(
                         "Your investigation is over.",
                         usage,
                         file_path,
+                        tools.root(),
                         &reads,
                     );
                 }
@@ -610,6 +611,7 @@ fn run_agent_turns(
                             "Limit reached.",
                             usage,
                             file_path,
+                            tools.root(),
                             &reads,
                         );
                     }
@@ -634,6 +636,7 @@ fn run_agent_turns(
             "You've reached the investigation limit.",
             usage,
             file_path,
+            tools.root(),
             &reads,
         );
     }
@@ -701,24 +704,44 @@ struct ListedCandidate {
     described: bool,
 }
 
-/// Whether the candidate's `file`, taken relative to an ancestor of the
-/// reviewed file (or as given), is the reviewed file itself: the model may
-/// name a symlink to it. `canonical` is the reviewed file's canonical path.
-fn resolves_to(
+/// Where a candidate's `file` is on disk, when it can be found: an
+/// absolute path as given; a relative one under the tool root (what
+/// `read_file` would read), else under the nearest ancestor of the reviewed
+/// file where it exists. `None` when nothing exists there.
+fn on_disk(
+    file: &str,
+    file_path: &str,
+    tool_root: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let file = std::path::Path::new(file);
+    if file.is_absolute() {
+        return std::fs::canonicalize(file).ok();
+    }
+    if let Some(root) = tool_root {
+        return std::fs::canonicalize(root.join(file)).ok();
+    }
+    std::path::Path::new(file_path)
+        .ancestors()
+        .skip(1)
+        .find_map(|base| std::fs::canonicalize(base.join(file)).ok())
+}
+
+/// Whether a candidate is about the file under review. Its identity on
+/// disk decides when it is known (symlinks either way, `..`, absolute
+/// paths); otherwise the lexical [`in_file_under_review`] does.
+fn is_reviewed_file(
     candidate_file: Option<&str>,
     file_path: &str,
     canonical: Option<&std::path::Path>,
+    tool_root: Option<&std::path::Path>,
 ) -> bool {
-    let (Some(file), Some(target)) = (candidate_file, canonical) else {
-        return false;
+    let Some(file) = candidate_file.map(str::trim).filter(|f| !f.is_empty()) else {
+        return true;
     };
-    let file = std::path::Path::new(file.trim());
-    let reviewed = std::path::Path::new(file_path);
-    // ponytail: one canonicalize per ancestor, only for verdicts that
-    // would otherwise be dropped.
-    std::iter::once(std::path::Path::new(""))
-        .chain(reviewed.ancestors().skip(1))
-        .any(|base| std::fs::canonicalize(base.join(file)).is_ok_and(|p| p == target))
+    match (canonical, on_disk(file, file_path, tool_root)) {
+        (Some(target), Some(found)) => found == target,
+        _ => in_file_under_review(Some(file), file_path),
+    }
 }
 
 /// Whether a JSON value holds any non-blank text.
@@ -880,6 +903,7 @@ fn parse_verdicts(
     model: &str,
     candidate_files: &[Option<String>],
     file_path: &str,
+    tool_root: Option<&std::path::Path>,
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
     let n = candidate_files.len();
@@ -938,9 +962,7 @@ fn parse_verdicts(
         let candidate_file = candidate_files[c - 1].as_deref();
         // Lexically, or on disk: the reviewed path or the candidate may be
         // a symlink, or the candidate an absolute path.
-        if !in_file_under_review(candidate_file, file_path)
-            && !resolves_to(candidate_file, file_path, canonical.as_deref())
-        {
+        if !is_reviewed_file(candidate_file, file_path, canonical.as_deref(), tool_root) {
             // Only the file under review gets findings; one the model
             // attached anyway would land on unrelated lines.
             counts.other_file += 1;
@@ -978,12 +1000,15 @@ fn parse_verdicts(
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_string);
                 if let Some(title) = title {
-                    let bare = title
-                        .get(..UNCONFIRMED_TITLE_PREFIX.len())
-                        .filter(|head| head.eq_ignore_ascii_case(UNCONFIRMED_TITLE_PREFIX))
-                        .map_or(title.as_str(), |_| {
-                            title[UNCONFIRMED_TITLE_PREFIX.len()..].trim_start()
-                        });
+                    // Every leading label goes, in any case.
+                    let label = UNCONFIRMED_TITLE_PREFIX.trim_end();
+                    let mut bare = title.trim_start();
+                    while bare
+                        .get(..label.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(label))
+                    {
+                        bare = bare[label.len()..].trim_start();
+                    }
                     f["title"] = serde_json::json!(if unconfirmed {
                         format!("{UNCONFIRMED_TITLE_PREFIX}{bare}")
                     } else {
@@ -1099,6 +1124,7 @@ fn text_turn(
 /// The candidates-mode end of the loop: a candidates turn, then (when there are
 /// candidates) a verify turn, both on the loop's history and both counted in
 /// `usage`. Prints the diagnostics line whether or not it succeeds.
+#[allow(clippy::too_many_arguments)]
 fn candidates_then_verify(
     reviewer: &dyn AgentReviewer,
     messages: &mut Vec<serde_json::Value>,
@@ -1106,6 +1132,7 @@ fn candidates_then_verify(
     lead: &str,
     usage: &mut crate::llm_client::TokenUsage,
     file_path: &str,
+    tool_root: &std::path::Path,
     reads: &[String],
 ) -> anyhow::Result<Vec<Finding>> {
     let mut counts = CandidateCounts::default();
@@ -1128,7 +1155,14 @@ fn candidates_then_verify(
         messages.push(serde_json::json!({"role": "assistant", "content": listed}));
         messages.push(serde_json::json!({"role": "user", "content": VERIFY_PROMPT}));
         let judged = text_turn(reviewer, messages, model, usage, stage)?;
-        parse_verdicts(&judged, model, &candidate_files, file_path, &mut counts)
+        parse_verdicts(
+            &judged,
+            model,
+            &candidate_files,
+            file_path,
+            Some(tool_root),
+            &mut counts,
+        )
     })();
     eprintln!(
         "{}",
@@ -3069,7 +3103,7 @@ mod tests {
             candidates: 2,
             ..CandidateCounts::default()
         };
-        parse_verdicts(json, "m", &files, "/repo/src/a.rs", &mut counts).map(|f| (f, counts))
+        parse_verdicts(json, "m", &files, "/repo/src/a.rs", None, &mut counts).map(|f| (f, counts))
     }
 
     /// Every candidate gets exactly one verdict, or the verify turn fails the
@@ -3245,6 +3279,7 @@ mod tests {
             "m",
             &[Some("src/a.rs".to_string())],
             alias.to_str().unwrap(),
+            None,
             &mut counts,
         )
         .unwrap();
@@ -3275,6 +3310,7 @@ mod tests {
                 "m",
                 &[Some(candidate.to_string())],
                 reviewed.to_str().unwrap(),
+                None,
                 &mut counts,
             )
             .unwrap()
@@ -3293,10 +3329,67 @@ mod tests {
             "m",
             &[Some(abs.to_string_lossy().into_owned())],
             "src/agent.rs",
+            None,
             &mut counts,
         )
         .unwrap();
         assert_eq!(found.len(), 1);
+    }
+
+    /// With the tool root known, a relative candidate path means what
+    /// `read_file` would have read: the file under the root, decisively
+    /// when it exists (CodeRabbit on #884), even when it contains `..`.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_path_is_resolved_against_the_tool_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("alias.rs"), "fn other() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        std::os::unix::fs::symlink(root.join("src/a.rs"), root.join("src/alias.rs")).unwrap();
+        std::os::unix::fs::symlink(root.join("src/a.rs"), root.join("link.rs")).unwrap();
+        let reviewed = root.join("src/a.rs");
+        let confirmed_without_finding = r#"[{"verdict":"confirmed"}]"#;
+        let other_file = |candidate: &str| {
+            let mut counts = CandidateCounts {
+                candidates: 1,
+                ..CandidateCounts::default()
+            };
+            parse_verdicts(
+                confirmed_without_finding,
+                "m",
+                &[Some(candidate.to_string())],
+                reviewed.to_str().unwrap(),
+                Some(root),
+                &mut counts,
+            )
+            .map(|_| counts.other_file == 1)
+            .unwrap_or(false)
+        };
+        // `alias.rs` under the root is its own file, though src/alias.rs
+        // links to the reviewed one.
+        assert!(other_file("alias.rs"));
+        assert!(other_file("src/../b.rs"));
+        // A link under the root to the reviewed file is the reviewed file.
+        assert!(!other_file("link.rs"));
+        assert!(!other_file("src/a.rs"));
+    }
+
+    /// Every leading label goes, then the verdict decides: none for
+    /// confirmed, one for unconfirmed (CodeRabbit on #884).
+    #[test]
+    fn repeated_labels_are_collapsed_to_the_verdicts() {
+        let f = |verdict: &str| {
+            format!(
+                r#"{{"verdict":"{verdict}","finding":{{"title":"Unconfirmed: unconfirmed:  Race","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}}}}"#
+            )
+        };
+        let (findings, _) =
+            verdicts_for(&format!("[{},{}]", f("confirmed"), f("unconfirmed")), false).unwrap();
+        let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+        assert_eq!(titles, vec!["Race", "Unconfirmed: Race"]);
     }
 
     #[test]
@@ -3386,6 +3479,7 @@ mod tests {
             "m",
             &[None],
             "a.rs",
+            None,
             &mut counts,
         )
         .unwrap_err();

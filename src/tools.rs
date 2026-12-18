@@ -44,6 +44,11 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
+    /// The project root relative tool paths resolve against.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn new(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
