@@ -244,11 +244,21 @@ impl ToolRegistry {
             } else if n == start {
                 format!("[truncated: line {n} is longer than the remaining output budget]")
             } else {
-                // No continuation advice: the budget is the agent's cumulative
-                // remainder, so what is left cannot show another line.
-                format!(
-                    "[truncated at line {n}: read budget used up; lines from {n} on were not read]"
-                )
+                // The budget is the agent's cumulative remainder. Advise a
+                // continuation only when what this result leaves can still
+                // show a line (a short line then a huge one leaves most of it).
+                let advice = format!(
+                    "[truncated at line {n}: it does not fit in this read; continue with start_line {n}, or start_line {} to skip it]",
+                    n + 1
+                );
+                let left = max_output_bytes.saturating_sub(out.len() + advice.len());
+                if left > READ_NOTICE_RESERVE {
+                    advice
+                } else {
+                    format!(
+                        "[truncated at line {n}: read budget used up; lines from {n} on were not read]"
+                    )
+                }
             };
             out.push_str(&notice);
         } else if let Some(n) = scan_cut_at {
@@ -882,6 +892,37 @@ mod tests {
             .unwrap();
         assert!(!follow_up.contains(" | "), "got: {follow_up}");
         assert!(!result.contains("start_line"), "got: {result}");
+    }
+
+    #[test]
+    fn read_file_keeps_continuation_advice_when_budget_remains() {
+        // CodeRabbit and the quorum CI review on #872: a short line followed
+        // by one longer than the budget leaves most of the budget unspent, so
+        // a follow-up read can still return content and the notice says so.
+        let dir = TempDir::new().unwrap();
+        let content = format!("short\n{}\nafter\n", "x".repeat(5_000));
+        std::fs::write(dir.path().join("mixed.txt"), content).unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let budget = 2_000;
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "mixed.txt"}),
+                budget,
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            "   1 | short\n[truncated at line 2: it does not fit in this read; continue with start_line 2, or start_line 3 to skip it]"
+        );
+        let follow_up = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "mixed.txt", "start_line": 2}),
+                budget - result.len(),
+            )
+            .unwrap();
+        assert!(follow_up.starts_with("   2 | xxx"), "got: {follow_up}");
     }
 
     #[test]
