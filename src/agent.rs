@@ -531,7 +531,7 @@ fn run_agent_turns(
         total_bytes_read: 0,
         total_tool_calls: 0,
     };
-    // What the loop read, for the candidates diagnostics line.
+    // The tools the loop ran, for the candidates diagnostics line.
     let mut reads: Vec<String> = Vec::new();
     for _iteration in 0..config.max_iterations {
         let (result, notes) =
@@ -568,13 +568,20 @@ fn run_agent_turns(
                         None => break,
                     }
                 }
-                if !executed.is_empty() {
+                let notes = notes.filter(|_| config.candidates);
+                if executed.is_empty() {
+                    // Every call was rejected (the budget ran out): keep the
+                    // note alone, so the candidates turn still sees the last
+                    // suspicion. Single pass has no notes, so nothing changes.
+                    if let Some(note) = &notes {
+                        messages.push(serde_json::json!({"role": "assistant", "content": note}));
+                    }
+                } else {
                     let executed_calls: Vec<crate::llm_client::ToolCall> =
                         executed.iter().map(|(tc, _)| tc.clone()).collect();
-                    let notes = notes.filter(|_| config.candidates);
                     append_assistant_tool_calls(&mut messages, &executed_calls, notes.as_deref());
                     if config.candidates {
-                        reads.extend(executed_calls.iter().map(describe_read));
+                        reads.extend(executed_calls.iter().map(|tc| tc.name.clone()));
                     }
                     for (tc, result) in &executed {
                         // #168: wrap tool output in a sandbox tag and HTML-escape
@@ -697,6 +704,10 @@ struct Candidate {
 /// One verdict from the verify turn.
 #[derive(serde::Deserialize)]
 struct Verdict {
+    /// The candidate's 1-based position in the list. Optional: a verdict
+    /// without one is counted but not checked against the list.
+    #[serde(default)]
+    candidate: Option<usize>,
     verdict: String,
     #[serde(default)]
     finding: Option<serde_json::Value>,
@@ -770,7 +781,8 @@ fn parse_candidates(text: &str) -> anyhow::Result<usize> {
 /// The verify turn's answer: the findings of confirmed and unconfirmed
 /// candidates (refuted ones dropped, whatever they carry), unconfirmed
 /// confidence capped at [`UNCONFIRMED_CONFIDENCE_CAP`]. An answer that is
-/// not a list of verdicts, or a verdict outside the three, is an error.
+/// not a list of verdicts, a verdict outside the three, or a `candidate`
+/// index out of range or repeated, is an error.
 fn parse_verdicts(
     text: &str,
     model: &str,
@@ -780,9 +792,24 @@ fn parse_verdicts(
         .and_then(|v| json_list(v, "verdicts"))
         .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
     let mut kept: Vec<serde_json::Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for (i, item) in items.into_iter().enumerate() {
         let v: Verdict = serde_json::from_value(item)
             .map_err(|e| anyhow::anyhow!("agent: verify turn: verdict {}: {e}", i + 1))?;
+        // A repeated index could stand in for a skipped candidate and hide
+        // it from the "without a verdict" count, so it fails the turn.
+        if let Some(c) = v.candidate {
+            if c == 0 || c > counts.candidates {
+                anyhow::bail!(
+                    "agent: verify turn: verdict {}: candidate {c} is not in the list of {}",
+                    i + 1,
+                    counts.candidates
+                );
+            }
+            if !seen.insert(c) {
+                anyhow::bail!("agent: verify turn: verdict {}: candidate {c} twice", i + 1);
+            }
+        }
         let unconfirmed = match v.verdict.trim().to_ascii_lowercase().as_str() {
             "confirmed" => {
                 counts.confirmed += 1;
@@ -821,36 +848,11 @@ fn parse_verdicts(
     crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)
 }
 
-/// One tool call as the diagnostics line shows it: the tool and what it
-/// was pointed at.
-fn describe_read(tc: &crate::llm_client::ToolCall) -> String {
-    let Ok(args) = serde_json::from_str::<serde_json::Value>(&tc.arguments) else {
-        return format!("{} (malformed arguments)", tc.name);
-    };
-    let s = |k: &str| args.get(k).and_then(serde_json::Value::as_str);
-    let n = |k: &str| args.get(k).and_then(serde_json::Value::as_u64);
-    match tc.name.as_str() {
-        "read_file" => format!(
-            "read_file {}:{}-{}",
-            s("path").unwrap_or("?"),
-            n("start_line").unwrap_or(1),
-            n("end_line").map_or_else(|| "end".to_string(), |e| e.to_string())
-        ),
-        "grep" => match s("path_glob") {
-            Some(glob) => format!("grep {:?} in {glob}", s("pattern").unwrap_or("")),
-            None => format!("grep {:?}", s("pattern").unwrap_or("")),
-        },
-        "list_files" => format!(
-            "list_files {}{}",
-            s("path").filter(|p| !p.is_empty()).unwrap_or("."),
-            s("pattern").map(|p| format!(" {p}")).unwrap_or_default()
-        ),
-        other => format!("{other} {}", tc.arguments),
-    }
-}
-
-/// The one stderr line per file: counts, and every read. Tool arguments
-/// are model text, so the whole line goes through `redact::for_log`.
+/// The one stderr line per file: verdict counts, and reads counted per tool
+/// (`reads` holds tool names, in call order). Arguments are never shown:
+/// they are model-chosen repository text, and stderr is kept by CI logs and
+/// eval results. Tool names are model text too, so the whole line goes
+/// through `redact::for_log`.
 fn candidates_line(
     file_path: &str,
     counts: &CandidateCounts,
@@ -887,7 +889,18 @@ fn candidates_line(
         if reads.is_empty() {
             "none".to_string()
         } else {
-            reads.join(", ")
+            let mut per_tool: Vec<(&str, usize)> = Vec::new();
+            for name in reads {
+                match per_tool.iter_mut().find(|(n, _)| n == name) {
+                    Some((_, k)) => *k += 1,
+                    None => per_tool.push((name, 1)),
+                }
+            }
+            per_tool
+                .iter()
+                .map(|(n, k)| format!("{n} {k}"))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     );
     crate::redact::for_log(&line, 2000)
@@ -2564,6 +2577,69 @@ mod tests {
         assert_eq!(call_msg["content"], "suspect: line 2 shadows x");
     }
 
+    /// A turn whose every call the budget rejects still wrote a note; it is
+    /// the last thing the model suspected before the candidates turn, so it
+    /// stays in the history (CodeRabbit on #884). The rejected call is not
+    /// recorded: it has no tool response to pair with.
+    #[test]
+    fn a_note_beside_rejected_calls_reaches_the_candidates_turn() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), Some("first note"), None),
+            answer(read_a(), Some("suspect: line 1 is never read"), None),
+            answer(LlmTurnResult::FinalContent("[]".into()), None, None),
+        ]);
+        let config = AgentConfig {
+            max_iterations: 3,
+            max_tool_calls: 1,
+            candidates: true,
+            ..AgentConfig::default()
+        };
+        let outcome = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config);
+        assert!(outcome.findings.unwrap().is_empty());
+        let requests = reviewer.requests();
+        assert_eq!(requests.len(), 3, "two loop turns, then candidates");
+        let msgs = requests[2]["messages"].as_array().unwrap();
+        assert_eq!(
+            msgs[msgs.len() - 2],
+            serde_json::json!({"role": "assistant", "content": "suspect: line 1 is never read"})
+        );
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.get("tool_calls").is_some())
+                .count(),
+            1,
+            "only the call that ran is recorded"
+        );
+    }
+
+    /// Single pass keeps its history as it was: nothing for a turn whose
+    /// calls were all rejected.
+    #[test]
+    fn single_pass_records_nothing_for_rejected_calls() {
+        let dir = project();
+        let tools = ToolRegistry::new(dir.path());
+        let reviewer = Recording::new(vec![
+            answer(read_a(), Some("first note"), None),
+            answer(read_a(), Some("second note"), None),
+            answer(LlmTurnResult::FinalContent("[]".into()), None, None),
+        ]);
+        let config = AgentConfig {
+            max_iterations: 3,
+            max_tool_calls: 1,
+            ..AgentConfig::default()
+        };
+        let outcome = agent_loop("x = 1\n", "a.py", None, &reviewer, "m", &tools, &config);
+        assert!(outcome.findings.unwrap().is_empty());
+        let requests = reviewer.requests();
+        let text = serde_json::to_string(&requests[2]).unwrap();
+        assert!(
+            !text.contains("second note") && !text.contains("first note"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn verify_drops_refuted_and_keeps_unconfirmed_at_capped_confidence() {
         let dir = project();
@@ -2749,9 +2825,39 @@ mod tests {
         );
     }
 
+    /// Two verdicts for one candidate would hide a skipped one from the
+    /// "without a verdict" count (CodeRabbit on #884), so a repeated or
+    /// out-of-range `candidate` fails the verify turn. A verdict without an
+    /// index is counted but not checked.
+    #[test]
+    fn a_repeated_or_out_of_range_candidate_index_fails_the_verify_turn() {
+        let verdicts = |json: &str| {
+            let mut counts = CandidateCounts {
+                candidates: 2,
+                ..CandidateCounts::default()
+            };
+            parse_verdicts(json, "m", &mut counts).map(|_| counts)
+        };
+        let err = verdicts(
+            r#"[{"candidate":1,"verdict":"refuted"},{"candidate":1,"verdict":"refuted"}]"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("candidate 1 twice"), "{err}");
+        let err = verdicts(r#"[{"candidate":3,"verdict":"refuted"}]"#).unwrap_err();
+        assert!(err.to_string().contains("candidate 3"), "{err}");
+        let err = verdicts(r#"[{"candidate":0,"verdict":"refuted"}]"#).unwrap_err();
+        assert!(err.to_string().contains("candidate 0"), "{err}");
+        let ok =
+            verdicts(r#"[{"candidate":2,"verdict":"refuted"},{"verdict":"refuted"}]"#).unwrap();
+        assert_eq!(ok.refuted, 2);
+    }
+
     #[test]
     fn a_verdict_outside_the_three_fails_the_verify_turn() {
-        let mut counts = CandidateCounts::default();
+        let mut counts = CandidateCounts {
+            candidates: 1,
+            ..CandidateCounts::default()
+        };
         let err = parse_verdicts(r#"[{"candidate":1,"verdict":"likely"}]"#, "m", &mut counts)
             .unwrap_err();
         assert!(err.to_string().contains("likely"), "{err}");
@@ -2810,21 +2916,13 @@ mod tests {
     }
 
     #[test]
-    fn the_diagnostics_line_counts_verdicts_and_lists_reads() {
-        let reads: Vec<String> = [
-            tc(
-                "1",
-                "read_file",
-                r#"{"path":"src/a.rs","start_line":10,"end_line":40}"#,
-            ),
-            tc("2", "read_file", r#"{"path":"b.rs"}"#),
-            tc("3", "grep", r#"{"pattern":"Extends(","path_glob":"*.rs"}"#),
-            tc("4", "list_files", "{}"),
-            tc("5", "grep", "not json"),
-        ]
-        .iter()
-        .map(describe_read)
-        .collect();
+    /// The line counts reads per tool and never shows their arguments:
+    /// grep patterns and paths are model-chosen repository text, and stderr
+    /// is kept by CI logs and eval results (CodeRabbit on #884).
+    fn the_diagnostics_line_counts_verdicts_and_reads() {
+        let reads: Vec<String> = ["read_file", "read_file", "grep", "list_files", "grep"]
+            .map(String::from)
+            .to_vec();
         let counts = CandidateCounts {
             candidates: 5,
             confirmed: 2,
@@ -2835,8 +2933,7 @@ mod tests {
         assert_eq!(
             candidates_line("a.rs", &counts, None, &reads),
             "Deep candidates: a.rs: candidates 5; confirmed 2, unconfirmed 1, refuted 2; reads 5: \
-             read_file src/a.rs:10-40, read_file b.rs:1-end, grep \"Extends(\" in *.rs, \
-             list_files ., grep (malformed arguments)"
+             read_file 2, grep 2, list_files 1"
         );
         assert_eq!(
             candidates_line("a.rs", &counts, Some("verify"), &[]),

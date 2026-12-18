@@ -94,6 +94,9 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_RUBRIC_GATE",
     "QUORUM_TRACE",
     "QUORUM_ALLOWED_AGENTS",
+    // #882: `0` makes `--deep` single-pass, which changes every deep test's
+    // request and token counts.
+    "QUORUM_DEEP_CANDIDATES",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.
