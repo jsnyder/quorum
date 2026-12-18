@@ -705,6 +705,9 @@ struct ListedCandidate {
     file: Option<String>,
     line: Option<u32>,
     text: Option<String>,
+    /// The `category` it gave, if any: a built finding keeps it, so a
+    /// security suspicion stays one (security findings are never disputed).
+    category: Option<String>,
 }
 
 /// Where a candidate's `file` is on disk, when it can be found: an
@@ -873,6 +876,7 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
         .iter()
         .map(|item| {
             let mut said = Vec::new();
+            let mut category = None;
             let (file, line) = match item {
                 serde_json::Value::Object(o) => {
                     // The mechanism leads: it becomes a built finding's title.
@@ -889,6 +893,11 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
                             )
                         })
                         .for_each(|(_, v)| texts(v, &mut said));
+                    category = o
+                        .get("category")
+                        .and_then(|c| c.as_str())
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
                     (
                         o.get("file").and_then(|f| f.as_str()).map(str::to_string),
                         // A line no file has is no line, not a failed file.
@@ -909,6 +918,7 @@ fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
                 file,
                 line,
                 text: (!said.is_empty()).then(|| said.join("\n")),
+                category,
             }
         })
         .collect())
@@ -1010,15 +1020,15 @@ fn parse_verdicts(
             (None | Some(serde_json::Value::Null), Some(text)) => {
                 counts.built += 1;
                 let line = candidate.line.unwrap_or(1);
-                // ponytail: the candidate has no severity or category, so
-                // medium (what an unknown severity maps to) and
+                // ponytail: medium whatever the candidate says (what an
+                // unknown severity maps to); its own category, else
                 // "correctness" (candidates are suspected defects). The
                 // title is its first line, cut at 120 characters.
                 Some(serde_json::json!({
                     "title": text.lines().next().unwrap_or(text).chars().take(120).collect::<String>(),
                     "description": text,
                     "severity": "medium",
-                    "category": "correctness",
+                    "category": candidate.category.as_deref().unwrap_or("correctness"),
                     "line_start": line,
                     "line_end": line,
                 }))
@@ -3121,27 +3131,32 @@ mod tests {
                 ListedCandidate {
                     file: Some("a.py".into()),
                     line: Some(3),
-                    text: Some("x.unwrap() on line 3".into())
+                    text: Some("x.unwrap() on line 3".into()),
+                    category: None
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
                     line: Some(4),
-                    text: Some("races on the cache".into())
+                    text: Some("races on the cache".into()),
+                    category: None
                 },
                 ListedCandidate {
                     file: Some("b.py".into()),
                     line: Some(5),
-                    text: None
+                    text: None,
+                    category: Some("security".into())
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
                     line: None,
-                    text: None
+                    text: None,
+                    category: None
                 },
                 ListedCandidate {
                     file: None,
                     line: None,
-                    text: Some("a bare suspicion as a string".into())
+                    text: Some("a bare suspicion as a string".into()),
+                    category: None
                 },
             ]
         );
@@ -3237,7 +3252,7 @@ mod tests {
     #[test]
     fn a_kept_verdict_without_a_finding_is_built_from_the_candidate() {
         let candidates = parse_candidates(
-            r#"[{"file":"a.rs","line":"7","evidence":"line 7 has no guard","mechanism":"unwrap() panics on bad input","severity":"high"},
+            r#"[{"file":"a.rs","line":"7","evidence":"line 7 has no guard","mechanism":"unwrap() panics on bad input","severity":"high","category":" security "},
                 {"file":"a.rs","evidence":"callers not read"},
                 {"file":"a.rs","line":9,"mechanism":"fine"}]"#,
         )
@@ -3261,6 +3276,7 @@ mod tests {
                     f.title.as_str(),
                     f.description.as_str(),
                     f.severity.clone(),
+                    f.category.to_string(),
                     (f.line_start, f.line_end),
                     f.reasoning.as_deref(),
                     f.llm_confidence,
@@ -3275,6 +3291,7 @@ mod tests {
                     "unwrap() panics on bad input",
                     "unwrap() panics on bad input\nline 7 has no guard",
                     Medium,
+                    "security".to_string(),
                     (7, 7),
                     Some("confirmed: line 7 unwraps"),
                     None
@@ -3283,6 +3300,7 @@ mod tests {
                     "Unconfirmed: callers not read",
                     "callers not read",
                     Medium,
+                    "correctness".to_string(),
                     (1, 1),
                     Some("unconfirmed: callers not seen"),
                     Some(0.5)
