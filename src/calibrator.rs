@@ -1424,6 +1424,12 @@ fn try_boost_severity(finding: &mut Finding) -> SeverityChangeReason {
     if finding.rule_id.is_some() && proposed > finding.severity {
         return SeverityChangeReason::BoostBlockedByRuleCeiling;
     }
+    // #896: an unverified `--deep` finding stays at or below its cap, with
+    // the rubric gate on or off: precedent for similar findings is not
+    // evidence that this one was confirmed.
+    if finding.is_unverified() && proposed > crate::finding::UNVERIFIED_SEVERITY_CAP {
+        return SeverityChangeReason::BoostBlockedByGate;
+    }
     let gate_on = std::env::var("QUORUM_RUBRIC_GATE")
         .map(|v| v != "off" && v != "0")
         .unwrap_or(true);
@@ -4666,6 +4672,47 @@ mod tests {
         assert_eq!(result.findings[0].severity, Severity::High);
         assert_eq!(
             result.traces[0].severity_change_reason,
+            Some(crate::calibrator_trace::SeverityChangeReason::Boosted)
+        );
+    }
+
+    /// #896: precedent does not lift an unverified `--deep` finding above
+    /// its cap (the same finding without a verdict is boosted, above); below
+    /// the cap it is boosted as usual.
+    #[test]
+    fn calibrate_does_not_boost_an_unverified_finding_above_its_cap() {
+        let unverified = |severity: Severity| {
+            let mut f = FindingBuilder::new()
+                .title("Race condition in shared HashMap")
+                .category("concurrency".into())
+                .severity(severity)
+                .build();
+            f.set_verify_verdict(crate::finding::VerifyVerdict::Unconfirmed);
+            f
+        };
+        let feedback: Vec<_> = (0..3)
+            .map(|_| {
+                fb(
+                    "Race condition in shared HashMap",
+                    "concurrency",
+                    Verdict::Tp,
+                )
+            })
+            .collect();
+        let result = calibrate(
+            vec![unverified(Severity::Medium), unverified(Severity::Low)],
+            &feedback,
+            &CalibratorConfig::default(),
+            "",
+        );
+        assert_eq!(result.findings[0].severity, Severity::Medium);
+        assert_eq!(
+            result.traces[0].severity_change_reason,
+            Some(crate::calibrator_trace::SeverityChangeReason::BoostBlockedByGate)
+        );
+        assert_eq!(result.findings[1].severity, Severity::Medium);
+        assert_eq!(
+            result.traces[1].severity_change_reason,
             Some(crate::calibrator_trace::SeverityChangeReason::Boosted)
         );
     }

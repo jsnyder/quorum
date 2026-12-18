@@ -230,6 +230,18 @@ Rules:
 
 Count line at bottom is dim.
 
+Findings `--deep` could not confirm come last in the file, under a dim
+heading, and the count line says how many of the findings they are:
+
+```
+  -- Unverified (the reviewer could not confirm these) --
+
+  ~ Unconfirmed: Division by zero when the first part is 0   [correctness] L3
+    `total / first` panics when `parts[0]` is 0.
+
+  2 findings (1 critical, 1 warning, 0 info; 1 unverified)
+```
+
 ### Clean review
 
 ```
@@ -486,6 +498,10 @@ Description text with suggested fix.
 
 ### Review body
 
+Findings `--deep` could not confirm (`verify_verdict: unconfirmed`) get no
+inline comment. They are listed last, in a collapsed section, one line each;
+the section is absent when there are none.
+
 ```
 <!-- quorum-review-marker:v1 run_id=... sha=... version=... -->
 
@@ -500,6 +516,15 @@ N findings (M critical, K warning, J info) | X inline, Y in summary
 Description.
 
 *quorum 0.27.0 | source*
+
+<details>
+<summary>Unverified findings (N)</summary>
+
+The reviewer could not confirm these. They have no inline comment, and their severity is capped at medium.
+
+- `path:42` **Unconfirmed: Title** — Description on one line.
+
+</details>
 ```
 
 ### Sanitization

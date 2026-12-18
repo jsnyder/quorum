@@ -115,6 +115,16 @@ pub enum GroundingStatus {
     NotChecked,
 }
 
+/// What `--deep`'s verify turn ruled on a kept finding (#896). Refuted
+/// candidates are dropped, so there is no third value. Findings from every
+/// other route have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyVerdict {
+    Confirmed,
+    Unconfirmed,
+}
+
 /// What a review could not do. Carried in the `_meta` entry of `--json`
 /// output and into the PR report so that a review whose skill axes failed
 /// cannot masquerade as a clean one: a bare `[]` and a "No findings." are
@@ -213,8 +223,16 @@ pub struct Finding {
     pub prompt_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_run_id: Option<String>,
+    /// The severity before a cap lowered it: an axis finding above its
+    /// skill's ceiling, or an unconfirmed `--deep` finding above
+    /// [`UNVERIFIED_SEVERITY_CAP`] (#896).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clamped_from_severity: Option<Severity>,
+    /// `--deep`'s verify verdict (#896); `None` for every other finding.
+    /// The structured form of the "Unconfirmed: " title label, which stays
+    /// for now for consumers that read titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_verdict: Option<VerifyVerdict>,
     /// Axis findings folded into this rule finding because they describe
     /// the same defect on its lines (#829), as they were before the fold.
     /// Kept whole so their producer stays structured: the review record
@@ -223,7 +241,29 @@ pub struct Finding {
     pub folded: Vec<Finding>,
 }
 
+/// An unverified finding is never shown above this (#896): measured on 232
+/// labelled `--deep` findings, 31% of unconfirmed ones were a known defect
+/// against 55% of confirmed ones, yet 22 of 94 came out `high`.
+pub const UNVERIFIED_SEVERITY_CAP: Severity = Severity::Medium;
+
 impl Finding {
+    /// A `--deep` finding the verify turn could not confirm: shown in a
+    /// lower tier by the human output and the PR review.
+    pub fn is_unverified(&self) -> bool {
+        self.verify_verdict == Some(VerifyVerdict::Unconfirmed)
+    }
+
+    /// Records `--deep`'s verify verdict; the one place it is set (#896).
+    /// An unconfirmed finding above [`UNVERIFIED_SEVERITY_CAP`] is lowered
+    /// to it, and what it was goes in `clamped_from_severity`.
+    pub fn set_verify_verdict(&mut self, verdict: VerifyVerdict) {
+        self.verify_verdict = Some(verdict);
+        if verdict == VerifyVerdict::Unconfirmed && self.severity > UNVERIFIED_SEVERITY_CAP {
+            self.clamped_from_severity = Some(self.severity.clone());
+            self.severity = UNVERIFIED_SEVERITY_CAP;
+        }
+    }
+
     pub fn is_valid(&self) -> bool {
         self.line_start >= 1 && self.line_start <= self.line_end
     }
@@ -366,6 +406,7 @@ impl FindingBuilder {
                 prompt_family: None,
                 skill_run_id: None,
                 clamped_from_severity: None,
+                verify_verdict: None,
                 folded: vec![],
             },
         }
@@ -681,6 +722,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         let json = serde_json::to_value(&f).unwrap();
@@ -730,6 +772,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         let json_str = serde_json::to_string(&original).unwrap();
@@ -772,6 +815,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         let json = serde_json::to_value(&f).unwrap();
@@ -816,6 +860,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         assert!(f.is_valid());
@@ -856,6 +901,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         assert!(f.is_valid());
@@ -896,6 +942,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         assert!(!f.is_valid());
@@ -936,6 +983,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         assert!(!f.is_valid());
@@ -1538,6 +1586,35 @@ mod tests {
         assert!(!json.contains("clamped_from_severity"));
     }
 
+    /// #896: the verify verdict is in the JSON only when a finding has one,
+    /// and JSON written before the field existed still loads.
+    #[test]
+    fn verify_verdict_serializes_only_when_set_and_roundtrips() {
+        let mut f = FindingBuilder::new().build();
+        assert!(
+            !serde_json::to_string(&f)
+                .unwrap()
+                .contains("verify_verdict")
+        );
+        assert!(!f.is_unverified());
+        f.set_verify_verdict(VerifyVerdict::Unconfirmed);
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(
+            json.contains("\"verify_verdict\":\"unconfirmed\""),
+            "{json}"
+        );
+        let back: Finding = serde_json::from_str(&json).unwrap();
+        assert!(back.is_unverified());
+        f.set_verify_verdict(VerifyVerdict::Confirmed);
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("\"verify_verdict\":\"confirmed\""), "{json}");
+        assert!(!f.is_unverified());
+        let legacy = r#"{"title":"Unconfirmed: t","description":"d","severity":"info","category":"maintainability","source":"local-ast","line_start":1,"line_end":1,"evidence":[],"calibrator_action":null,"similar_precedent":[]}"#;
+        let f: Finding = serde_json::from_str(legacy).expect("legacy load");
+        assert_eq!(f.verify_verdict, None);
+        assert!(!f.is_unverified());
+    }
+
     #[test]
     fn builder_skill_fields_default_to_none() {
         let f = FindingBuilder::new().build();
@@ -1780,6 +1857,7 @@ impl LlmFinding {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         }
     }

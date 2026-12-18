@@ -402,6 +402,7 @@ pub fn render_review_body(
     version: &str,
     incomplete: Option<&crate::finding::ReviewIncomplete>,
     carried: usize,
+    unverified: &[ReviewFinding],
 ) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(4096);
@@ -430,13 +431,9 @@ pub fn render_review_body(
         .unwrap();
         write_capped_list(
             &mut out,
-            i.files_failed.iter().map(|p| {
-                let literal: String = p
-                    .chars()
-                    .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
-                    .collect();
-                format!("`{literal}`")
-            }),
+            i.files_failed
+                .iter()
+                .map(|p| format!("`{}`", code_span_text(p))),
         );
     }
 
@@ -450,13 +447,9 @@ pub fn render_review_body(
         .unwrap();
         write_capped_list(
             &mut out,
-            i.judge_failed.iter().map(|p| {
-                let literal: String = p
-                    .chars()
-                    .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
-                    .collect();
-                format!("`{literal}`")
-            }),
+            i.judge_failed
+                .iter()
+                .map(|p| format!("`{}`", code_span_text(p))),
         );
     }
 
@@ -472,18 +465,10 @@ pub fn render_review_body(
         .unwrap();
         write_capped_list(
             &mut out,
-            // A path is a contributor's to choose. In a code span nothing in
-            // it is Markdown (no mention, link or issue reference), provided
-            // it cannot close the span or break the line. Not
-            // `sanitize_for_github`: that neutralises `@name` by wrapping it
-            // in backticks, which inside a span closes it instead.
-            i.scope_excluded.iter().map(|p| {
-                let literal: String = p
-                    .chars()
-                    .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
-                    .collect();
-                format!("`{literal}`")
-            }),
+            // A path is a contributor's to choose.
+            i.scope_excluded
+                .iter()
+                .map(|p| format!("`{}`", code_span_text(p))),
         );
     }
 
@@ -503,22 +488,30 @@ pub fn render_review_body(
     };
 
     if total == 0 {
+        // #896: with an unverified section below, "no findings" would
+        // contradict it; every wording says which kind there are none of.
+        let none = if unverified.is_empty() {
+            "findings"
+        } else {
+            "verified findings"
+        };
         if incomplete.is_some_and(|i| !i.files_failed.is_empty()) {
-            writeln!(out, "No findings from the files that were reviewed.\n").unwrap();
+            writeln!(out, "No {none} from the files that were reviewed.\n").unwrap();
         } else if incomplete.is_some_and(|i| i.axes_failed > 0) {
-            writeln!(out, "No findings from the axes that completed.\n").unwrap();
+            writeln!(out, "No {none} from the axes that completed.\n").unwrap();
         } else if incomplete.is_some_and(|i| !i.judge_failed.is_empty()) {
             writeln!(
                 out,
-                "No findings, but the judge did not rule on all of them.\n"
+                "No {none}, but the judge did not rule on all of them.\n"
             )
             .unwrap();
         } else if carried == 0 {
-            writeln!(out, "No findings.\n").unwrap();
+            writeln!(out, "No {none}.\n").unwrap();
         } else {
-            writeln!(out, "No new findings.\n").unwrap();
+            writeln!(out, "No new {none}.\n").unwrap();
         }
         carried_line(&mut out);
+        write_unverified_section(&mut out, unverified);
         return out;
     }
 
@@ -527,14 +520,22 @@ pub fn render_review_body(
     carried_line(&mut out);
 
     if body_findings.is_empty() {
+        write_unverified_section(&mut out, unverified);
         return out;
     }
 
     writeln!(out, "### Findings outside changed lines\n").unwrap();
+    // #896: the unverified section's heading, "and N more" line and closing
+    // tag are written whatever is left, so this list leaves them room.
+    let unverified_reserve = if unverified.is_empty() {
+        0
+    } else {
+        UNVERIFIED_SECTION_OVERHEAD
+    };
 
     for (rendered_count, f) in body_findings.iter().enumerate() {
         let entry = render_body_finding(f, version);
-        if out.len() + entry.len() + 100 > REVIEW_BODY_LIMIT {
+        if out.len() + entry.len() + 100 + unverified_reserve > REVIEW_BODY_LIMIT {
             let remaining = body_findings.len() - rendered_count;
             writeln!(
                 out,
@@ -547,7 +548,82 @@ pub fn render_review_body(
         writeln!(out, "{}\n", entry).unwrap();
     }
 
+    write_unverified_section(&mut out, unverified);
     out
+}
+
+/// More than [`write_unverified_section`] writes besides its entries.
+const UNVERIFIED_SECTION_OVERHEAD: usize = 400;
+
+/// A path as the text of a code span: nothing in it is Markdown there (no
+/// mention, link or issue reference), provided it cannot close the span or
+/// break the line. Not `sanitize_for_github`: that neutralises `@name` by
+/// wrapping it in backticks, which inside a span closes it instead.
+fn code_span_text(path: &str) -> String {
+    path.chars()
+        .map(|c| if c == '`' || c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `s` on one line, cut at `max_chars` characters.
+fn one_line(s: &str, max_chars: usize) -> String {
+    let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let mut cut: String = joined.chars().take(max_chars).collect();
+    cut.push_str("...");
+    cut
+}
+
+/// #896: the findings `--deep` could not confirm, as a collapsed list at
+/// the end of the review body: `file:line`, title and one line of the
+/// description each. They get no inline comment. Entries are written while
+/// they fit [`REVIEW_BODY_LIMIT`]; the rest are counted. The heading, that
+/// count and the closing tag are always written, so the list before it
+/// leaves [`UNVERIFIED_SECTION_OVERHEAD`] for them. Nothing is written
+/// when there are none, which is every review but a `--deep` one.
+fn write_unverified_section(out: &mut String, unverified: &[ReviewFinding]) {
+    use std::fmt::Write;
+    /// Room kept for the "and N more" line and the closing tag.
+    const TAIL: usize = 100;
+    if unverified.is_empty() {
+        return;
+    }
+    writeln!(
+        out,
+        "<details>\n<summary>Unverified findings ({})</summary>\n\nThe reviewer could not confirm these. They have no inline comment, and their severity is capped at medium.\n",
+        unverified.len()
+    )
+    .unwrap();
+    let mut listed = 0usize;
+    for rf in unverified {
+        let f = &rf.finding;
+        let path = code_span_text(&rf.file_path);
+        // Cut before sanitising: a cut through what the sanitiser wrapped
+        // would undo it.
+        let entry = format!(
+            "- `{}:{}` **{}** — {}\n",
+            path,
+            f.anchor_line(),
+            sanitize_for_github(&one_line(&f.title, 160)),
+            sanitize_for_github(&one_line(&f.description, 240)),
+        );
+        if out.len() + entry.len() + TAIL > REVIEW_BODY_LIMIT {
+            break;
+        }
+        out.push_str(&entry);
+        listed += 1;
+    }
+    if listed < unverified.len() {
+        writeln!(
+            out,
+            "- and {} more; see the review's JSON output.",
+            unverified.len() - listed
+        )
+        .unwrap();
+    }
+    writeln!(out, "\n</details>\n").unwrap();
 }
 
 // --- Task 4: Repo URL parsing and GitHub context resolution ---
@@ -828,7 +904,25 @@ pub struct PostReviewResult {
     /// #640: findings already on the PR as live inline comments from an
     /// earlier push, left in place rather than posted again.
     pub carried_count: usize,
+    /// #896: unverified `--deep` findings, listed in the review body's
+    /// collapsed section and never posted inline.
+    pub unverified_count: usize,
     pub dismissed_previous: Option<u64>,
+}
+
+impl PostReviewResult {
+    /// The counts for the stderr "done" line. Unverified findings are
+    /// named only when there are any, which is only after `--deep`.
+    pub fn counts(&self) -> String {
+        let mut s = format!(
+            "{} inline, {} in summary, {} already posted",
+            self.inline_count, self.body_count, self.carried_count
+        );
+        if self.unverified_count > 0 {
+            s.push_str(&format!(", {} unverified", self.unverified_count));
+        }
+        s
+    }
 }
 
 #[derive(Serialize)]
@@ -1355,10 +1449,17 @@ pub async fn post_review(
     let mut inline_findings = Vec::new();
     let mut body_findings = Vec::new();
     let mut inline_candidates = Vec::new();
+    // #896: what `--deep` could not confirm is listed in the body, in or
+    // out of the diff, and never gets an inline comment.
+    let mut unverified = Vec::new();
 
     for review_finding in &req.findings {
         let file_path = review_finding.file_path.as_str();
         let finding = &review_finding.finding;
+        if finding.is_unverified() {
+            unverified.push(review_finding.clone());
+            continue;
+        }
         match classify_posting_target(finding, file_path, &diff_ranges) {
             PostingTarget::Inline => inline_candidates.push((file_path, finding)),
             PostingTarget::Body => body_findings.push(finding.clone()),
@@ -1408,6 +1509,7 @@ pub async fn post_review(
         &req.version,
         req.incomplete.as_ref(),
         carried,
+        &unverified,
     );
 
     let create_req = CreateReviewRequest {
@@ -1457,6 +1559,7 @@ pub async fn post_review(
         inline_count: create_req.comments.len(),
         body_count: body_findings.len(),
         carried_count: carried,
+        unverified_count: unverified.len(),
         dismissed_previous,
     })
 }
@@ -1502,6 +1605,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         let result = render_inline_comment(&f, "0.27.0");
@@ -1546,6 +1650,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         let result = render_body_finding(&f, "0.27.0");
@@ -1569,6 +1674,7 @@ mod tests {
             "0.27.0",
             Some(&incomplete),
             0,
+            &[],
         );
         assert!(body.contains("Review incomplete:"), "{body}");
         assert!(body.contains("1 of 2 skill axes failed"), "{body}");
@@ -1599,6 +1705,7 @@ mod tests {
             "0.37.0",
             Some(&inc),
             0,
+            &[],
         );
         assert!(body.contains("1 judge call(s) failed"), "{body}");
         assert!(
@@ -1626,6 +1733,7 @@ mod tests {
             "0.35.0",
             Some(&inc),
             0,
+            &[],
         );
         assert!(body.contains("**Review failed:** 1 file(s)"), "{body}");
         assert!(body.contains("src/a.rs"), "{body}");
@@ -1650,6 +1758,7 @@ mod tests {
             "0.33.0",
             Some(&incomplete),
             0,
+            &[],
         );
         let notice = body
             .find("**Not sent to the model:** 25 file(s)")
@@ -1685,6 +1794,7 @@ mod tests {
             "0.33.0",
             Some(&incomplete),
             0,
+            &[],
         );
         assert!(body.contains("- `packages/@acme/ui/x.ts`\n"), "{body}");
         assert!(
@@ -1708,6 +1818,7 @@ mod tests {
             "0.33.0",
             Some(&incomplete),
             0,
+            &[],
         );
         assert!(body.len() < 8192, "body is {} bytes", body.len());
         assert!(
@@ -1733,6 +1844,7 @@ mod tests {
             "0.27.0",
             Some(&incomplete),
             0,
+            &[],
         );
         assert_eq!(body.matches("(not_json)").count(), 20, "{body}");
         assert!(body.contains("- and 480 more"), "{body}");
@@ -1764,6 +1876,7 @@ mod tests {
             "0.27.0",
             Some(&incomplete),
             0,
+            &[],
         );
         let listed = body.matches("(network_error)").count();
         assert!(
@@ -1788,9 +1901,179 @@ mod tests {
             "0.27.0",
             None,
             0,
+            &[],
         );
         assert!(body.contains("quorum-review-marker"));
         assert!(body.contains("No findings."));
+    }
+
+    fn unverified_at(path: &str, line: u32, title: &str, description: &str) -> ReviewFinding {
+        let mut finding = FindingBuilder::new()
+            .title(title)
+            .description(description)
+            .severity(Severity::Medium)
+            .category(Category::Correctness)
+            .lines(line, line)
+            .build();
+        finding.set_verify_verdict(crate::finding::VerifyVerdict::Unconfirmed);
+        ReviewFinding {
+            file_path: path.into(),
+            finding,
+        }
+    }
+
+    /// #896: the whole body of a review with one verified finding inline
+    /// and one unverified finding, which is listed in the collapsed section.
+    #[test]
+    fn render_review_body_lists_unverified_findings_in_a_collapsed_section() {
+        let inline = [FindingBuilder::new().severity(Severity::High).build()];
+        let unverified = [unverified_at(
+            "src/a.rs",
+            2,
+            "Unconfirmed: unwrap() on a fallible parse can panic",
+            "text.parse::<i32>().unwrap() panics on bad input.\nReturn a Result instead.",
+        )];
+        let body = render_review_body("<!-- m -->", &inline, &[], "0.39.0", None, 0, &unverified);
+        assert_eq!(
+            body,
+            "<!-- m -->\n\n## Quorum Review\n\n1 findings (1 critical)\n\n\
+             <details>\n<summary>Unverified findings (1)</summary>\n\n\
+             The reviewer could not confirm these. They have no inline comment, and their severity is capped at medium.\n\n\
+             - `src/a.rs:2` **Unconfirmed: unwrap() on a fallible parse can panic** — text.parse::<i32>().unwrap() panics on bad input. Return a Result instead.\n\n\
+             </details>\n\n"
+        );
+    }
+
+    /// #896: with nothing verified the section is still there, and the body
+    /// does not say "No findings.".
+    #[test]
+    fn render_review_body_with_only_unverified_findings_does_not_say_no_findings() {
+        let unverified = [unverified_at("src/a.rs", 2, "Unconfirmed: Race", "d")];
+        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &unverified);
+        assert!(body.contains("No verified findings.\n"), "{body}");
+        assert!(!body.contains("No findings."), "{body}");
+        assert!(
+            body.contains("- `src/a.rs:2` **Unconfirmed: Race** — d\n"),
+            "{body}"
+        );
+    }
+
+    /// #896: every "no findings" wording says "verified" above the section.
+    #[test]
+    fn render_review_body_never_says_no_findings_above_an_unverified_section() {
+        let unverified = [unverified_at("src/a.rs", 2, "Unconfirmed: Race", "d")];
+        let failed = crate::finding::ReviewIncomplete {
+            files_failed: vec!["src/b.rs".into()],
+            ..Default::default()
+        };
+        let axes = crate::finding::ReviewIncomplete {
+            axes_failed: 1,
+            axes_total: 3,
+            ..Default::default()
+        };
+        let judge = crate::finding::ReviewIncomplete {
+            judge_failed: vec!["src/b.rs".into()],
+            ..Default::default()
+        };
+        for (incomplete, carried, expected) in [
+            (
+                Some(&failed),
+                0,
+                "No verified findings from the files that were reviewed.\n",
+            ),
+            (
+                Some(&axes),
+                0,
+                "No verified findings from the axes that completed.\n",
+            ),
+            (
+                Some(&judge),
+                0,
+                "No verified findings, but the judge did not rule on all of them.\n",
+            ),
+            (None, 2, "No new verified findings.\n"),
+        ] {
+            let body = render_review_body(
+                "<!-- m -->",
+                &[],
+                &[],
+                "0.39.0",
+                incomplete,
+                carried,
+                &unverified,
+            );
+            assert!(body.contains(expected), "{expected}: {body}");
+            // Without unverified findings the wording is what it was.
+            let plain =
+                render_review_body("<!-- m -->", &[], &[], "0.39.0", incomplete, carried, &[]);
+            assert!(
+                plain.contains(&expected.replace("verified ", "")),
+                "{plain}"
+            );
+        }
+    }
+
+    /// #896: a list of findings outside the changed lines that would fill
+    /// the body leaves room for the unverified section, so the whole body
+    /// stays within the limit and the section is still closed.
+    #[test]
+    fn render_review_body_stays_within_the_limit_with_both_lists_full() {
+        let outside: Vec<Finding> = (0..500)
+            .map(|i| {
+                FindingBuilder::new()
+                    .title(&format!("Finding {i}"))
+                    .description(&"x".repeat(200))
+                    .build()
+            })
+            .collect();
+        let unverified: Vec<ReviewFinding> = (0..500)
+            .map(|i| unverified_at("src/a.rs", i + 1, "Unconfirmed: t", &"y".repeat(200)))
+            .collect();
+        let body = render_review_body("<!-- m -->", &[], &outside, "0.39.0", None, 0, &unverified);
+        assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
+        assert!(
+            body.contains("additional findings omitted"),
+            "the first list was cut"
+        );
+        assert!(body.contains("<summary>Unverified findings (500)</summary>"));
+        assert!(body.ends_with("\n</details>\n\n"), "the section is closed");
+    }
+
+    /// #896: the section is bounded by the review body limit and says how
+    /// many it left out; a long description is cut to one short line, and a
+    /// name in it cannot mention a user.
+    #[test]
+    fn render_review_body_bounds_the_unverified_section() {
+        let many: Vec<ReviewFinding> = (0..2000)
+            .map(|i| {
+                unverified_at(
+                    "src/a.rs",
+                    i + 1,
+                    &format!("Unconfirmed: finding {i}"),
+                    &format!("ask @octocat {}", "x".repeat(1000)),
+                )
+            })
+            .collect();
+        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &many);
+        assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
+        assert!(body.contains("<summary>Unverified findings (2000)</summary>"));
+        assert!(body.ends_with("\n</details>\n\n"), "the section is closed");
+        let listed = body.matches("\n- `src/a.rs:").count();
+        assert!(listed > 50 && listed < 2000, "{listed}");
+        assert!(
+            body.contains(&format!(
+                "- and {} more; see the review's JSON output.",
+                2000 - listed
+            )),
+            "{listed}"
+        );
+        let first = body
+            .lines()
+            .find(|l| l.starts_with("- `src/a.rs:1`"))
+            .unwrap();
+        assert!(first.chars().count() < 320, "{first}");
+        assert!(first.contains("ask `@octocat` x"), "{first}");
+        assert!(first.ends_with("..."), "{first}");
     }
 
     #[test]
@@ -1828,6 +2111,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
         // #572: the two inline findings are now passed as findings rather
@@ -1847,6 +2131,7 @@ mod tests {
             "0.27.0",
             None,
             0,
+            &[],
         );
         assert!(body.contains("## Quorum Review"));
         assert!(body.contains("3 findings"));
@@ -1890,6 +2175,7 @@ mod tests {
                 prompt_family: None,
                 skill_run_id: None,
                 clamped_from_severity: None,
+                verify_verdict: None,
                 folded: vec![],
             })
             .collect();
@@ -1900,6 +2186,7 @@ mod tests {
             "0.27.0",
             None,
             0,
+            &[],
         );
         assert!(body.len() <= 60_000);
         assert!(body.contains("additional findings omitted"));
@@ -2028,6 +2315,7 @@ mod tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         }
     }
@@ -2272,6 +2560,7 @@ mod integration_tests {
             prompt_family: None,
             skill_run_id: None,
             clamped_from_severity: None,
+            verify_verdict: None,
             folded: vec![],
         };
 
@@ -3142,9 +3431,11 @@ mod integration_tests {
         );
     }
 
-    /// #882: an unconfirmed `--deep` finding's label is part of its title,
-    /// so the inline comment shows it and `feedback --pull` reads the same
-    /// title (label included) back, which the review log then matches.
+    /// #882: an "Unconfirmed: " label is part of a title, so an inline
+    /// comment shows it and `feedback --pull` reads the same title (label
+    /// included) back, which the review log then matches. Since #896 a
+    /// finding carrying the unconfirmed verdict gets no inline comment; this
+    /// holds for comments already on a PR and for JSON without the field.
     #[test]
     fn an_unconfirmed_title_round_trips_through_the_inline_comment() {
         let mut f = finding_spanning(7, 7);
@@ -3306,7 +3597,7 @@ mod integration_tests {
     #[test]
     fn carried_findings_are_reported_after_the_counts_and_when_nothing_is_new() {
         let marker = "<!-- quorum-review-marker:v1 -->";
-        let none_new = render_review_body(marker, &[], &[], "0.31.0", None, 2);
+        let none_new = render_review_body(marker, &[], &[], "0.31.0", None, 2, &[]);
         assert!(none_new.contains("No new findings."), "{none_new}");
         assert!(!none_new.contains("No findings."), "{none_new}");
         assert!(
@@ -3315,7 +3606,15 @@ mod integration_tests {
         );
 
         let f = finding_spanning(7, 7);
-        let some_new = render_review_body(marker, std::slice::from_ref(&f), &[], "0.31.0", None, 1);
+        let some_new = render_review_body(
+            marker,
+            std::slice::from_ref(&f),
+            &[],
+            "0.31.0",
+            None,
+            1,
+            &[],
+        );
         let counts = some_new
             .find("1 findings (")
             .expect("summary counts present");
