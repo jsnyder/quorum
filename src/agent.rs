@@ -701,6 +701,26 @@ struct ListedCandidate {
     described: bool,
 }
 
+/// Whether the candidate's `file`, taken relative to an ancestor of the
+/// reviewed file (or as given), is the reviewed file itself: the model may
+/// name a symlink to it. `canonical` is the reviewed file's canonical path.
+fn resolves_to(
+    candidate_file: Option<&str>,
+    file_path: &str,
+    canonical: Option<&std::path::Path>,
+) -> bool {
+    let (Some(file), Some(target)) = (candidate_file, canonical) else {
+        return false;
+    };
+    let file = std::path::Path::new(file.trim());
+    let reviewed = std::path::Path::new(file_path);
+    // ponytail: one canonicalize per ancestor, only for verdicts that
+    // would otherwise be dropped.
+    std::iter::once(std::path::Path::new(""))
+        .chain(reviewed.ancestors().skip(1))
+        .any(|base| std::fs::canonicalize(base.join(file)).is_ok_and(|p| p == target))
+}
+
 /// Whether a JSON value holds any non-blank text.
 fn has_text(v: &serde_json::Value) -> bool {
     match v {
@@ -862,8 +882,9 @@ fn parse_verdicts(
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
     let n = candidate_files.len();
-    let canonical = std::fs::canonicalize(file_path)
-        .ok()
+    let canonical_path = std::fs::canonicalize(file_path).ok();
+    let canonical = canonical_path
+        .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
@@ -923,6 +944,7 @@ fn parse_verdicts(
             && !canonical
                 .as_deref()
                 .is_some_and(|p| in_file_under_review(candidate_file, p))
+            && !resolves_to(candidate_file, file_path, canonical_path.as_deref())
         {
             // Only the file under review gets findings; one the model
             // attached anyway would land on unrelated lines.
@@ -3232,6 +3254,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!((findings.len(), counts.other_file), (1, 0));
+    }
+
+    /// The reverse: the model names a symlink to the reviewed file. The
+    /// candidate path is resolved against the reviewed file's ancestors
+    /// (quorum on #884).
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_naming_a_symlink_to_the_file_under_review_is_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src/a.rs"), dir.path().join("alias.rs"))
+            .unwrap();
+        std::fs::write(dir.path().join("b.rs"), "fn b() {}\n").unwrap();
+        let reviewed = dir.path().join("src/a.rs");
+        let verdict = r#"[{"verdict":"confirmed","finding":{"title":"t","description":"d","severity":"high","category":"c","line_start":1,"line_end":1}}]"#;
+        let kept = |candidate: &str| {
+            let mut counts = CandidateCounts {
+                candidates: 1,
+                ..CandidateCounts::default()
+            };
+            parse_verdicts(
+                verdict,
+                "m",
+                &[Some(candidate.to_string())],
+                reviewed.to_str().unwrap(),
+                &mut counts,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(kept("alias.rs"), 1);
+        assert_eq!(kept("b.rs"), 0);
     }
 
     #[test]
