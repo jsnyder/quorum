@@ -45,3 +45,37 @@ A case whose review exits 3, or prints `skill axes failed`, is **errored**, not 
 | claude-opus-5-5 | 3 | 11 | 60 |
 
 Caveats: mastra is 25 of 39 defects. The Claude runs lost 8-12% of axis calls (opus to concurrency, fable to the 300 s total timeout; `run_models.sh` now runs them at `--jobs 1` with `QUORUM_HTTP_TIMEOUT=900`). Claude models get the `anthropic` prompt family, so prompt and model are confounded. The ±3-line window misses correct findings anchored elsewhere.
+
+## Lanes corpus: `cases_lanes.json` (non-correctness defects)
+
+`cases.json` is almost all correctness bugs, so it cannot show whether the security, performance or testing axes find anything. `cases_lanes.json` is a second, smaller set in the same format, restricted to those three lanes.
+
+19 cases, 20 defects, PRs merged November-December 2026 (comments after the `cases.json` window, so the two sets share no defect):
+
+| lane | defects | Rust | TS/JS | Python |
+|---|---:|---:|---:|---:|
+| security | 7 | 1 | 4 | 2 |
+| performance | 7 | 1 | 4 | 2 |
+| testing | 6 | 0 | 4 | 2 |
+
+By repo: mastra 9, litellm 6, twenty 3, biome 2. Reviewers: coderabbitai 11, greptile-apps 4, cursor 2, twenty-ci-bot-public 2, one human. Difficulty 4 hard / 15 medium / 1 easy; 14 need context from other files.
+
+Selection, by hand (there is no `mine.py`/`triage.py` pass behind this file): a top-level review comment on a merged PR, on lines the PR added, at the commit the comment was made on; a later commit in the same PR changed those lines; and the comment, the code at that commit and the fixing diff were each read to confirm the fix addresses the comment. Dropped: comments whose fix was unrelated or absent, defects that are plain correctness bugs (a security lint with a false negative is a correctness bug of the lint), and a PR whose fix arrived by force-push.
+
+Extra keys, which `run_cases.py` ignores (it reads only `id`, `repo`, `pr`, `commit`, `base` and each defect's `path`, `start_line`, `line`, `url`):
+
+| key | on | what |
+|---|---|---|
+| `lane` | case and defect | `security`, `performance` or `testing`; `category` repeats it |
+| `fix_commit` | defect | the commit in the same PR that fixed it |
+| `fix` | defect | what that commit did, as the reason the defect is counted real |
+| `reviewer` | defect | who left the comment |
+| `comment_start_line` | defect | only where `start_line` was widened: GitHub anchors a comment on the last line of a block, and two defects start more than 3 lines above it |
+
+Run it like the main set (spends money, one live review per case):
+
+```bash
+python3 eval/real/run_cases.py eval/real/cases_lanes.json --model gpt-6.1-terra --quorum target/release/quorum > lanes.json
+```
+
+The default axes are correctness, security and testing-antipatterns; add `--quorum-arg --axes --quorum-arg default,performance` to give the performance lane its axis. Score per lane by joining `hits[].url` to the defect's `lane`; the summary line is over all 20. The position-match caveat above applies unchanged, and 6-7 defects per lane is enough to see "finds some" against "finds none", not to rank models.

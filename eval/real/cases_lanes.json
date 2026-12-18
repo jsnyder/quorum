@@ -1,0 +1,494 @@
+[
+ {
+  "id": "biome-12798-14715ec",
+  "repo": "biomejs/biome",
+  "pr": 12798,
+  "commit": "14715ec98d86e3abede147fcc1177d598f8b5b03",
+  "base": "13a1ad1de8b57184c875bc43a0d9180311c07038",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "crates/biome_frameworks/src/config_value.rs",
+    "start_line": 184,
+    "line": 196,
+    "url": "https://github.com/biomejs/biome/pull/12798#discussion_r4431624070",
+    "title": "Reject package names that are not valid npm names.",
+    "bug": "package_name accepts specifiers with `..` segments or backslashes, so the host's node_modules lookup can read a package.json outside node_modules (path traversal).",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "929f456745e3805c7534e7fc9e2a3016915c68fa",
+    "fix": "Fix replaces the hand-rolled split with the resolver's package_specifier_parts validation."
+   }
+  ]
+ },
+ {
+  "id": "twenty-33597-e394684",
+  "repo": "twentyhq/twenty",
+  "pr": 33597,
+  "commit": "e39468476f1761f7bdc95cbd344656cebe263873",
+  "base": "26a261a95119661ddbcc4fb0402acd78c3288633",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "packages/twenty-server/src/engine/core-modules/logic-function/logic-function-drivers/constants/executor/error-causes.mjs",
+    "start_line": 22,
+    "line": 22,
+    "url": "https://github.com/twentyhq/twenty/pull/33597#discussion_r4947176268",
+    "title": "Truncate after redaction, not before.",
+    "bug": "Error descriptions are cut to 500 chars in the executor before the server redacts secrets, so a secret straddling the cut survives partly unredacted.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "thomtrp",
+    "fix_commit": "c7b160bf8fbe789b675a36eeab66e3b0e48c12a4",
+    "fix": "Fix removes the truncation from the executor so redaction sees the whole text."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33488-dfc1059",
+  "repo": "mastra-ai/mastra",
+  "pr": 33488,
+  "commit": "dfc105944893a5def9a35882f2de24e0b1ffddad",
+  "base": "bcb7d6d68a96bf542103c2d06cce6fe01ff9520f",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "mastracode/factory/src/routes/source-control-sessions.ts",
+    "start_line": 1066,
+    "line": 1066,
+    "url": "https://github.com/mastra-ai/mastra/pull/33488#discussion_r4931957428",
+    "title": "Generated titles can read or rename another Factory's conversation.",
+    "bug": "The generated-title route picks the newest thread whose resourceId equals the session id without the ownership filter manual naming applies, so a caller can read and rename another Factory's conversation.",
+    "difficulty": "hard",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "5aa5ad0e0b313e61c62d4a27f4795e6aa7db7d61",
+    "fix": "Fix selects through newestOwnThread, which applies the ownership filter."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33063-368f5d3",
+  "repo": "mastra-ai/mastra",
+  "pr": 33063,
+  "commit": "368f5d3b64185b41548c33025df41c43733c2339",
+  "base": "92e5ec42a3365dea96f0b1699e9e534941408009",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "auth/workos/src/agent-identity.ts",
+    "start_line": 294,
+    "line": 294,
+    "url": "https://github.com/mastra-ai/mastra/pull/33063#discussion_r4907855620",
+    "title": "Tokens without `sub_profile: \"ai_agent\"` can authenticate as agents.",
+    "bug": "verifyToken accepts any token with a non-empty agent_blueprint_id even when sub_profile is not ai_agent, so a user token carrying that claim authenticates as an agent.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "58011fcee077f4e7c6404a930cb59593e41a17fe",
+    "fix": "Fix requires sub_profile === 'ai_agent' unconditionally."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33352-fb2c753",
+  "repo": "mastra-ai/mastra",
+  "pr": 33352,
+  "commit": "fb2c75374b1e8db70c013d86209e7a9a040a278e",
+  "base": "009112fb5afbbcc27573cd7177bdd0afbe383660",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "packages/core/src/agent/durable/workflows/steps/llm-execution.ts",
+    "start_line": 1361,
+    "line": 1361,
+    "url": "https://github.com/mastra-ai/mastra/pull/33352#discussion_r4923233648",
+    "title": "Unprocessed custom data can be saved to memory after registry eviction.",
+    "bug": "When the run's registry entry has lost its processor states, custom data parts are persisted to memory before output processors (e.g. redaction) run, so memory keeps the unredacted part.",
+    "difficulty": "hard",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "e04918b38c4a9e896204e779579858c82796d8bf",
+    "fix": "Fix persists only when there are no output processors to run."
+   }
+  ]
+ },
+ {
+  "id": "litellm-59069-b42483e",
+  "repo": "BerriAI/litellm",
+  "pr": 59069,
+  "commit": "b42483e5bf0258b88ed9fefd17db49ae8231d6eb",
+  "base": "8280f5501a768b78f6ed2d76d4b70fd9b777ab70",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "litellm/rerank_api/main.py",
+    "start_line": 205,
+    "line": 207,
+    "url": "https://github.com/BerriAI/litellm/pull/59069#discussion_r4941654827",
+    "title": "Vertex credential alias still logged",
+    "bug": "The rerank debug-log filter drops vertex_credentials but not the accepted alias vertex_ai_credentials, so service-account credentials are logged.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "cursor[bot]",
+    "fix_commit": "ba3e1eae24867e29a0efc48558fd9c7256603757",
+    "fix": "Fix replaces the name deny-list with _params_safe_to_log, which masks credential-named keys.",
+    "comment_start_line": 207
+   }
+  ]
+ },
+ {
+  "id": "litellm-54280-477fcb0",
+  "repo": "BerriAI/litellm",
+  "pr": 54280,
+  "commit": "477fcb01bbf994456502c367c239512dbe813b5b",
+  "base": "356f3978ddde1faa931bf9b72d8fb5b4e9c57243",
+  "lane": "security",
+  "defects": [
+   {
+    "path": "litellm/proxy/image_endpoints/endpoints.py",
+    "start_line": 363,
+    "line": 366,
+    "url": "https://github.com/BerriAI/litellm/pull/54280#discussion_r4921969286",
+    "title": "Error headers expose credentials",
+    "bug": "Headers from a failure hook's replacement HTTPException are merged back after credential headers were stripped, so Authorization-style headers are relayed to the image caller.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "security",
+    "lane": "security",
+    "reviewer": "greptile-apps[bot]",
+    "fix_commit": "07d0c72d344023ba65751aa861f78bebb996831d",
+    "fix": "Fix passes only failure_headers to the shared helper."
+   }
+  ]
+ },
+ {
+  "id": "biome-13418-dd17f5f",
+  "repo": "biomejs/biome",
+  "pr": 13418,
+  "commit": "dd17f5f095c5d9fbedfe7bbe8601208ea2937456",
+  "base": "16aaa88bb3fb45d041f1efd93ebaab26159ff5d8",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "crates/biome_html_parser/src/lexer/mod.rs",
+    "start_line": 2217,
+    "line": 2217,
+    "url": "https://github.com/biomejs/biome/pull/13418#discussion_r4693716588",
+    "title": "Calculate trailing whitespace only when classifying `<`.",
+    "bug": "The per-byte callback computes the trailing-whitespace slice of everything before the cursor on every byte, so a run of N spaces costs O(N^2) in the lexer.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "62232125bb233972f1a22dc5d76f532b9ddb2e23",
+    "fix": "Fix moves the computation into the `<` branch that uses it."
+   }
+  ]
+ },
+ {
+  "id": "twenty-33269-83d01f2",
+  "repo": "twentyhq/twenty",
+  "pr": 33269,
+  "commit": "83d01f21c2445e70f5d51c0547e2afeb041a619a",
+  "base": "5d780b05e18531f0319a5063277945281a84a22f",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "packages/twenty-server/src/modules/emailing/services/campaign-image.service.ts",
+    "start_line": 229,
+    "line": 229,
+    "url": "https://github.com/twentyhq/twenty/pull/33269#discussion_r4913450497",
+    "title": "No DB call per loop iteration: storeFile looks up the application per file.",
+    "bug": "storeFile runs once per image and issues two application lookups (DB queries) each time instead of fetching the workspace application once.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "twenty-ci-bot-public[bot]",
+    "fix_commit": "6e6fb5a565b1e32b62bc46e94af0fdb7bf155cc6",
+    "fix": "Fix fetches the workspace application once before iterating images."
+   }
+  ]
+ },
+ {
+  "id": "twenty-33148-edfd374",
+  "repo": "twentyhq/twenty",
+  "pr": 33148,
+  "commit": "edfd374d078d8cadff7564cfa7428bc030c53613",
+  "base": "caa9cad3d924ac23f49b1ec8d07a83aa9d452314",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "packages/twenty-server/src/engine/core-modules/application/application-tools/services/application-tools.service.ts",
+    "start_line": 201,
+    "line": 201,
+    "url": "https://github.com/twentyhq/twenty/pull/33148#discussion_r4898971942",
+    "title": "No DB call per loop iteration: findFlatApplicationVariables per application.",
+    "bug": "Listing installed applications calls findFlatApplicationVariables (a DB query) once per application: N+1.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "twenty-ci-bot-public[bot]",
+    "fix_commit": "df3eae6c1c8ff6994fd9ff52d6c7aa633ee0e83b",
+    "fix": "Fix loads flatApplicationVariableMaps once from the workspace cache and passes it to each call."
+   }
+  ]
+ },
+ {
+  "id": "mastra-30569-f36a139",
+  "repo": "mastra-ai/mastra",
+  "pr": 30569,
+  "commit": "f36a1396c3262b277ddcfe7359f0d91aab6e143e",
+  "base": "6671dad3b3aafaf397278aafa19192c5f0907778",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "mastracode/factory/src/integrations/platform/github/switch.ts",
+    "start_line": 260,
+    "line": 260,
+    "url": "https://github.com/mastra-ai/mastra/pull/30569#discussion_r4979615961",
+    "title": "Scan only connections this org can keep.",
+    "bug": "status/switch/refresh scan every active app connection in the project (a token mint plus a repository listing each) and discard other orgs' results afterwards, so cost grows with all orgs' connections.",
+    "difficulty": "hard",
+    "needs_other_files": true,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "c10d133c84d53b67d5e4cb2806441a512cc2e910",
+    "fix": "Fix filters to scannable(connections, {claimed, legacy}) before scanning."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33283-c96bbeb",
+  "repo": "mastra-ai/mastra",
+  "pr": 33283,
+  "commit": "c96bbeb30476d92af1280f7717002d1f2f50b1f0",
+  "base": "7f57c2671c02f5055f562cea8d332bd88d01ef3d",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "packages/playground-ui/src/domains/llm/model-picker-labs.ts",
+    "start_line": 86,
+    "line": 86,
+    "url": "https://github.com/mastra-ai/mastra/pull/33283#discussion_r4916857405",
+    "title": "Append entries to the existing lab bucket.",
+    "bug": "groupByLab rebuilds the lab's array with a spread on every insertion, copying all earlier entries: quadratic in the lab's size.",
+    "difficulty": "easy",
+    "needs_other_files": false,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "a9616d185ca6db1d4178456dbbcaa7e96dcbf09a",
+    "fix": "Fix creates each bucket once and appends with push."
+   }
+  ]
+ },
+ {
+  "id": "litellm-58821-081c742",
+  "repo": "BerriAI/litellm",
+  "pr": 58821,
+  "commit": "081c74247df42707d12abe838772b5a8e41fdae3",
+  "base": "a4b8b27c8b8c301aea20e9aa6c5e4f834ba64198",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "litellm/proxy/guardrails/guardrail_hooks/presidio.py",
+    "start_line": 206,
+    "line": 212,
+    "url": "https://github.com/BerriAI/litellm/pull/58821#discussion_r4950087914",
+    "title": "Placeholder prefixes allocate quadratic memory",
+    "bug": "_placeholder_starts materializes every proper prefix of every pii_tokens key, so memory grows with the square of a client-supplied key's length, built synchronously on the event loop.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "cursor[bot]",
+    "fix_commit": "0315fb97b98db4b2e2ae5fa5d3f4e9aa016149bb",
+    "fix": "Fix stores the sorted keys and uses bisect instead of a prefix set.",
+    "comment_start_line": 212
+   }
+  ]
+ },
+ {
+  "id": "litellm-58449-52f8fae",
+  "repo": "BerriAI/litellm",
+  "pr": 58449,
+  "commit": "52f8fae88352218036da1afc4185fdf2e9967178",
+  "base": "6b8efa28318031ffc704d1f90df0aefaede244fe",
+  "lane": "performance",
+  "defects": [
+   {
+    "path": "litellm/proxy/discovery_endpoints/skill_hub_auto_refresh.py",
+    "start_line": 162,
+    "line": 162,
+    "url": "https://github.com/BerriAI/litellm/pull/58449#discussion_r4959423430",
+    "title": "Secret reads stall requests",
+    "bug": "refresh_cached_skills is async but calls _configured_host_tokens synchronously; with a remote secret manager that is a blocking network read on the event loop.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "performance",
+    "lane": "performance",
+    "reviewer": "greptile-apps[bot]",
+    "fix_commit": "5f1cea55d7a103e8561b72cd9d75562a9ef57339",
+    "fix": "Fix wraps the call in asyncio.to_thread."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33605-fcd9ec0",
+  "repo": "mastra-ai/mastra",
+  "pr": 33605,
+  "commit": "fcd9ec0f809538c9e1038f1ff15bb58ae0800d1f",
+  "base": "097545f7990c628bee148385cfd401b45445d41d",
+  "lane": "testing",
+  "defects": [
+   {
+    "path": "packages/mcp/src/client/process-hooks.test.ts",
+    "start_line": 298,
+    "line": 301,
+    "url": "https://github.com/mastra-ai/mastra/pull/33605#discussion_r4939226063",
+    "title": "Assert connection teardown in the real-owner regression test.",
+    "bug": "The test asserts only the fixture's log lines and exit code, which the fixture prints regardless of whether Mastra.shutdown() closed the MCP connections; it cannot fail when teardown is removed.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "8870449c2100e29569b5d3a115ca14925316b633",
+    "fix": "Fix adds assertions on the connections' state before and after shutdown."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33063-cc428ce",
+  "repo": "mastra-ai/mastra",
+  "pr": 33063,
+  "commit": "cc428ce351dc0d379693442703fa92da9ec34628",
+  "base": "92e5ec42a3365dea96f0b1699e9e534941408009",
+  "lane": "testing",
+  "defects": [
+   {
+    "path": "auth/workos/src/agent-identity.test.ts",
+    "start_line": 193,
+    "line": 193,
+    "url": "https://github.com/mastra-ai/mastra/pull/33063#discussion_r4907569512",
+    "title": "Use an autonomous mint to test cache-refill protection.",
+    "bug": "The cache-refill test uses a delegated request, which never has a cache key, so it passes with both cache-write guards removed from getToken.",
+    "difficulty": "hard",
+    "needs_other_files": true,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "ff9efa3addd758deab4fbfba3e3aeb701e0e1a43",
+    "fix": "Fix switches the in-flight request to an autonomous mint that has a cache key."
+   }
+  ]
+ },
+ {
+  "id": "mastra-33141-5bca71a",
+  "repo": "mastra-ai/mastra",
+  "pr": 33141,
+  "commit": "5bca71a765392bfa7abac8ad084a7dec6cded108",
+  "base": "29ccfe1355c297cf7c55ee262dfc9d485f70f912",
+  "lane": "testing",
+  "defects": [
+   {
+    "path": "integrations/opencode/src/server/__tests__/turn-coverage.test.ts",
+    "start_line": 287,
+    "line": 288,
+    "url": "https://github.com/mastra-ai/mastra/pull/33141#discussion_r4900184250",
+    "title": "Require observation content in the progress-failure request.",
+    "bug": "The uniqueness assertion compares set size with array length of observation chunks, which is 0 == 0 when every observation part is missing.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "4844945c692a74304997ed47d70db8cfe359d994",
+    "fix": "Fix adds an assertion that the expected observation text is present exactly once."
+   },
+   {
+    "path": "integrations/opencode/src/server/__tests__/model.test.ts",
+    "start_line": 120,
+    "line": 120,
+    "url": "https://github.com/mastra-ai/mastra/pull/33141#discussion_r4900184247",
+    "title": "Assert the ten-minute deadline from the start of host generation.",
+    "bug": "The 10-minute deadline test advances up to 30 simulated minutes and accepts settlement anywhere in that window, so a 15-minute deadline would pass.",
+    "difficulty": "medium",
+    "needs_other_files": false,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "coderabbitai[bot]",
+    "fix_commit": "4844945c692a74304997ed47d70db8cfe359d994",
+    "fix": "Fix asserts not settled at 590 s, then settled within the next 30 s."
+   }
+  ]
+ },
+ {
+  "id": "litellm-59345-be9a326",
+  "repo": "BerriAI/litellm",
+  "pr": 59345,
+  "commit": "be9a32687637f3f31b6098e2fe8ee874e6bbb7b7",
+  "base": "49d5921e53f81e0707640680b6f8156b20169a7f",
+  "lane": "testing",
+  "defects": [
+   {
+    "path": "tests/unit/google_genai/test_google_genai_handler.py",
+    "start_line": 649,
+    "line": 649,
+    "url": "https://github.com/BerriAI/litellm/pull/59345#discussion_r4956880916",
+    "title": "Tests mock LiteLLM code",
+    "bug": "The header tests replace litellm.acompletion (the project's own code) with AsyncMock, skipping the code that receives provider headers; they pass when that code breaks.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "greptile-apps[bot]",
+    "fix_commit": "316ddfbe9bb4e943403888abc9fe1a7787aaf35d",
+    "fix": "Fix drives the real completion path against a respx-mocked upstream."
+   }
+  ]
+ },
+ {
+  "id": "litellm-59298-bcb1af1",
+  "repo": "BerriAI/litellm",
+  "pr": 59298,
+  "commit": "bcb1af1e065525683769a01cc89b5d7b112c6690",
+  "base": "a342c01b3f2b70ed69f5abdf090f5f6697ea567f",
+  "lane": "testing",
+  "defects": [
+   {
+    "path": "tests/integration/authorization/test_team_admin_gate.py",
+    "start_line": 887,
+    "line": 889,
+    "url": "https://github.com/BerriAI/litellm/pull/59298#discussion_r4955511550",
+    "title": "Test misses saved team models",
+    "bug": "The no-row-written assertion queries by model_name, but team models store the public name in model_info and a generated model_name, so the query is empty even if a row was written.",
+    "difficulty": "medium",
+    "needs_other_files": true,
+    "category": "testing",
+    "lane": "testing",
+    "reviewer": "greptile-apps[bot]",
+    "fix_commit": "2fe0710d20f17dd1adee40223949fb9935669cfc",
+    "fix": "Fix asserts through _model_rows(name), which checks both names."
+   }
+  ]
+ }
+]
