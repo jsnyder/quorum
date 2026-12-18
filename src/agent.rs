@@ -732,9 +732,11 @@ fn has_text(v: &serde_json::Value) -> bool {
 }
 
 /// Whether a candidate's `file` names the file under review: no file, or
-/// one path a component-wise suffix of the other (the model may write
-/// `src/a.rs` for `/repo/src/a.rs`, or the reverse). A bare `a.rs` matches
-/// any `a.rs`, which errs toward owing a finding.
+/// a component-wise suffix of the reviewed path (the model may write
+/// `src/a.rs` for `/repo/src/a.rs`). Not the reverse: reviewing `src/a.rs`,
+/// `vendor/src/a.rs` is another file. `parse_verdicts` also resolves the
+/// candidate on disk ([`resolves_to`]), for symlinks and absolute paths. A bare `a.rs` matches any `a.rs`, which
+/// errs toward owing a finding.
 fn in_file_under_review(candidate_file: Option<&str>, file_path: &str) -> bool {
     let Some(file) = candidate_file.map(str::trim).filter(|f| !f.is_empty()) else {
         return true;
@@ -755,9 +757,8 @@ fn in_file_under_review(candidate_file: Option<&str>, file_path: &str) -> bool {
             })
             .collect()
     };
-    let (a, b) = (parts(file), parts(file_path));
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    !short.is_empty() && long.ends_with(&short)
+    let candidate = parts(file);
+    !candidate.is_empty() && parts(file_path).ends_with(&candidate)
 }
 
 /// One verdict from the verify turn.
@@ -882,10 +883,7 @@ fn parse_verdicts(
     counts: &mut CandidateCounts,
 ) -> anyhow::Result<Vec<Finding>> {
     let n = candidate_files.len();
-    let canonical_path = std::fs::canonicalize(file_path).ok();
-    let canonical = canonical_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
+    let canonical = std::fs::canonicalize(file_path).ok();
     let items = extract_json(text)
         .and_then(|v| json_list(v, "verdicts"))
         .ok_or_else(|| anyhow::anyhow!("agent: verify turn did not answer with a JSON array"))?;
@@ -938,13 +936,10 @@ fn parse_verdicts(
             ),
         };
         let candidate_file = candidate_files[c - 1].as_deref();
-        // The reviewed path may be a symlink; the model names what the
-        // tools resolved, so the canonical path counts too.
+        // Lexically, or on disk: the reviewed path or the candidate may be
+        // a symlink, or the candidate an absolute path.
         if !in_file_under_review(candidate_file, file_path)
-            && !canonical
-                .as_deref()
-                .is_some_and(|p| in_file_under_review(candidate_file, p))
-            && !resolves_to(candidate_file, file_path, canonical_path.as_deref())
+            && !resolves_to(candidate_file, file_path, canonical.as_deref())
         {
             // Only the file under review gets findings; one the model
             // attached anyway would land on unrelated lines.
@@ -3287,6 +3282,21 @@ mod tests {
         };
         assert_eq!(kept("alias.rs"), 1);
         assert_eq!(kept("b.rs"), 0);
+        // Relative reviewed path, absolute candidate: the same file.
+        let abs = std::fs::canonicalize("src/agent.rs").unwrap();
+        let mut counts = CandidateCounts {
+            candidates: 1,
+            ..CandidateCounts::default()
+        };
+        let found = parse_verdicts(
+            verdict,
+            "m",
+            &[Some(abs.to_string_lossy().into_owned())],
+            "src/agent.rs",
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
     }
 
     #[test]
@@ -3307,7 +3317,12 @@ mod tests {
                 "{other}"
             );
         }
-        assert!(in_file_under_review(Some("/repo/src/a.rs"), "src/a.rs"));
+        // The candidate must be a suffix of the reviewed path, not the
+        // reverse: reviewing `src/a.rs`, `vendor/src/a.rs` is another file
+        // (quorum on #884). An absolute candidate for a relative reviewed
+        // path is matched through the canonical path in `parse_verdicts`.
+        assert!(!in_file_under_review(Some("vendor/src/a.rs"), "src/a.rs"));
+        assert!(!in_file_under_review(Some("/repo/src/a.rs"), "src/a.rs"));
         // A path with `..` cannot be compared without resolving it, so it
         // owes a finding rather than claiming the other-file exemption
         // (CodeRabbit on #884).
