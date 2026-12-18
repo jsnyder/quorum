@@ -18,7 +18,66 @@ struct AccumulatorState<'a> {
     max_results: usize,
     total_bytes: &'a mut usize,
     byte_budget: usize,
+    /// Files this call left out because the repository keeps them from the
+    /// model (#891). Only `grep` counts any.
+    kept_from_model: usize,
 }
+
+/// The files a repository keeps from the model (#891), as the deep tools see
+/// them: `read_file` refuses one and `grep` does not search it, so its
+/// content cannot reach the provider through a tool call made while another
+/// file is reviewed. `list_files` still names it.
+///
+/// The decision itself is the caller's (`RepoScopes` in `main.rs`); this
+/// holds it as a predicate, with what it withheld, so one value shared by
+/// every registry of a run gives the run's totals.
+pub struct ModelExclusions {
+    excluded: Box<dyn Fn(&Path) -> bool + Send + Sync>,
+    refused_reads: std::sync::atomic::AtomicUsize,
+    grep_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+}
+
+impl ModelExclusions {
+    /// `excluded` is asked about canonical paths: the file a tool path
+    /// resolves to, so an alias (`..`, a symlink) is the file it names.
+    pub fn new(excluded: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            excluded: Box::new(excluded),
+            refused_reads: Default::default(),
+            grep_skipped: Default::default(),
+        }
+    }
+
+    /// `read_file` calls refused so far.
+    pub fn refused_reads(&self) -> usize {
+        self.refused_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn refuse_read(&self) {
+        self.refused_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn skip_in_grep(&self, canonical: PathBuf) {
+        self.grep_skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical);
+    }
+
+    /// Distinct files `grep` has left unsearched so far.
+    pub fn grep_skipped(&self) -> usize {
+        self.grep_skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+/// What the model is told when it asks for a file the repository keeps from
+/// it. A tool error, not a failed review.
+const KEPT_FROM_MODEL: &str = "kept from the model by the repository's review config";
 
 impl AccumulatorState<'_> {
     fn is_full(&self) -> bool {
@@ -41,6 +100,7 @@ pub struct ToolDefinition {
 pub struct ToolRegistry {
     root: PathBuf,
     read_scan_limit: u64,
+    exclusions: Option<std::sync::Arc<ModelExclusions>>,
 }
 
 /// See [`ToolRegistry::root_names`].
@@ -59,7 +119,21 @@ impl ToolRegistry {
         Self {
             root: root.to_path_buf(),
             read_scan_limit: READ_SCAN_LIMIT,
+            exclusions: None,
         }
+    }
+
+    /// Keep the files `exclusions` names out of `read_file` and `grep`.
+    pub fn with_exclusions(mut self, exclusions: std::sync::Arc<ModelExclusions>) -> Self {
+        self.exclusions = Some(exclusions);
+        self
+    }
+
+    /// The exclusions, when `canonical` is a file they keep from the model.
+    fn keeping(&self, canonical: &Path) -> Option<&ModelExclusions> {
+        self.exclusions
+            .as_deref()
+            .filter(|x| (x.excluded)(canonical))
     }
 
     #[cfg(test)]
@@ -214,6 +288,12 @@ impl ToolRegistry {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("path required"))?;
         let resolved = self.resolve_path(path_str)?;
+        if let Some(exclusions) = self.keeping(&resolved) {
+            exclusions.refuse_read();
+            anyhow::bail!(
+                "'{path_str}' is {KEPT_FROM_MODEL} (.quorum/review.toml); its content is not available to this review"
+            );
+        }
 
         let to_usize = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
         let start = args["start_line"].as_u64().map_or(1, to_usize).max(1);
@@ -379,14 +459,25 @@ impl ToolRegistry {
             max_results: max,
             total_bytes: &mut total_bytes,
             byte_budget: max_output_bytes,
+            kept_from_model: 0,
         };
         self.grep_recursive(&self.root, pattern, path_glob, &mut acc)?;
+        let kept = acc.kept_from_model;
 
-        if results.is_empty() {
-            Ok("No matches found.".into())
+        let found = if results.is_empty() {
+            "No matches found.".to_string()
         } else {
-            Ok(truncate(&results.join("\n"), max_output_bytes))
+            results.join("\n")
+        };
+        // The model should know the search was partial, so the note's room
+        // is taken from the matches. Only a budget smaller than the note
+        // itself drops it (it is never cut): the run's stderr note still
+        // counts the files.
+        let note = format!("\n[{kept} file(s) {KEPT_FROM_MODEL} were not searched]");
+        if kept == 0 || max_output_bytes < note.len() {
+            return Ok(truncate(&found, max_output_bytes));
         }
+        Ok(truncate(&found, max_output_bytes - note.len()) + &note)
     }
 
     fn grep_recursive(
@@ -436,6 +527,18 @@ impl ToolRegistry {
                         continue;
                     }
                 }
+                if self.exclusions.is_some() {
+                    // Asked about the canonical path, as `read_file` asks.
+                    // One that does not resolve is not searched either.
+                    let Ok(canonical) = path.canonicalize() else {
+                        continue;
+                    };
+                    if let Some(exclusions) = self.keeping(&canonical) {
+                        acc.kept_from_model += 1;
+                        exclusions.skip_in_grep(canonical);
+                        continue;
+                    }
+                }
                 if let Ok(content) = std::fs::read_to_string(&path) {
                     let rel = path.strip_prefix(&self.root).unwrap_or(&path);
                     for (i, line) in content.lines().enumerate() {
@@ -476,6 +579,7 @@ impl ToolRegistry {
             max_results: 200,
             total_bytes: &mut total_bytes,
             byte_budget: max_output_bytes,
+            kept_from_model: 0,
         };
         self.list_recursive(&dir, pattern, &mut acc)?;
 
@@ -1449,5 +1553,206 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, "src/index.ts");
+    }
+
+    // -- #891: files the repository keeps from the model --
+
+    /// `setup_repo` with a registry that keeps everything under `src/` from
+    /// the model. The predicate gets the canonical path, as the tools
+    /// resolve it.
+    fn registry_keeping_src(dir: &TempDir) -> (ToolRegistry, std::sync::Arc<ModelExclusions>) {
+        let kept = dir.path().canonicalize().unwrap().join("src");
+        let exclusions =
+            std::sync::Arc::new(ModelExclusions::new(move |p: &Path| p.starts_with(&kept)));
+        (
+            ToolRegistry::new(dir.path()).with_exclusions(exclusions.clone()),
+            exclusions,
+        )
+    }
+
+    #[test]
+    fn read_file_refuses_a_file_kept_from_the_model() {
+        let dir = setup_repo();
+        let (reg, exclusions) = registry_keeping_src(&dir);
+        let err = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "src/auth.py"}),
+                usize::MAX,
+            )
+            .expect_err("an excluded file must not be read")
+            .to_string();
+        assert!(
+            err.contains("kept from the model by the repository's review config"),
+            "{err}"
+        );
+        assert!(!err.contains("SECRET"), "{err}");
+        assert_eq!(exclusions.refused_reads(), 1);
+
+        // A file the predicate does not name reads as before, uncounted.
+        let ok = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "main.py"}),
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(ok.contains("def hello"));
+        assert_eq!(exclusions.refused_reads(), 1);
+    }
+
+    /// The predicate is asked about the file the path resolves to, so
+    /// neither `..` nor a symlink outside the excluded directory is a way in.
+    #[cfg(unix)]
+    #[test]
+    fn read_file_refuses_an_alias_of_a_file_kept_from_the_model() {
+        let dir = setup_repo();
+        std::os::unix::fs::symlink(dir.path().join("src/auth.py"), dir.path().join("alias.py"))
+            .unwrap();
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("docs/link")).unwrap();
+        let (reg, exclusions) = registry_keeping_src(&dir);
+        for path in ["alias.py", "docs/../src/auth.py", "docs/link/auth.py"] {
+            let got = reg.execute("read_file", &serde_json::json!({"path": path}), usize::MAX);
+            let err = got
+                .expect_err(&format!("{path} reaches an excluded file"))
+                .to_string();
+            assert!(err.contains("kept from the model"), "{path}: {err}");
+        }
+        assert_eq!(exclusions.refused_reads(), 3);
+    }
+
+    /// #895 gave a file more spellings than its root-relative path: from
+    /// the repository root, and absolute. Each resolves to the same file,
+    /// so each is refused.
+    #[test]
+    fn read_file_refuses_every_spelling_of_a_file_kept_from_the_model() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("signals/github");
+        let kept = root.canonicalize().unwrap().join("src/index.ts");
+        let exclusions = std::sync::Arc::new(ModelExclusions::new(move |p: &Path| p == kept));
+        let reg = ToolRegistry::new(&root).with_exclusions(exclusions.clone());
+        let absolute = root.join("src/index.ts");
+        for path in [
+            "src/index.ts",
+            "signals/github/src/index.ts",
+            absolute.to_str().unwrap(),
+        ] {
+            let err = read(&reg, path)
+                .expect_err(&format!("{path} reaches an excluded file"))
+                .to_string();
+            assert!(err.contains("kept from the model"), "{path}: {err}");
+        }
+        assert_eq!(exclusions.refused_reads(), 3);
+    }
+
+    #[test]
+    fn grep_skips_files_kept_from_the_model_and_says_so() {
+        let dir = setup_repo();
+        std::fs::write(dir.path().join("top.py"), "def login_page(): pass\n").unwrap();
+        let (reg, exclusions) = registry_keeping_src(&dir);
+        let result = reg
+            .execute("grep", &serde_json::json!({"pattern": "login"}), usize::MAX)
+            .unwrap();
+        assert!(result.contains("top.py:1:"), "{result}");
+        assert!(!result.contains("auth.py"), "{result}");
+        assert!(
+            result.ends_with(
+                "\n[2 file(s) kept from the model by the repository's review config were not searched]"
+            ),
+            "{result}"
+        );
+        assert_eq!(exclusions.grep_skipped(), 2);
+
+        // The same two files again: counted once per run, not per call.
+        let none = reg
+            .execute(
+                "grep",
+                &serde_json::json!({"pattern": "SECRET"}),
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(
+            none,
+            "No matches found.\n[2 file(s) kept from the model by the repository's review config were not searched]"
+        );
+        assert_eq!(exclusions.grep_skipped(), 2);
+        assert_eq!(exclusions.refused_reads(), 0);
+
+        // A file the glob already leaves out was not withheld by the config.
+        std::fs::write(dir.path().join("src/notes.md"), "login\n").unwrap();
+        let globbed = reg
+            .execute(
+                "grep",
+                &serde_json::json!({"pattern": "login", "path_glob": "*.py"}),
+                usize::MAX,
+            )
+            .unwrap();
+        assert!(globbed.contains("[2 file(s) kept"), "{globbed}");
+    }
+
+    /// The note's room comes out of the matches, so a full result still
+    /// says the search was partial. Only a budget smaller than the note
+    /// drops it, whole: it is never cut by the budget's truncation.
+    #[test]
+    fn grep_note_is_whole_or_absent_at_every_budget() {
+        let dir = setup_repo();
+        let (reg, _) = registry_keeping_src(&dir);
+        let note =
+            "\n[2 file(s) kept from the model by the repository's review config were not searched]";
+        for budget in 0..=250 {
+            let out = reg
+                .execute("grep", &serde_json::json!({"pattern": "def"}), budget)
+                .unwrap();
+            assert!(out.len() <= budget, "{} > {budget}: {out}", out.len());
+            if budget >= note.len() {
+                assert!(out.ends_with(note), "no note at {budget}: {out}");
+            } else {
+                assert!(!out.contains("[2 file"), "cut note at {budget}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn list_files_still_names_files_kept_from_the_model() {
+        let dir = setup_repo();
+        let (reg, exclusions) = registry_keeping_src(&dir);
+        let listed = reg
+            .execute("list_files", &serde_json::json!({}), usize::MAX)
+            .unwrap();
+        assert!(listed.contains("auth.py"), "{listed}");
+        assert_eq!(exclusions.refused_reads() + exclusions.grep_skipped(), 0);
+    }
+
+    /// With a predicate that keeps nothing, every tool answers byte for byte
+    /// what a registry without one answers.
+    #[test]
+    fn exclusions_that_keep_nothing_change_no_tool_output() {
+        let dir = setup_repo();
+        let plain = ToolRegistry::new(dir.path());
+        let exclusions = std::sync::Arc::new(ModelExclusions::new(|_: &Path| false));
+        let gated = ToolRegistry::new(dir.path()).with_exclusions(exclusions.clone());
+        for (tool, args) in [
+            ("read_file", serde_json::json!({"path": "src/auth.py"})),
+            ("grep", serde_json::json!({"pattern": "def"})),
+            ("grep", serde_json::json!({"pattern": "no such text"})),
+            ("list_files", serde_json::json!({})),
+        ] {
+            // Small budgets too: truncation is part of the output.
+            for budget in [usize::MAX, 0, 5, 16, 17, 40, 90] {
+                assert_eq!(
+                    gated.execute(tool, &args, budget).unwrap(),
+                    plain.execute(tool, &args, budget).unwrap(),
+                    "{tool} {args} at {budget}"
+                );
+            }
+        }
+        // Two registries would agree on a note both wrongly added: pin one.
+        let none = serde_json::json!({"pattern": "no such text"});
+        assert_eq!(
+            gated.execute("grep", &none, usize::MAX).unwrap(),
+            "No matches found."
+        );
+        assert_eq!(exclusions.refused_reads() + exclusions.grep_skipped(), 0);
     }
 }

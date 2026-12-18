@@ -13,7 +13,13 @@ const SRC: &str = "pub fn changed(text: &str) -> i32 {\n    text.parse::<i32>().
 /// given review config.
 fn project(config: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let proj = tempfile::tempdir().unwrap();
-    let root = proj.path();
+    let (src, test, fixture) = project_at(proj.path(), config);
+    (proj, src, test, fixture)
+}
+
+/// [`project`] in `root`, which is created.
+fn project_at(root: &Path, config: &str) -> (PathBuf, PathBuf, PathBuf) {
+    std::fs::create_dir_all(root).unwrap();
     std::fs::write(
         root.join("Cargo.toml"),
         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
@@ -33,7 +39,7 @@ fn project(config: &str) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     )
     .unwrap();
     std::fs::write(&fixture, SRC).unwrap();
-    (proj, src, test, fixture)
+    (src, test, fixture)
 }
 
 fn review(file: &Path, extra: &[&str]) -> (std::process::Output, Vec<serde_json::Value>) {
@@ -720,4 +726,178 @@ fn project_notes_reach_the_deep_agent() {
     let (_, sent) = deep_review(&[&src2], &[]);
     assert_eq!(sent.len(), 2);
     assert!(!system_message(&sent[0]).contains("Project notes"));
+}
+
+/// Every `role: tool` message in `sent`, joined: what the tools returned to
+/// the model.
+fn tool_results(sent: &[serde_json::Value]) -> String {
+    sent.iter()
+        .flat_map(|req| req["messages"].as_array().into_iter().flatten())
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap_or("").to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const PLANTED: &str = "pub fn planted_fixture_secret() -> i32 {\n    41\n}\n";
+
+/// A `--deep` review of `src/lib.rs` in which the model's first answer asks
+/// the tools for `fixtures/planted.rs` (holding `planted`): `read_file` by
+/// its path and by a `..` alias, and a `grep` that matches a line in it and
+/// one in `src/other.rs`. The project is at `under` below a temporary
+/// directory, and `setup` gets its root before the run.
+///
+/// `deep_tool_calls_excluded_file.json` is hand-written (a tool-call turn in
+/// the chat-completions shape); once the tool results are in the request,
+/// the mock answers `[]`. So three requests: the tool turn, the turn that
+/// answers it, the candidates turn.
+fn deep_review_reaching_for_fixture(
+    config: &str,
+    planted: &str,
+    under: &str,
+    setup: impl FnOnce(&Path),
+) -> (std::process::Output, Vec<serde_json::Value>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(under);
+    let (src, _test, fixture) = project_at(&root, config);
+    std::fs::write(&fixture, planted).unwrap();
+    std::fs::write(root.join("src/other.rs"), "// planted elsewhere\n").unwrap();
+    setup(&root);
+    let home = tempfile::tempdir().unwrap();
+    let (out, sent) = support::with_cassette_after_tool_calls(
+        home.path(),
+        "deep_tool_calls_excluded_file",
+        "judge_empty_verdicts",
+        |mut cmd| {
+            cmd.args(["review", "--json", "--skip-context7", "--deep"])
+                .arg(&src)
+                .output()
+                .unwrap()
+        },
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(sent.len(), 3, "{stderr}");
+    (out, sent, stderr)
+}
+
+const WITHHELD_NOTE: &str = "the deep agent's tools withheld them: 2 read_file call(s) refused, 1 file(s) not searched by grep.";
+
+/// #891: reviewing `src/lib.rs`, the deep agent asks its tools for a file a
+/// scope keeps from the model. None of its content is in any request; the
+/// model is told why; the run says so once and does not fail. Without the
+/// scope the same calls return the content, which is what makes the first
+/// half mean something.
+#[test]
+fn deep_tools_keep_an_excluded_file_from_the_model() {
+    let (out, sent, stderr) = deep_review_reaching_for_fixture(SCOPES, PLANTED, "", |_| {});
+    let tools = tool_results(&sent);
+    assert!(
+        !serde_json::to_string(&sent)
+            .unwrap()
+            .contains("planted_fixture_secret"),
+        "the excluded file's content reached the model:\n{tools}"
+    );
+    for path in ["fixtures/planted.rs", "src/../fixtures/planted.rs"] {
+        assert!(
+            tools.contains(&format!(
+                "Error: '{path}' is kept from the model by the repository's review config"
+            )),
+            "no refusal for {path}:\n{tools}"
+        );
+    }
+    // grep ran, matched the file that is not excluded, and said what it
+    // left out.
+    assert!(
+        tools.contains("src/other.rs:1: // planted elsewhere"),
+        "{tools}"
+    );
+    assert!(
+        tools.contains(
+            "[1 file(s) kept from the model by the repository's review config were not searched]"
+        ),
+        "{tools}"
+    );
+    // Said once, with the counts. A refused tool call is not a failed review.
+    assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
+    assert_ne!(out.status.code(), Some(3), "{stderr}");
+    assert!(scope_excluded(&out).is_empty(), "src/lib.rs was reviewed");
+
+    // No scopes: the same tool calls return the file, and nothing is noted.
+    let (_out, sent, stderr) = deep_review_reaching_for_fixture("", PLANTED, "", |_| {});
+    let tools = tool_results(&sent);
+    assert!(tools.contains("pub fn planted_fixture_secret()"), "{tools}");
+    assert!(tools.contains("fixtures/planted.rs:1:"), "{tools}");
+    assert!(!tools.contains("kept from the model"), "{tools}");
+    assert!(!stderr.contains("withheld"), "{stderr}");
+}
+
+fn reached_the_model(sent: &[serde_json::Value]) -> bool {
+    serde_json::to_string(sent)
+        .unwrap()
+        .contains("planted_fixture_secret")
+}
+
+const TEST_ONLY: &str = "[[scope]]\npaths = [\"fixtures/**\"]\naxes = [\"testing-antipatterns\"]\n";
+
+/// #891: the tools decide as the review does. A scope that leaves a file
+/// only a test-only axis keeps it from the model unless it is a test.
+#[test]
+fn deep_tools_keep_a_non_test_file_with_only_a_test_only_axis() {
+    let (_out, sent, stderr) = deep_review_reaching_for_fixture(TEST_ONLY, PLANTED, "", |_| {});
+    assert!(!reached_the_model(&sent), "{stderr}");
+    assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
+
+    // The same scope, and the fixture is a test: there is something to ask
+    // of it, so the tools may read it.
+    let a_test =
+        format!("{PLANTED}#[test]\nfn t() {{\n    assert_eq!(planted_fixture_secret(), 41);\n}}\n");
+    let (_out, sent, stderr) = deep_review_reaching_for_fixture(TEST_ONLY, &a_test, "", |_| {});
+    assert!(
+        tool_results(&sent).contains("pub fn planted_fixture_secret()"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("withheld"), "{stderr}");
+}
+
+/// #891: whether the fixture is a test is asked of its path in the
+/// repository, not of where the repository is checked out. Under a directory
+/// named `test`, every absolute path has a test component.
+#[test]
+fn deep_tools_do_not_take_a_checkout_under_test_for_a_test() {
+    let (_out, sent, stderr) =
+        deep_review_reaching_for_fixture(TEST_ONLY, PLANTED, "test/repo", |_| {});
+    assert!(!reached_the_model(&sent), "{stderr}");
+    assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
+}
+
+/// #891: a nested config governs the fixture, and the run did not validate
+/// it at startup (src/lib.rs is not under it). One that does not parse, or
+/// names an axis that does not exist, is not read as "no exclusions": the
+/// fixture is kept from the model, and the run names the config and exits 3.
+#[test]
+fn deep_tools_fail_closed_and_loudly_on_a_config_they_cannot_use() {
+    for (nested, why) in [
+        ("[[scope", "fixtures/.quorum/review.toml"),
+        (
+            "[[scope]]\npaths = [\"**\"]\naxes = [\"no-such-axis\"]\n",
+            "no-such-axis",
+        ),
+    ] {
+        let (out, sent, stderr) = deep_review_reaching_for_fixture("", PLANTED, "", |root| {
+            std::fs::create_dir_all(root.join("fixtures/.quorum")).unwrap();
+            std::fs::write(root.join("fixtures/.quorum/review.toml"), nested).unwrap();
+        });
+        assert!(!reached_the_model(&sent), "{nested}: {stderr}");
+        assert_eq!(stderr.matches(WITHHELD_NOTE).count(), 1, "{stderr}");
+        let named: Vec<&str> = stderr
+            .lines()
+            .filter(|l| l.starts_with("Error: ") && l.contains("met by the deep agent's tools"))
+            .collect();
+        assert_eq!(named.len(), 1, "said once:\n{stderr}");
+        assert!(
+            named[0].contains("fixtures/.quorum/review.toml") && named[0].contains(why),
+            "{stderr}"
+        );
+        assert_eq!(out.status.code(), Some(3), "{stderr}");
+    }
 }
