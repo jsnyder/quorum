@@ -28,6 +28,10 @@ pub type TokenCounter = dyn Fn(&str) -> usize;
 
 /// Build an [`InjectionPlan`] from two ranked streams (symbols and prose).
 ///
+/// Thresholds compare [`ScoredChunk::relevance`], not `score`: the streams
+/// arrive ordered by `score` (a fusion rank after multi-source merge), and
+/// the planner keeps that order.
+///
 /// The planner is pure: no I/O, no allocation outside the output.
 #[must_use]
 pub fn plan_injection(
@@ -43,12 +47,12 @@ pub fn plan_injection(
     // Step 2: filter each stream by tau.
     let symbols_passing: Vec<ScoredChunk> = symbol_hits
         .iter()
-        .filter(|c| c.score >= tau)
+        .filter(|c| c.relevance() >= tau)
         .cloned()
         .collect();
     let mut prose_passing: Vec<ScoredChunk> = prose_candidates
         .iter()
-        .filter(|c| c.score >= tau)
+        .filter(|c| c.relevance() >= tau)
         .cloned()
         .collect();
 
@@ -63,7 +67,7 @@ pub fn plan_injection(
             adaptive_threshold_applied = true;
             prose_passing = prose_candidates
                 .iter()
-                .filter(|c| c.score >= effective_prose_threshold)
+                .filter(|c| c.relevance() >= effective_prose_threshold)
                 .cloned()
                 .collect();
         }
@@ -93,10 +97,10 @@ pub fn plan_injection(
 
     // Step 6: below_threshold_count over both input lists using the
     // appropriate threshold for each stream.
-    let below_symbols = symbol_hits.iter().filter(|c| c.score < tau).count();
+    let below_symbols = symbol_hits.iter().filter(|c| c.relevance() < tau).count();
     let below_prose = prose_candidates
         .iter()
-        .filter(|c| c.score < effective_prose_threshold)
+        .filter(|c| c.relevance() < effective_prose_threshold)
         .count();
     let below_threshold_count = below_symbols + below_prose;
 

@@ -257,3 +257,24 @@ fn skipping_oversized_chunk_allows_smaller_one() {
         assert_ne!(c.chunk.id, "big");
     }
 }
+
+/// The planner receives hits ordered by fusion score and must threshold on
+/// relevance: a chunk with a tiny fusion score but high relevance passes, a
+/// chunk with a large fusion score but low relevance does not.
+#[test]
+fn thresholds_read_relevance_not_the_fusion_score() {
+    let mut relevant = scored("relevant", ChunkKind::Symbol, &tokens(5), 0.9);
+    relevant.score = 0.016;
+    let mut irrelevant = scored("irrelevant", ChunkKind::Symbol, &tokens(5), 0.2);
+    irrelevant.score = 0.95;
+    let counter = tok_counter();
+    let plan = plan_injection(
+        vec![irrelevant, relevant],
+        vec![],
+        &config_with(1000, 0.8, 4),
+        counter.as_ref(),
+    );
+    let ids: Vec<&str> = plan.injected.iter().map(|c| c.chunk.id.as_str()).collect();
+    assert_eq!(ids, vec!["relevant"]);
+    assert_eq!(plan.below_threshold_count, 1);
+}
