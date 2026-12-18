@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 const MAX_OUTPUT_CHARS: usize = 8000;
 const MAX_GREP_RESULTS: usize = 20;
-/// Bytes of the `read_file` budget held back for its truncation notice. The
-/// longest notice is about 105 bytes with a 20-digit line number; 160 leaves
-/// headroom for rewording.
+/// An upper bound on the length of a `read_file` notice (the longest is about
+/// 125 bytes with 20-digit line numbers). Continuation advice is given only
+/// when a follow-up read would have this much room plus a line of content.
 const READ_NOTICE_RESERVE: usize = 160;
 /// Most bytes one `read_file` call scans, skipped lines included. Without it a
 /// late `start_line` in a huge file read the whole file first.
@@ -175,17 +175,18 @@ impl ToolRegistry {
             line_no += 1;
         }
 
-        // Reserve room for the notice so body + notice fits the budget.
-        let body_budget = max_output_bytes.saturating_sub(READ_NOTICE_RESERVE);
+        // Lines fill the whole budget. When the selection does not fit, shown
+        // lines are rolled back until the notice fits too, so room is given
+        // up for a notice only when a notice is needed.
         let mut out = String::new();
+        let mut ends: Vec<usize> = Vec::new(); // out.len() after each shown line
         let mut buf = Vec::new();
-        let mut overflow_at = None;
-        let mut scan_cut_at = None;
+        let mut stop: Option<(usize, bool)> = None; // (first line not shown, scan limit?)
+        let mut overflow_entry = String::new();
         while line_no + 1 >= start && end.is_none_or(|e| line_no < e) {
             buf.clear();
             // Read at most one byte past the room left, so a huge line is
-            // never allocated whole. The room includes the notice reserve: a
-            // last line may use it, since no notice follows it.
+            // never allocated whole.
             let room = max_output_bytes.saturating_sub(out.len()) as u64;
             let n = std::io::BufRead::read_until(
                 &mut std::io::Read::take(&mut reader, room.saturating_add(1)),
@@ -194,18 +195,17 @@ impl ToolRegistry {
             )?;
             if n == 0 {
                 if scan_was_cut(&mut reader)? {
-                    scan_cut_at = Some(line_no + 1);
+                    stop = Some((line_no + 1, true));
                 }
                 break;
             }
             if !buf.ends_with(b"\n") && scan_was_cut(&mut reader)? {
                 // A line cut by the scan limit, not by its end: not shown.
-                scan_cut_at = Some(line_no + 1);
+                stop = Some((line_no + 1, true));
                 break;
             }
             line_no += 1;
-            let had_newline = buf.ends_with(b"\n");
-            if had_newline {
+            if buf.ends_with(b"\n") {
                 buf.pop();
                 if buf.ends_with(b"\r") {
                     buf.pop();
@@ -213,27 +213,18 @@ impl ToolRegistry {
             }
             let sep = if out.is_empty() { "" } else { "\n" };
             let entry = format!("{sep}{line_no:>4} | {}", String::from_utf8_lossy(&buf));
-            if out.len() + entry.len() > body_budget {
-                let at_eof = std::io::BufRead::fill_buf(&mut reader)?.is_empty()
-                    && !scan_was_cut(&mut reader)?;
-                let is_last = at_eof || (had_newline && end.is_some_and(|e| line_no >= e));
-                if is_last && out.len() + entry.len() <= max_output_bytes {
-                    out.push_str(&entry);
-                    break;
-                }
-                if out.is_empty() {
-                    // A single line longer than the budget: show what fits.
-                    out.push_str(&entry[..entry.floor_char_boundary(body_budget)]);
-                }
-                overflow_at = Some(line_no);
+            if out.len() + entry.len() > max_output_bytes {
+                stop = Some((line_no, false));
+                overflow_entry = entry;
                 break;
             }
             out.push_str(&entry);
+            ends.push(out.len());
         }
 
-        if line_no < start {
+        if line_no < start && stop.is_none_or(|(_, scan)| scan) {
             // Never return a silent empty: say why there is nothing.
-            return Ok(if scan_cut_at.is_some() || scan_was_cut(&mut reader)? {
+            return Ok(if stop.is_some() || scan_was_cut(&mut reader)? {
                 format!(
                     "[start_line {start} not reached: stopped after scanning the first {limit} bytes; the file is too large to read this far]"
                 )
@@ -243,46 +234,66 @@ impl ToolRegistry {
                 format!("[start_line {start} is past end of file ({line_no} lines)]")
             });
         }
-        if let Some(n) = overflow_at {
-            if !out.is_empty() {
-                out.push('\n');
+        let Some((first_stop, scan)) = stop else {
+            return Ok(out);
+        };
+
+        // The notice after `shown` bytes of output when line `n` is the first
+        // one not shown.
+        let notice_for = |n: usize, shown: usize| -> String {
+            if scan {
+                return format!("[stopped at line {n}: file scan limit of {limit} bytes reached]");
             }
-            let notice = if body_budget == 0 {
-                // Nothing could be shown: the budget is spent, not the line long.
-                format!("[truncated: output budget exhausted before line {n}]")
-            } else if n == start {
-                format!("[truncated: line {n} is longer than the remaining output budget]")
+            // The budget is the agent's cumulative remainder. Advise a
+            // continuation only when what this result leaves can still show a
+            // line: room for a notice, the line-number prefix and one
+            // character, which can be four bytes of UTF-8.
+            let advice = format!(
+                "[truncated at line {n}: it does not fit in this read; continue with start_line {n}, or start_line {} to skip it]",
+                n + 1
+            );
+            let left = max_output_bytes.saturating_sub(shown + 1 + advice.len());
+            // Budget the prefix of line n + 1, which the skip option names and
+            // which can be one digit wider than line n's.
+            let prefix = format!("{:>4} | ", n + 1).len();
+            if left >= READ_NOTICE_RESERVE + prefix + 4 {
+                advice
             } else {
-                // The budget is the agent's cumulative remainder. Advise a
-                // continuation only when what this result leaves can still
-                // show a line (a short line then a huge one leaves most of it).
-                let advice = format!(
-                    "[truncated at line {n}: it does not fit in this read; continue with start_line {n}, or start_line {} to skip it]",
-                    n + 1
-                );
-                // A follow-up read holds back the notice reserve and prefixes
-                // the line number, so it shows content only past both.
-                let left = max_output_bytes.saturating_sub(out.len() + advice.len());
-                // The first character can be up to four bytes of UTF-8.
-                let prefix = format!("{n:>4} | ").len();
-                if left >= READ_NOTICE_RESERVE + prefix + 4 {
-                    advice
-                } else {
-                    format!(
-                        "[truncated at line {n}: read budget used up; lines from {n} on were not read]"
-                    )
-                }
-            };
-            out.push_str(&notice);
-        } else if let Some(n) = scan_cut_at {
-            if !out.is_empty() {
-                out.push('\n');
+                format!(
+                    "[truncated at line {n}: read budget used up; lines from {n} on were not read]"
+                )
             }
-            out.push_str(&format!(
-                "[stopped at line {n}: file scan limit of {limit} bytes reached]"
-            ));
+        };
+        let mut n = first_stop;
+        while !ends.is_empty() && out.len() + 1 + notice_for(n, out.len()).len() > max_output_bytes
+        {
+            ends.pop();
+            out.truncate(ends.last().copied().unwrap_or(0));
+            n -= 1;
         }
-        Ok(out)
+        if !out.is_empty() {
+            let notice = notice_for(n, out.len());
+            out.push('\n');
+            out.push_str(&notice);
+            return Ok(out);
+        }
+        if scan {
+            return Ok(notice_for(n, 0));
+        }
+        // Nothing shown. When the start line itself is too long, show what
+        // fits of it; otherwise the budget is simply spent.
+        let long = format!("[truncated: line {n} is longer than the remaining output budget]");
+        let room = max_output_bytes.saturating_sub(long.len() + 1);
+        if first_stop == start && room >= format!("{n:>4} | ").len() + 4 {
+            let mut partial =
+                overflow_entry[..overflow_entry.floor_char_boundary(room)].to_string();
+            partial.push('\n');
+            partial.push_str(&long);
+            return Ok(partial);
+        }
+        Ok(format!(
+            "[truncated: output budget exhausted before line {n}]"
+        ))
     }
 
     fn exec_grep(
@@ -972,7 +983,7 @@ mod tests {
                 "spare {spare}: ...{tail}"
             );
             if advised {
-                // At the boundary the follow-up shows exactly one character.
+                // The follow-up shows content (at least the first character).
                 let follow_up = reg
                     .execute(
                         "read_file",
@@ -981,7 +992,7 @@ mod tests {
                     )
                     .unwrap();
                 assert!(
-                    follow_up.starts_with("   2 | \u{1F600}\n[truncated"),
+                    follow_up.starts_with("   2 | \u{1F600}"),
                     "advice given but the follow-up shows no content: {follow_up}"
                 );
             }
@@ -1044,10 +1055,27 @@ mod tests {
     }
 
     #[test]
-    fn read_file_with_budget_below_notice_reserve_says_budget_is_exhausted() {
-        // With less budget left than the notice reserve no line can be shown.
-        // Saying the line is "longer than the budget" would be false: the line
-        // is short, the budget is spent.
+    fn read_file_with_no_room_for_a_line_and_a_notice_says_budget_is_exhausted() {
+        // Line 2 alone fits, but line 3 does not, and line 2 plus a notice
+        // does not either. Saying a line is "longer than the budget" would be
+        // false: the lines are short, the budget is spent.
+        let dir = setup_long_file();
+        let reg = ToolRegistry::new(dir.path());
+        let result = reg
+            .execute(
+                "read_file",
+                &serde_json::json!({"path": "long.rs", "start_line": 2}),
+                60,
+            )
+            .unwrap();
+        assert_eq!(result, "[truncated: output budget exhausted before line 2]");
+    }
+
+    #[test]
+    fn read_file_selection_that_fits_is_not_cut_for_a_notice_reserve() {
+        // Quorum CI review on #872: with a 100-byte budget the four short lines
+        // from line 2 fit whole, but the reserve held back for a notice that
+        // was never needed turned them into an exhaustion notice.
         let dir = setup_repo();
         let reg = ToolRegistry::new(dir.path());
         let result = reg
@@ -1057,7 +1085,22 @@ mod tests {
                 100,
             )
             .unwrap();
-        assert_eq!(result, "[truncated: output budget exhausted before line 2]");
+        assert_eq!(
+            result,
+            "   2 |     print('hi')\n   3 | \n   4 | def world():\n   5 |     pass"
+        );
+
+        // CodeRabbit's case: a first line past the old reserve threshold
+        // followed by a short one; both fit the 2,000-byte budget.
+        std::fs::write(
+            dir.path().join("two.txt"),
+            format!("{}\nb\n", "a".repeat(1_840)),
+        )
+        .unwrap();
+        let result = reg
+            .execute("read_file", &serde_json::json!({"path": "two.txt"}), 2_000)
+            .unwrap();
+        assert_eq!(result, format!("   1 | {}\n   2 | b", "a".repeat(1_840)));
     }
 
     #[test]
