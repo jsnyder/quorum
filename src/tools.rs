@@ -43,6 +43,12 @@ pub struct ToolRegistry {
     read_scan_limit: u64,
 }
 
+/// See [`ToolRegistry::root_names`].
+struct RootNames {
+    all: Vec<PathBuf>,
+    in_repository: Option<PathBuf>,
+}
+
 impl ToolRegistry {
     /// The project root relative tool paths resolve against.
     pub fn root(&self) -> &Path {
@@ -123,28 +129,80 @@ impl ToolRegistry {
         Ok(truncate(&result, max_output_bytes))
     }
 
+    /// The file or directory a tool path names, always inside the root.
+    ///
+    /// A path is read against the tool root first. #895: when that fails
+    /// and the path starts with a name of the root itself (see
+    /// [`Self::root_names`]), the rest of it is read against the root
+    /// instead. The prompt names the reviewed file as it was invoked, e.g.
+    /// from the repository root, and the model builds its tool paths from
+    /// that. Every spelling ends in [`Self::resolve_under_root`], so none
+    /// reaches a file the plain root-relative path could not.
     fn resolve_path(&self, relative: &str) -> anyhow::Result<PathBuf> {
-        // Block absolute paths
-        if relative.starts_with('/') || relative.starts_with('\\') {
-            anyhow::bail!("Absolute paths not allowed");
+        let first = match self.resolve_under_root(Path::new(relative)) {
+            Ok(path) => return Ok(path),
+            Err(e) => e,
+        };
+        let names = self.root_names();
+        for name in &names.all {
+            if let Ok(rest) = Path::new(relative).strip_prefix(name)
+                && let Ok(path) = self.resolve_under_root(rest)
+            {
+                return Ok(path);
+            }
+        }
+        let root = match &names.in_repository {
+            Some(p) => format!(" (`{}` in the repository)", p.display()),
+            None => String::new(),
+        };
+        anyhow::bail!(
+            "{first}. Paths are relative to the tool root{root}; list_files with no path lists it."
+        )
+    }
+
+    /// `relative` joined to the root, canonicalised, and refused unless
+    /// the result is inside the canonical root.
+    fn resolve_under_root(&self, relative: &Path) -> anyhow::Result<PathBuf> {
+        let shown = relative.display();
+        if relative.has_root() || relative.to_string_lossy().starts_with('\\') {
+            anyhow::bail!("Absolute paths not allowed: '{shown}'");
         }
         let resolved = self
             .root
             .join(relative)
             .canonicalize()
-            .map_err(|e| anyhow::anyhow!("Cannot resolve path '{}': {}", relative, e))?;
+            .map_err(|e| anyhow::anyhow!("Cannot resolve path '{shown}': {e}"))?;
         // Ensure resolved path is within root
         let canon_root = self
             .root
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("Cannot resolve root: {}", e))?;
         if !resolved.starts_with(&canon_root) {
-            anyhow::bail!(
-                "Path traversal blocked: '{}' escapes project root",
-                relative
-            );
+            anyhow::bail!("Path traversal blocked: '{shown}' escapes project root");
         }
         Ok(resolved)
+    }
+
+    /// The paths that name the tool root itself: as given, canonical, and
+    /// relative to the git repository it is in (the nearest ancestor with a
+    /// `.git`), when it is in one and is not that repository's root.
+    fn root_names(&self) -> RootNames {
+        let mut all = vec![self.root.clone()];
+        let mut in_repository = None;
+        if let Ok(canonical) = self.root.canonicalize() {
+            // The root's own `.git` counts: a repository root has no name
+            // in an outer repository (a checkout under a dotfiles repo).
+            in_repository = canonical
+                .ancestors()
+                .find(|dir| dir.join(".git").exists())
+                .and_then(|repo| canonical.strip_prefix(repo).ok())
+                .filter(|name| !name.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            all.push(canonical);
+        }
+        all.extend(in_repository.clone());
+        all.retain(|name| !name.as_os_str().is_empty());
+        RootNames { all, in_repository }
     }
 
     fn exec_read_file(
@@ -404,7 +462,11 @@ impl ToolRegistry {
         let dir = if subdir.is_empty() {
             self.root.clone()
         } else {
-            self.resolve_path(subdir)?
+            // Back under the root as given, so the paths printed are the
+            // root-relative ones `read_file` takes (#895).
+            let resolved = self.resolve_path(subdir)?;
+            let canon_root = self.root.canonicalize()?;
+            self.root.join(resolved.strip_prefix(&canon_root)?)
         };
 
         let mut files = Vec::new();
@@ -1191,5 +1253,201 @@ mod tests {
             "result {} exceeds budget 15",
             result.len()
         );
+    }
+
+    // ---- #895: the path the prompt shows is a path the tools accept ----
+
+    /// A git repository whose tool root is the package `signals/github`,
+    /// as `find_project_root` picks it. `outside.ts` is in the repository
+    /// but not under the tool root.
+    fn setup_monorepo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("signals/github");
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(pkg.join("src")).unwrap();
+        std::fs::write(pkg.join("package.json"), "{}\n").unwrap();
+        std::fs::write(pkg.join("src/index.ts"), "export const marker = 1;\n").unwrap();
+        std::fs::write(dir.path().join("outside.ts"), "export const secret = 2;\n").unwrap();
+        dir
+    }
+
+    fn read(reg: &ToolRegistry, path: &str) -> anyhow::Result<String> {
+        reg.execute(
+            "read_file",
+            &serde_json::json!({ "path": path }),
+            usize::MAX,
+        )
+    }
+
+    #[test]
+    fn read_file_accepts_a_path_from_the_repository_root() {
+        let dir = setup_monorepo();
+        let reg = ToolRegistry::new(&dir.path().join("signals/github"));
+        let out = read(&reg, "signals/github/src/index.ts").unwrap();
+        assert!(out.contains("marker = 1"), "{out}");
+        // The root-relative form still works.
+        assert!(read(&reg, "src/index.ts").unwrap().contains("marker = 1"));
+    }
+
+    #[test]
+    fn list_files_accepts_the_tool_root_named_from_the_repository_root() {
+        let dir = setup_monorepo();
+        let reg = ToolRegistry::new(&dir.path().join("signals/github"));
+        for path in ["signals/github", "signals/github/src"] {
+            let out = reg
+                .execute(
+                    "list_files",
+                    &serde_json::json!({ "path": path }),
+                    usize::MAX,
+                )
+                .unwrap();
+            assert!(out.lines().any(|l| l == "src/index.ts"), "{path}: {out}");
+        }
+    }
+
+    /// The reviewed file's path as invoked from another directory is
+    /// absolute, and the prompt shows it as typed. The root is given
+    /// through a symlink, so its name as given and its canonical name
+    /// differ on every platform, not only where the temp dir is a symlink.
+    #[cfg(unix)]
+    #[test]
+    fn read_file_accepts_an_absolute_path_under_the_tool_root() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("signals/github"), &root).unwrap();
+        let reg = ToolRegistry::new(&root);
+        let typed = root.join("src/index.ts");
+        let canonical = typed.canonicalize().unwrap();
+        assert_ne!(typed, canonical);
+        for path in [typed, canonical] {
+            let out = read(&reg, path.to_str().unwrap()).unwrap();
+            assert!(out.contains("marker = 1"), "{}: {out}", path.display());
+        }
+    }
+
+    /// Without a `.git`, a relative root as typed is still a prefix of the
+    /// path the prompt shows. `Path::new("signals/github")` is relative to
+    /// the process directory, so this one uses the tool root's own name.
+    #[test]
+    fn read_file_accepts_a_path_that_starts_with_the_root_as_given() {
+        let dir = setup_monorepo();
+        std::fs::remove_dir(dir.path().join(".git")).unwrap();
+        let root = dir.path().join("signals/github");
+        let reg = ToolRegistry::new(&root);
+        let shown = format!("{}/src/index.ts", root.display());
+        assert!(read(&reg, &shown).unwrap().contains("marker = 1"));
+        // No repository, so no repository-relative form.
+        assert!(read(&reg, "signals/github/src/index.ts").is_err());
+    }
+
+    #[test]
+    fn a_repository_path_outside_the_tool_root_is_still_refused() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("signals/github");
+        let reg = ToolRegistry::new(&root);
+        let outside_abs = dir.path().join("outside.ts");
+        for path in [
+            "outside.ts",
+            "../../outside.ts",
+            "signals/github/../../outside.ts",
+            "signals/github/../../../../../etc/passwd",
+            outside_abs.to_str().unwrap(),
+            &format!("{}/../../outside.ts", root.display()),
+            "/etc/passwd",
+        ] {
+            let got = read(&reg, path);
+            assert!(got.is_err(), "{path} was read: {got:?}");
+        }
+    }
+
+    /// A symlink under the tool root that points out of it stays refused
+    /// under every spelling of its path.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_out_of_the_tool_root_is_refused_by_every_spelling() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("signals/github");
+        std::os::unix::fs::symlink(dir.path().join("outside.ts"), root.join("src/link.ts"))
+            .unwrap();
+        let reg = ToolRegistry::new(&root);
+        for path in [
+            "src/link.ts".to_string(),
+            "signals/github/src/link.ts".to_string(),
+            format!("{}/src/link.ts", root.display()),
+        ] {
+            let got = read(&reg, &path);
+            assert!(got.is_err(), "{path} was read: {got:?}");
+        }
+    }
+
+    /// A file that exists at the path as written wins over the same path
+    /// read from the repository root.
+    #[test]
+    fn a_path_that_exists_under_the_tool_root_is_read_as_written() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("signals/github");
+        let nested = root.join("signals/github/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("index.ts"), "export const nested = 3;\n").unwrap();
+        let reg = ToolRegistry::new(&root);
+        let out = read(&reg, "signals/github/src/index.ts").unwrap();
+        assert!(out.contains("nested = 3"), "{out}");
+    }
+
+    /// A tool root that is itself a repository root, checked out inside
+    /// another repository (a dotfiles repo in the home directory), has no
+    /// repository-relative name: the outer one would put the machine's
+    /// directories in the error the model reads.
+    #[test]
+    fn a_repository_root_takes_no_name_from_an_outer_repository() {
+        let dir = setup_monorepo();
+        let root = dir.path().join("signals/github");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let reg = ToolRegistry::new(&root);
+        let err = read(&reg, "signals/github/src/index.ts")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.ends_with("relative to the tool root; list_files with no path lists it."),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_path_error_says_what_paths_are_relative_to() {
+        let dir = setup_monorepo();
+        let reg = ToolRegistry::new(&dir.path().join("signals/github"));
+        let err = read(&reg, "signals/other/src/index.ts")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("relative to the tool root")
+                && err.contains("`signals/github` in the repository")
+                && err.contains("list_files"),
+            "{err}"
+        );
+        // The machine's own directories are not part of the message.
+        assert!(!err.contains(dir.path().to_str().unwrap()), "{err}");
+        let err = read(&reg, "/etc/passwd").unwrap_err().to_string();
+        assert!(err.contains("relative to the tool root"), "{err}");
+    }
+
+    /// `list_files` of a subdirectory prints paths `read_file` takes, not
+    /// the canonical absolute ones (a relative root, a symlinked temp dir).
+    #[cfg(unix)]
+    #[test]
+    fn list_files_of_a_subdirectory_prints_root_relative_paths() {
+        let dir = setup_monorepo();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("signals/github"), &link).unwrap();
+        let reg = ToolRegistry::new(&link);
+        let out = reg
+            .execute(
+                "list_files",
+                &serde_json::json!({ "path": "src" }),
+                usize::MAX,
+            )
+            .unwrap();
+        assert_eq!(out, "src/index.ts");
     }
 }

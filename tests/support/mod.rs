@@ -609,6 +609,30 @@ pub fn with_cassette_model_status<T>(
     })
 }
 
+/// [`with_cassette`] for a `--deep` loop that calls tools (#895): a request
+/// with no tool result in it yet gets `tool_call_cassette`, and every
+/// request after the tools ran gets `cassette`. One body for every request
+/// cannot do this: a tool-call answer to the turns that offer no tools
+/// fails the review.
+pub fn with_cassette_after_tool_calls<T>(
+    home: &Path,
+    tool_call_cassette: &str,
+    cassette: &str,
+    f: impl FnOnce(Command) -> T,
+) -> (T, Vec<serde_json::Value>) {
+    let base = quorum(home);
+    // A tool result is a message with this role. `post_json` sends compact
+    // serde_json, and quotes inside message text are escaped, so only a
+    // real tool message carries this text. If it ever missed, every turn
+    // would get the tool call and the review would fail: red, not green.
+    let after = Some(("\"role\":\"tool\"", 200, cassette));
+    serve_cassettes(200, tool_call_cassette, after, |env| {
+        let mut cmd = base;
+        cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
+        f(cmd)
+    })
+}
+
 /// The mock behind every cassette helper. `matching`, when set, answers the
 /// requests whose body contains its text (a judge prompt, one model) with
 /// its own status and body ahead of the catch-all.
