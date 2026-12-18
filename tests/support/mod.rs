@@ -94,6 +94,9 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_RUBRIC_GATE",
     "QUORUM_TRACE",
     "QUORUM_ALLOWED_AGENTS",
+    // The axes' candidates instruction (#883): a developer's opt-out must
+    // not change what a test sends.
+    "QUORUM_STD_CANDIDATES",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.

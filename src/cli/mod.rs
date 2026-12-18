@@ -634,6 +634,15 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub diff_file: Option<PathBuf>,
 
+    /// Do not ask each axis call to enumerate every suspect, and every
+    /// further instance of the same slip, before deciding findings (#883;
+    /// also: QUORUM_STD_CANDIDATES=0). Sends the axes' prompts as they were
+    /// before #883. For measuring the instruction's effect; refused on a run
+    /// that does not use the axes (--deep, --ensemble, --mode plan|docs
+    /// without --axes)
+    #[arg(long)]
+    pub no_candidates: bool,
+
     /// Token-efficient output for LLM consumption
     #[arg(long)]
     pub compact: bool,

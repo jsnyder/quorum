@@ -3237,6 +3237,7 @@ mod skill_integration_tests {
             audit_writer: None,
             whole_diff: None,
             warmup: std::sync::Arc::default(),
+            candidates: false,
         };
         let files = vec![quorum::skill_executor::ReviewFile::whole(
             "test.rs".into(),
@@ -3481,6 +3482,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             return 3;
         }
     };
+
+    // #883: --no-candidates changes the axes' prompt only; a run without
+    // the axes would silently ignore it.
+    if opts.no_candidates && resolved_axes.is_none() {
+        eprintln!(
+            "error: --no-candidates applies to the multi-axis review, which this run does not use \
+             (--deep, --ensemble and --mode plan|docs without --axes take the single-prompt path). \
+             Drop --no-candidates, or drop the flag that bypasses the axes."
+        );
+        return 3;
+    }
 
     // Warn if --axes given but no LLM client.
     if resolved_axes.is_some() && llm_client.is_none() && !opts.axes.is_empty() {
@@ -4012,6 +4024,28 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // #883: the axes ask each call to enumerate candidates first, unless
+    // --no-candidates or QUORUM_STD_CANDIDATES=0. Read once per run, before
+    // any model call, and only by a run that uses the axes (as #882 reads
+    // QUORUM_DEEP_CANDIDATES only under --deep); a value other than 0 or 1,
+    // a non-UTF-8 one included, is exit 3.
+    let std_candidates = if resolved_axes.is_some() {
+        let lookup = |k: &str| match std::env::var(k) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(raw)) => Some(raw.to_string_lossy().into_owned()),
+        };
+        match quorum::skill_executor::std_candidates(opts.no_candidates, lookup) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        false
+    };
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
@@ -4232,6 +4266,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             audit_writer: skill_audit_writer.clone(),
                             whole_diff: pipeline_cfg.whole_diff.clone(),
                             warmup: cache_warmup.clone(),
+                            candidates: std_candidates,
                         };
                         let mut axes_fc = if file_skills.is_empty() {
                             None
@@ -4633,6 +4668,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     audit_writer: skill_audit_writer.clone(),
                                     whole_diff: pipeline_cfg.whole_diff.clone(),
                                     warmup: cache_warmup.clone(),
+                                    candidates: std_candidates,
                                 };
                                 let mut axes_fc = if file_skills.is_empty() {
  None
@@ -5597,6 +5633,9 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         // #815: the daemon builds its prompts itself and sends no PR
         // description.
         pr_description_file,
+        // #883: the daemon never runs the axes, as --deep and --ensemble
+        // do not, where --no-candidates is refused too.
+        no_candidates,
         ensemble,
         reasoning_effort,
         deep,
@@ -5631,6 +5670,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
     };
     [
         (*deep, "--deep"),
+        (*no_candidates, "--no-candidates"),
         (*ensemble, "--ensemble"),
         (!axes.is_empty(), "--axes"),
         (*judge, "--judge"),
@@ -6125,6 +6165,7 @@ mod daemon_ignored_flags_tests {
             (&["--judge"], "--judge"),
             (&["--judge-model", "m"], "--judge-model"),
             (&["--deep"], "--deep"),
+            (&["--no-candidates"], "--no-candidates"),
             (&["--ensemble"], "--ensemble"),
             (&["--axes", "security"], "--axes"),
             (&["--reasoning-effort", "high"], "--reasoning-effort"),

@@ -73,8 +73,11 @@ fn axes_reviewing_one_file_share_the_system_message() {
             user.starts_with("<skill_instructions>"),
             "the user message is the axis instructions:\n{user}"
         );
+        // The candidates instruction (#883) names the tag in prose, as the
+        // base prompt does; the block itself opens with the tag on its own
+        // line.
         assert!(
-            !user.contains("<code_to_review>") && !user.contains("fn changed"),
+            !user.contains("<code_to_review>\n") && !user.contains("fn changed"),
             "nothing file-specific may sit in the per-axis message:\n{user}"
         );
         // The base prompt's prose names the tag; count from the code on.

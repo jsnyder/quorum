@@ -23,6 +23,7 @@ cargo run -- review src/*.rs --ensemble --model gpt-6.1-terra,claude-opus-5  # o
 cargo run -- review src/*.rs --axes default             # multi-axis skill review: correctness, security, testing-antipatterns (the default set; #631 measured the other three and left them opt-in)
 cargo run -- review src/*.rs --axes audit               # all six axes (adds architecture, simplicity, performance); names mix with axes: --axes default,performance
 cargo run -- review file.rs --mode plan      # review mode: code (default), plan, docs
+cargo run -- review src/*.rs --no-candidates     # axes without the candidates instruction (#883; also QUORUM_STD_CANDIDATES=0): by default each axis call is asked to enumerate every suspect and every repeated instance before deciding; refused where the axes do not run
 cargo run -- review file.rs --skip-context7  # skip Context7 framework enrichment
 cargo run -- review file.rs --framework home-assistant  # override framework detection
 cargo run -- stats --by-repo                 # dimensional stats by repo
@@ -69,6 +70,10 @@ QUORUM_HOME=/path/to/state                     # state dir (default ~/.quorum): 
                                                # Must be absolute (relative is exit 3 for every command).
                                                # Resolved only in src/state_dir.rs (#716); tests/state_dir_guard.rs
                                                # fails on a "HOME" literal anywhere else under src/.
+QUORUM_STD_CANDIDATES=0                        # (or `--no-candidates`) send the axes without the candidates
+                                               # instruction (#883), byte for byte what pre-#883 builds sent.
+                                               # Unset, empty or 1 is on; anything else is exit 3. Read only
+                                               # by a run that uses the axes.
 QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the proxy's response cache so every call reaches
                                                # the provider. Required when A/B-ing models or validating
                                                # a new build against a fixture -- otherwise a cached replay
