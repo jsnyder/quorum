@@ -180,13 +180,25 @@ fn one_failed_ensemble_model_keeps_the_rest_on_the_parallel_path() {
             "{failed:?}"
         );
     }
-    assert_eq!(
-        stdout
-            .matches("unwrap() on a fallible parse can panic")
-            .count(),
-        2,
-        "m-one's finding must be kept for both files:\n{stdout}"
-    );
+    // Per file, not a total over stdout: two copies under one file would
+    // match a total of two while the other file lost its finding.
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    for name in ["a.rs", "b.rs"] {
+        let titles: Vec<&str> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|e| e["file"].as_str().is_some_and(|f| f.ends_with(name)))
+            .flat_map(|e| e["findings"].as_array().into_iter().flatten())
+            .filter_map(|f| f["title"].as_str())
+            .filter(|t| t.contains("unwrap() on a fallible parse can panic"))
+            .collect();
+        assert_eq!(
+            titles.len(),
+            1,
+            "m-one's finding must be kept once for {name}:\n{stdout}"
+        );
+    }
 }
 
 /// The summary line of a run whose every model call failed says so. It
