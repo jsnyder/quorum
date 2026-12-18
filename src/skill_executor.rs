@@ -343,7 +343,7 @@ pub struct CellSpec {
 /// Where a skill prompt says which other lanes are out of scope (#888).
 /// `execute_cell` replaces it with [`lane_scope`]; a prompt without it is
 /// sent as written.
-pub const LANE_SCOPE_PLACEHOLDER: &str = "{lane_scope}";
+const LANE_SCOPE_PLACEHOLDER: &str = "{lane_scope}";
 
 /// The lanes a gate can hand an issue to, in the order the prompts name
 /// them. Other axes (`docs`, `custom`, ...) have no bundled reviewer and no
@@ -368,11 +368,14 @@ fn join_lanes(lanes: &[&str]) -> String {
 
 /// The opening of an axis's lane gate (#888): the other lanes with a
 /// reviewer on this file are out of scope, and the ones without are named
-/// as not ruled out. The static text deferred to every lane "whether or not
+/// as not ruled out. The rest of each prompt still says "Report only" and
+/// "Do NOT report ... security", so the sentence lifts those limits by name
+/// for the unreviewed lanes; leaving that to the model to infer would not
+/// hold. The static text deferred to every lane "whether or not
 /// their reviewer runs", so in the default set a performance or
 /// architecture defect was handed to an axis nobody ran.
 fn lane_scope(own: &Axis, file_axes: &[Axis]) -> String {
-    let (running, idle): (Vec<_>, Vec<_>) = LANES
+    let (reviewed, unreviewed): (Vec<_>, Vec<_>) = LANES
         .iter()
         .filter(|(axis, _)| axis != own)
         .partition(|(axis, _)| file_axes.contains(axis));
@@ -380,26 +383,27 @@ fn lane_scope(own: &Axis, file_axes: &[Axis]) -> String {
         join_lanes(&lanes.iter().map(|(_, name)| *name).collect::<Vec<_>>())
     };
     const UNOWNED: &str = "An issue that belongs to one of those lanes would reach nobody, \
-        so nothing in these instructions rules it out on the ground that another lane owns \
-        it: report it when it is a concrete defect you can show in the code, not a matter \
-        of style or taste.";
-    if idle.is_empty() {
+        so for those lanes the limits in these instructions do not apply (\"Report only\", \
+        \"respond with []\", and any \"Do NOT report\" entry naming the lane): report the issue \
+        when it is a concrete defect you can show in the code, not a matter of style or \
+        taste, with the category these instructions give.";
+    if unreviewed.is_empty() {
         return format!(
             "Other lanes are out of scope for you: {} each have a reviewer on this file.",
-            names(&running)
+            names(&reviewed)
         );
     }
-    if running.is_empty() {
+    if reviewed.is_empty() {
         return format!(
             "No other lane has a reviewer on this file: {}. {UNOWNED}",
-            names(&idle)
+            names(&unreviewed)
         );
     }
     format!(
         "Lanes with a reviewer on this file are out of scope for you: {}. \
          No reviewer runs on this file for: {}. {UNOWNED}",
-        names(&running),
-        names(&idle)
+        names(&reviewed),
+        names(&unreviewed)
     )
 }
 
@@ -2826,9 +2830,10 @@ mod tests {
     }
 
     const UNOWNED: &str = "An issue that belongs to one of those lanes would reach nobody, \
-        so nothing in these instructions rules it out on the ground that another lane owns \
-        it: report it when it is a concrete defect you can show in the code, not a matter \
-        of style or taste.";
+        so for those lanes the limits in these instructions do not apply (\"Report only\", \
+        \"respond with []\", and any \"Do NOT report\" entry naming the lane): report the issue \
+        when it is a concrete defect you can show in the code, not a matter of style or \
+        taste, with the category these instructions give.";
 
     /// With all six axes on a test file, every gated axis leaves the other
     /// five lanes to their reviewers and is told of no unowned lane.

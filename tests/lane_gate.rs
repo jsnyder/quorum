@@ -9,6 +9,12 @@ mod support;
 use std::path::Path;
 
 const SRC: &str = "pub fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n";
+/// What follows the list of lanes that have no reviewer on the file.
+const UNOWNED: &str = "An issue that belongs to one of those lanes would reach nobody, so for \
+    those lanes the limits in these instructions do not apply (\"Report only\", \"respond \
+    with []\", and any \"Do NOT report\" entry naming the lane): report the issue when it \
+    is a concrete defect you can show in the code, not a matter of style or taste, with the \
+    category these instructions give.";
 const TEST_SRC: &str = "#[test]\nfn t() {\n    assert_eq!(\"1\".parse::<i32>().unwrap(), 1);\n}\n";
 
 /// The opening sentences of each call's lane gate, in the order sent. A
@@ -39,10 +45,9 @@ fn lane_scopes(file: &Path, extra: &[&str]) -> Vec<String> {
                 return String::new();
             };
             let rest = &user[gate + "LANE GATE: ".len()..];
-            rest[..rest.find(" An issue that belongs").unwrap_or(
-                rest.find(" Before reporting anything")
-                    .expect("the gate goes on to classify"),
-            )]
+            rest[..rest
+                .find(" Before reporting anything")
+                .expect("the gate goes on to classify")]
                 .to_owned()
         })
         .collect()
@@ -72,12 +77,16 @@ fn the_default_set_defers_only_to_the_axes_it_runs_on_the_file() {
     assert_eq!(
         lane_scopes(&proj.path().join("src/lib.rs"), &[]),
         [
-            "Lanes with a reviewer on this file are out of scope for you: security. \
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: security. \
              No reviewer runs on this file for: performance, architecture, simplicity \
-             and testing.",
-            "Lanes with a reviewer on this file are out of scope for you: correctness. \
+             and testing. {UNOWNED}"
+            ),
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: correctness. \
              No reviewer runs on this file for: performance, architecture, simplicity \
-             and testing.",
+             and testing. {UNOWNED}"
+            ),
         ]
     );
 
@@ -86,13 +95,17 @@ fn the_default_set_defers_only_to_the_axes_it_runs_on_the_file() {
     assert_eq!(
         lane_scopes(&proj.path().join("tests/t.rs"), &[]),
         [
-            "Lanes with a reviewer on this file are out of scope for you: security and \
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: security and \
              testing. No reviewer runs on this file for: performance, architecture and \
-             simplicity.",
-            "Lanes with a reviewer on this file are out of scope for you: correctness and \
+             simplicity. {UNOWNED}"
+            ),
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: correctness and \
              testing. No reviewer runs on this file for: performance, architecture and \
-             simplicity.",
-            "",
+             simplicity. {UNOWNED}"
+            ),
+            String::new(),
         ]
     );
 }
@@ -102,10 +115,10 @@ fn an_axis_running_alone_defers_to_nobody() {
     let proj = project(None);
     assert_eq!(
         lane_scopes(&proj.path().join("src/lib.rs"), &["--axes", "correctness"]),
-        [
+        [format!(
             "No other lane has a reviewer on this file: security, performance, \
-          architecture, simplicity and testing."
-        ]
+             architecture, simplicity and testing. {UNOWNED}"
+        )]
     );
 }
 
@@ -136,12 +149,16 @@ fn a_repo_scope_narrows_what_the_gate_defers_to() {
     assert_eq!(
         lane_scopes(&proj.path().join("src/lib.rs"), &[]),
         [
-            "Lanes with a reviewer on this file are out of scope for you: performance. \
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: performance. \
              No reviewer runs on this file for: security, architecture, simplicity and \
-             testing.",
-            "Lanes with a reviewer on this file are out of scope for you: correctness. \
+             testing. {UNOWNED}"
+            ),
+            format!(
+                "Lanes with a reviewer on this file are out of scope for you: correctness. \
              No reviewer runs on this file for: security, architecture, simplicity and \
-             testing.",
+             testing. {UNOWNED}"
+            ),
         ]
     );
 }
