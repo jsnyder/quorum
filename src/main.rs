@@ -4112,6 +4112,24 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // How `--deep` ends its loop (#882): candidates and verify turns unless
+    // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
+    // value other than 0 or 1 is exit 3.
+    let deep_candidates = if opts.deep {
+        // A value that is not Unicode is read lossily, so it is invalid (exit
+        // 3) rather than looking unset.
+        let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        match agent::deep_candidates(opts.deep_single_pass, lookup) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        false
+    };
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
@@ -4158,6 +4176,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let tool_reg = tools::ToolRegistry::new(&project_root);
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
+                    candidates: deep_candidates,
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4582,6 +4601,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let tool_reg = tools::ToolRegistry::new(&project_root);
                     let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
+                    candidates: deep_candidates,
                     ..agent::AgentConfig::default()
                 };
                     let model = deep_model(&pipeline_cfg.models);
@@ -5700,6 +5720,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         ensemble,
         reasoning_effort,
         deep,
+        deep_single_pass,
         compact,
         show_suppressed,
         framework,
@@ -5731,6 +5752,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
     };
     [
         (*deep, "--deep"),
+        (*deep_single_pass, "--deep-single-pass"),
         (*ensemble, "--ensemble"),
         (!axes.is_empty(), "--axes"),
         (*judge, "--judge"),

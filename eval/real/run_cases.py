@@ -72,6 +72,7 @@ def review(case, model, quorum, extra=()):
         # The captured output is bytes here even with text=True.
         err = e.stderr.decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
         return {"case": case["id"], "returncode": None, "audit": audit, "files": len(files),
+                "defects": len(case["defects"]),
                 "error": f"timed out after {TIMEOUT} s", "stderr": err, "hits": [], "findings": 0}
     return {**result_from_run(case, wt, p, audit), "files": len(files)}
 
@@ -90,7 +91,9 @@ def result_from_run(case, wt, p, audit):
     summary that a tail would keep. Three fable runs on 2026-12-09 were
     scored as complete with most of their model calls failed (#761).
     """
-    base = {"case": case["id"], "returncode": p.returncode, "audit": audit}
+    # `defects` lets the summary count an errored case's defects as misses.
+    base = {"case": case["id"], "returncode": p.returncode, "audit": audit,
+            "defects": len(case["defects"])}
     failed_axes = [l for l in p.stderr.splitlines() if AXES_FAILED in l]
     if p.returncode == 3 or failed_axes:
         reason = failed_axes[0] if failed_axes else f"exit {p.returncode}"
@@ -100,13 +103,20 @@ def result_from_run(case, wt, p, audit):
     except json.JSONDecodeError:
         return {**base, "error": "stdout is not JSON", "stderr": p.stderr, "hits": [], "findings": 0}
     findings = []
+    verified = "Deep candidates:" in p.stderr
     for f in out:
         for x in f.get("findings", []) if isinstance(f, dict) else []:
             # Rule findings are kept too; `source` and the `rule-name:` title prefix tell them apart.
             findings.append({"file": os.path.relpath(f["file"], wt) if os.path.isabs(f["file"]) else f["file"],
                              "line": x.get("line_start") or x.get("line"),
                              "end": x.get("line_end"), "in_diff": x.get("in_diff"),
-                             "title": x.get("title", "")[:160], "source": x.get("source")})
+                             "title": x.get("title", "")[:160], "source": x.get("source"),
+                             # The model's stated confidence; --deep's verify turn caps an
+                             # unconfirmed finding at 0.5 (#882). None for rule findings.
+                             "llm_confidence": x.get("llm_confidence"),
+                             "description": (x.get("description") or "")[:1000],
+                             # Only a run whose candidates turn ran has verdicts.
+                             "verdict": deep_verdict(x) if verified else None})
     hits = []
     for d in case["defects"]:
         lo, hi = d["start_line"] - SLACK, d["line"] + SLACK
@@ -116,6 +126,23 @@ def result_from_run(case, wt, p, audit):
                      "by": [x["title"] for x in m][:3]})
     return {**base, "findings": len(findings), "all": findings,
             "hits": hits, "stderr_tail": p.stderr[-300:]}
+
+
+UNCONFIRMED_PREFIX = "unconfirmed: "
+
+
+def deep_verdict(x):
+    """A --deep finding's verify verdict (#882): "unconfirmed" when its title
+    carries the label quorum adds, else what its reasoning starts with
+    ("confirmed:" / "unconfirmed:", as the verify prompt asks); None for
+    findings that went through no verify turn."""
+    if x.get("title", "").lower().startswith(UNCONFIRMED_PREFIX):
+        return "unconfirmed"
+    reasoning = (x.get("reasoning") or "").lstrip().lower()
+    for verdict in ("unconfirmed", "confirmed"):
+        if reasoning.startswith(verdict + ":"):
+            return verdict
+    return None
 
 
 def summary(model, results):
@@ -129,6 +156,12 @@ def summary(model, results):
     lines = [f"{model}: {hit}/{total} defects position-matched ({shown} shown by default) "
              f"over {len(done)} completed case(s), {sum(r['findings'] for r in done)} findings, "
              f"{len(errored)} errored case(s)"]
+    # Recall over completed cases flatters a run whose failures fell on hard
+    # cases; the conservative figure counts an errored case's defects as misses.
+    every = total + sum(r.get("defects", len(r["hits"])) for r in errored)
+    rate = 100 * len(done) // len(results) if results else 0
+    lines.append(f"  {len(done)} of {len(results)} case(s) completed ({rate}%); "
+                 f"conservative recall {hit}/{every} (errored cases' defects counted as misses)")
     if errored:
         lines += [f"  errored {r['case']}: exit {r['returncode']}: {r['error']}" for r in errored]
         # Last, so any tail of the .err file shows it.

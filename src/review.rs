@@ -338,7 +338,7 @@ fn strip_markdown_fence(text: &str) -> String {
 }
 
 /// Strip raw control characters from LLM output while preserving JSON structure.
-fn strip_control_chars(s: &str) -> String {
+pub(crate) fn strip_control_chars(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_control() && c != '\n' && c != '\r' && c != '\t' {
@@ -351,7 +351,7 @@ fn strip_control_chars(s: &str) -> String {
 }
 
 /// Fix invalid JSON: escape sequences (\d, \s) and raw control characters (tabs, etc.)
-fn sanitize_json_escapes(json: &str) -> String {
+pub(crate) fn sanitize_json_escapes(json: &str) -> String {
     let mut result = String::with_capacity(json.len());
     let mut chars = json.chars().peekable();
     let mut in_string = false;

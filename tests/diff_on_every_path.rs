@@ -165,7 +165,7 @@ fn deep_prompt_carries_the_diff() {
     let home = tempfile::tempdir().unwrap();
     let (out, prompts) = review(
         home.path(),
-        "rust_unwrap_finding",
+        "deep_unwrap_candidates",
         &[
             "--deep".as_ref(),
             "--diff-file".as_ref(),
@@ -178,8 +178,12 @@ fn deep_prompt_carries_the_diff() {
         !stderr.contains("Deep review failed"),
         "the deep path itself must answer:\n{stderr}"
     );
-    // The cassette answers the first turn with final content: one call.
-    assert_eq!(prompts.len(), 1, "{stderr}");
+    // The cassette answers the first turn with final content, then the
+    // candidates and verify turns (#882) on the same history: three calls.
+    assert_eq!(prompts.len(), 3, "{stderr}");
+    for p in &prompts {
+        assert_diff_shown("--deep, every turn", p);
+    }
     assert_diff_shown("--deep", &prompts[0]);
     assert!(
         prompts[0].contains("\"kind\":\"focused\""),
@@ -209,7 +213,7 @@ fn deep_parallel_prompts_carry_each_files_diff() {
     let home = tempfile::tempdir().unwrap();
     let (out, prompts) = review(
         home.path(),
-        "rust_unwrap_finding",
+        "deep_unwrap_candidates",
         &[
             "--deep".as_ref(),
             "--parallel".as_ref(),
@@ -221,7 +225,8 @@ fn deep_parallel_prompts_carry_each_files_diff() {
         ],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(prompts.len(), 2, "one deep call per file:\n{stderr}");
+    // Per file: the loop's turn, then the candidates and verify turns (#882).
+    assert_eq!(prompts.len(), 6, "three deep calls per file:\n{stderr}");
     // #800: both requests carry the whole diff, which names both files and
     // holds both files' hunks; what is asked here is the per-file part.
     let prompts: Vec<String> = prompts.iter().map(|p| without_whole_diff(p)).collect();
@@ -484,7 +489,7 @@ fn deep_keeps_the_diff_when_a_large_view_is_cut() {
     let home = tempfile::tempdir().unwrap();
     let (out, prompts) = review(
         home.path(),
-        "rust_unwrap_finding",
+        "deep_unwrap_candidates",
         &[
             "--deep".as_ref(),
             "--diff-file".as_ref(),
@@ -493,7 +498,8 @@ fn deep_keeps_the_diff_when_a_large_view_is_cut() {
         ],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(prompts.len(), 1, "{stderr}");
+    // The loop's turn, then the candidates and verify turns (#882).
+    assert_eq!(prompts.len(), 3, "{stderr}");
     let prompt = &prompts[0];
     assert!(
         prompt.contains("\"kind\":\"whole\""),
@@ -534,7 +540,7 @@ fn deep_says_so_when_the_diff_itself_is_cut() {
     let home = tempfile::tempdir().unwrap();
     let (out, prompts) = review(
         home.path(),
-        "rust_unwrap_finding",
+        "deep_unwrap_candidates",
         &[
             "--deep".as_ref(),
             "--diff-file".as_ref(),
@@ -543,7 +549,8 @@ fn deep_says_so_when_the_diff_itself_is_cut() {
         ],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(prompts.len(), 1, "{stderr}");
+    // The loop's turn, then the candidates and verify turns (#882).
+    assert_eq!(prompts.len(), 3, "{stderr}");
     let prompt = &prompts[0];
     assert!(
         prompt.contains("\"diff_follows\":true"),

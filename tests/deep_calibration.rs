@@ -65,7 +65,7 @@ fn review(
     parallel: &str,
     files: &[std::path::PathBuf],
 ) -> (usize, Vec<serde_json::Value>) {
-    let (out, _sent) = support::with_cassette(home, "rust_unwrap_finding", |mut cmd| {
+    let (out, _sent) = support::with_cassette(home, "deep_unwrap_candidates", |mut cmd| {
         cmd.args(["review", "--json", "--skip-context7"])
             .args(route)
             .args(["--parallel", parallel])

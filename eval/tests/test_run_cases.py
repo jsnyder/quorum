@@ -88,3 +88,54 @@ def test_a_forwarded_argument_is_not_read_as_a_runner_option():
                                  "--model", "m", "--jobs", "2", "--quorum-arg", "--model"])
     assert opts == {"cases": "cases.json", "model": "m", "quorum": "quorum", "jobs": 2,
                     "extra": ["--jobs", "7", "--model"]}
+
+
+def test_each_recorded_finding_keeps_the_model_confidence():
+    # #882: --deep's verify turn caps an unconfirmed finding at 0.5, so the
+    # stated confidence is what splits confirmed from unconfirmed in a run.
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "confirmed", "llm_confidence": 0.9},'
+              '{"line_start": 30, "line_end": 30, "title": "rule"}]}]')
+    r = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    assert [(f["title"], f["llm_confidence"]) for f in r["all"]] == [("confirmed", 0.9), ("rule", None)]
+
+
+def test_each_recorded_finding_keeps_its_description_and_verdict():
+    # Codex on #884: judging a hit needs the description, and a --deep run
+    # splits into confirmed and unconfirmed findings (the title label, or the
+    # verify turn's reasoning prefix).
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: race", "description": "d1",'
+              ' "reasoning": "unconfirmed: callers not seen", "llm_confidence": 0.5},'
+              '{"line_start": 12, "line_end": 12, "title": "panic", "description": "d2",'
+              ' "reasoning": "confirmed: line 12 unwraps", "llm_confidence": 0.9},'
+              '{"line_start": 30, "line_end": 30, "title": "rule", "description": "d3"}]}]')
+    r = run_cases.result_from_run(
+        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 2; ..."), "audit")
+    assert [(f["description"], f["verdict"]) for f in r["all"]] == [
+        ("d1", "unconfirmed"), ("d2", "confirmed"), ("d3", None)]
+
+
+def test_summary_reports_completion_and_a_conservative_recall():
+    # Codex on #884: recall over completed cases alone flatters a run whose
+    # failures fell on hard cases, so the summary also counts an errored
+    # case's defects as misses.
+    ok = run_cases.result_from_run(CASE, WT, proc(1), "audit")
+    two = dict(CASE, id="o/r#2@def", defects=CASE["defects"] * 2)
+    bad = run_cases.result_from_run(two, WT, proc(3, stderr=FAILED_STDERR), "audit")
+    text = run_cases.summary("m", [ok, bad])
+    assert "1 of 2 case(s) completed (50%)" in text, text
+    assert "conservative recall 1/3 (errored cases' defects counted as misses)" in text, text
+
+
+def test_a_run_without_verify_turns_records_no_verdicts():
+    # quorum on #884: a single-pass (or standard) finding whose prose happens
+    # to start with "confirmed:" went through no verify turn. Only a run whose
+    # stderr shows the candidates turn ("Deep candidates:") has verdicts.
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: x", "reasoning": "confirmed: y"}]}]')
+    single = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
+    assert [f["verdict"] for f in single["all"]] == [None]
+    deep = run_cases.result_from_run(
+        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 1; ..."), "audit")
+    assert [f["verdict"] for f in deep["all"]] == ["unconfirmed"]

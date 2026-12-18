@@ -59,7 +59,9 @@ fn section_of(prompt: &str) -> &str {
 
 fn review(args: &[&std::ffi::OsStr]) -> (std::process::Output, Vec<String>) {
     let home = tempfile::tempdir().unwrap();
-    let (out, sent) = support::with_cassette(home.path(), "rust_unwrap_finding", |mut cmd| {
+    // Answers every path: a findings envelope that also carries the
+    // candidate list and verdicts `--deep`'s last two turns ask for (#882).
+    let (out, sent) = support::with_cassette(home.path(), "deep_unwrap_candidates", |mut cmd| {
         cmd.arg("review").arg("--json").arg("--skip-context7");
         cmd.args(args);
         cmd.output().unwrap()

@@ -635,8 +635,14 @@ impl ReviewLog {
 
     // ── Helpers ────────────────────────────────────────────────────────
 
+    /// Also drops `--deep`'s "Unconfirmed: " label (#882): a status, not
+    /// evidence that two titles name the same finding.
     fn normalize_title(s: &str) -> String {
-        s.replace(['`', '*'], "").replace('_', " ").to_lowercase()
+        let n = s.replace(['`', '*'], "").replace('_', " ").to_lowercase();
+        match n.strip_prefix("unconfirmed: ") {
+            Some(rest) => rest.to_string(),
+            None => n,
+        }
     }
 
     // ── Finding-ID resolution ──────────────────────────────────────────
@@ -2706,6 +2712,68 @@ mod tests {
             .resolve_finding_id("src/auth.rs", "SQL injection risk")
             .unwrap();
         assert_eq!(result, Some("F1".to_string()));
+    }
+
+    /// #882: an unconfirmed `--deep` finding's title starts with
+    /// "Unconfirmed: ". A verdict quoting the title as the PR comment shows
+    /// it (`feedback --pull`) or without the label (`feedback --finding`)
+    /// links to the same finding.
+    #[test]
+    fn resolve_finding_id_matches_an_unconfirmed_title_with_or_without_its_label() {
+        let dir = TempDir::new().unwrap();
+        let log = sqlite_review_log(&dir);
+        let mut record = sample_record();
+        record.finding_ids = vec!["F1".into(), "F2".into()];
+        let meta = vec![
+            FindingMeta {
+                id: "F1".into(),
+                title: "Unconfirmed: unwrap() on a fallible parse can panic".into(),
+                file_path: "src/auth.rs".into(),
+                rule_id: None,
+                ..Default::default()
+            },
+            FindingMeta {
+                id: "F2".into(),
+                title: "Token compared with == leaks timing".into(),
+                file_path: "src/auth.rs".into(),
+                rule_id: None,
+                ..Default::default()
+            },
+        ];
+        log.record_with_meta(&record, &meta).unwrap();
+        for query in [
+            "Unconfirmed: unwrap() on a fallible parse can panic",
+            "unwrap() on a fallible parse can panic",
+        ] {
+            assert_eq!(
+                log.resolve_finding_id("src/auth.rs", query).unwrap(),
+                Some("F1".to_string()),
+                "{query}"
+            );
+        }
+    }
+
+    /// The shared "Unconfirmed:" label is not evidence that two titles are
+    /// the same finding (CodeRabbit on #884: it alone scored about 0.43).
+    #[test]
+    fn resolve_finding_id_ignores_the_unconfirmed_label_as_evidence() {
+        let dir = TempDir::new().unwrap();
+        let log = sqlite_review_log(&dir);
+        let mut record = sample_record();
+        record.finding_ids = vec!["F1".into()];
+        let meta = vec![FindingMeta {
+            id: "F1".into(),
+            title: "Unconfirmed: Deadlock".into(),
+            file_path: "src/auth.rs".into(),
+            rule_id: None,
+            ..Default::default()
+        }];
+        log.record_with_meta(&record, &meta).unwrap();
+        assert_eq!(
+            log.resolve_finding_id("src/auth.rs", "Unconfirmed: Overflow")
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

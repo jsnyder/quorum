@@ -737,6 +737,19 @@ mod tests {
         assert!(out.contains("User input flows to db"));
     }
 
+    /// #882: `--deep` labels an unconfirmed finding in its title; the human
+    /// and compact lines print the title, so they show the label.
+    #[test]
+    fn an_unconfirmed_title_reaches_the_human_and_compact_lines() {
+        let f = FindingBuilder::new()
+            .title("Unconfirmed: Race on cache")
+            .severity(Severity::High)
+            .lines(3, 3)
+            .build();
+        assert!(format_finding(&f, &Style::plain()).contains("Unconfirmed: Race on cache"));
+        assert!(format_compact_finding(&f).contains("Unconfirmed: Race on cache"));
+    }
+
     #[test]
     fn format_finding_multiline_shows_range() {
         let f = FindingBuilder::new()
