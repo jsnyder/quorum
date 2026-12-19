@@ -352,7 +352,7 @@ Analytics track TP/FP rate per source -- over time you learn which reviewer (LLM
 ```
 
 **Pipeline** (retrieve → plan → render → inject):
-1. **Retrieve**: BM25 over `chunks_fts` ∪ cosine over `chunks_vec`, candidates merged and reranked by BM25 / vector / qualified-id boost / path boost / recency multiplier
+1. **Retrieve**: BM25 over `chunks_fts` ∪ cosine over `chunks_vec`, candidates merged and reranked by BM25 / vector / qualified-id boost / path boost / recency multiplier. With `multi_source.enabled` (the default) each source's hits are then fused by reciprocal rank (`merge_and_rerank`), which replaces `ScoredChunk::score` with a rank value of at most about 0.03. That value orders the hits only. Every threshold below (`inject_min_score`, the calibrator's per-chunk thresholds, the planner) reads `ScoredChunk::relevance()`, the rerank score from the chunk's own source, which fusion leaves alone (#877: comparing 0.80 with the fusion score dropped every chunk from v0.25.0 on)
 2. **Precedence**: dedupe by qualified_name across sources, keeping the highest-weighted source's version (preserves overrides in multi-source setups)
 3. **Plan**: greedy pack under `inject_budget_tokens`, symbols before prose, dropping items below `inject_min_score`; when symbols starve prose gets a bounded threshold relaxation (40% budget floor)
 4. **Render**: fenced Markdown block; symbol chunks include source/qualified name/lines; prose demotes H1/H2 to H4 so headings don't escape the block; deterministic fence length via max-backtick-run + 1

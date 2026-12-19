@@ -349,3 +349,41 @@ fn rrf_rank_ordering_within_source() {
     assert!(result[1].score > result[2].score);
     assert_eq!(result[0].chunk.id, "r1");
 }
+
+/// Fusion reorders and rescores, but the relevance the injector gates on
+/// must come through untouched. `score` after the merge is a
+/// reciprocal-rank-fusion value (at most `weight / 61` times the boosts), so
+/// a threshold read from it rejects everything.
+#[test]
+fn fusion_keeps_each_chunk_relevance_from_its_own_source() {
+    let alpha = SourceBatch {
+        source_name: "alpha".into(),
+        weight: 1.0,
+        chunks: vec![scored("a1", "alpha", 1.7), scored("a2", "alpha", 0.4)],
+    };
+    let beta = SourceBatch {
+        source_name: "beta".into(),
+        weight: 1.0,
+        chunks: vec![scored("b1", "beta", 0.95)],
+    };
+    let result = merge_and_rerank(&[alpha, beta], &default_config(), &boost_ctx(None, &[]), 10);
+
+    let relevance = |id: &str| {
+        result
+            .iter()
+            .find(|c| c.chunk.id == id)
+            .map(ScoredChunk::relevance)
+            .unwrap()
+    };
+    assert!((relevance("a1") - 1.7).abs() < 1e-6);
+    assert!((relevance("a2") - 0.4).abs() < 1e-6);
+    assert!((relevance("b1") - 0.95).abs() < 1e-6);
+    for c in &result {
+        assert!(
+            c.score < 0.05,
+            "{} fusion score {} is a rank, not a relevance",
+            c.chunk.id,
+            c.score
+        );
+    }
+}

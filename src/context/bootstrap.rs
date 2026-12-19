@@ -63,6 +63,19 @@ pub fn build_production_injector_with_project(
     feedback: &[FeedbackEntry],
     project_root: Option<&Path>,
 ) -> Option<Arc<dyn ContextInjectionSource>> {
+    build_injector_with_embedder(home, feedback, project_root, build_retrieval_embedder)
+}
+
+/// [`build_production_injector_with_project`] with the query embedder
+/// supplied by the caller, so a test can pair a `HashEmbedder` index with a
+/// `HashEmbedder` query instead of loading fastembed. The factory runs only
+/// once a usable source is found, as before.
+fn build_injector_with_embedder(
+    home: &Path,
+    feedback: &[FeedbackEntry],
+    project_root: Option<&Path>,
+    make_embedder: impl FnOnce() -> crate::context::cli::ProdEmbedder,
+) -> Option<Arc<dyn ContextInjectionSource>> {
     let sources_path = home.join("sources.toml");
     if !sources_path.exists() {
         return None;
@@ -102,7 +115,7 @@ pub fn build_production_injector_with_project(
         return None;
     }
 
-    let embedder = Arc::new(build_retrieval_embedder());
+    let embedder = Arc::new(make_embedder());
     let multi_source_config = cfg.context.multi_source.clone();
 
     let boost_ctx = build_boost_context(project_root, &cfg, &valid_sources);
@@ -528,5 +541,165 @@ path = "/tmp/broken"
         )
         .unwrap();
         assert!(build_production_injector(home, &[]).is_none());
+    }
+
+    /// Index `tests/fixtures/context/repos/mini-rust` into `<home>/sources/mini-rust`
+    /// with a 384-dim `HashEmbedder`, the way `quorum context index` does,
+    /// and write a `sources.toml` whose `[context]` table sets nothing but
+    /// `auto_inject`: every threshold is the shipped default.
+    fn index_mini_rust_with_default_context(home: &Path) {
+        use crate::context::extract::dispatch::{ExtractConfig, extract_source};
+        use crate::context::index::builder::IndexBuilder;
+        use crate::context::store::ChunkStore;
+
+        let fixture = PathBuf::from("tests/fixtures/context/repos/mini-rust");
+        std::fs::create_dir_all(home.join("sources/mini-rust")).unwrap();
+        let source = crate::context::config::SourceEntry {
+            name: "mini-rust".into(),
+            kind: crate::context::config::SourceKind::Rust,
+            location: crate::context::config::SourceLocation::Path(fixture.clone()),
+            paths: vec![],
+            weight: None,
+            ignore: vec![],
+            provides: vec![],
+            include_for: vec![],
+            exclude_for: vec![],
+        };
+        // Indexed "now": recency decay is not what these tests are about.
+        let clock = crate::context::index::traits::SystemClock;
+        let extracted = extract_source(&source, &ExtractConfig::default(), &clock).unwrap();
+        let jsonl = home.join("sources/mini-rust/chunks.jsonl");
+        let mut store = ChunkStore::new(&jsonl);
+        for c in &extracted.chunks {
+            store.append(c).unwrap();
+        }
+        let embedder = HashEmbedder::new(384);
+        let db = home.join("sources/mini-rust/index.db");
+        let mut builder = IndexBuilder::new(&db, &clock, &embedder).unwrap();
+        builder.rebuild_from_jsonl("mini-rust", &jsonl).unwrap();
+
+        std::fs::write(
+            home.join("sources.toml"),
+            format!(
+                "[context]\nauto_inject = true\n\n[[source]]\nname = \"mini-rust\"\nkind = \"rust\"\npath = \"{}\"\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Rebuilds the index checked in under
+    /// `tests/fixtures/context/home-mini-rust/sources/mini-rust/`, which
+    /// `tests/context_injection.rs` copies into a review's state directory.
+    /// `quorum context index` refuses to run under `QUORUM_DISABLE_EMBEDDINGS`
+    /// (set on every `tests/support` spawn), and `context` is not in the lib
+    /// crate, so a binary test cannot build the index itself. The review path
+    /// queries it with the same 384-dim `HashEmbedder` that wrote it. Rerun
+    /// after an index schema change (the binary test goes red on a stale one):
+    ///
+    /// `cargo test --bin quorum regenerate_mini_rust_index_fixture -- --ignored`
+    #[test]
+    #[ignore = "rewrites a checked-in fixture"]
+    fn regenerate_mini_rust_index_fixture() {
+        let out = PathBuf::from("tests/fixtures/context/home-mini-rust");
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        index_mini_rust_with_default_context(&out);
+        // The binary test writes its own sources.toml with an absolute path.
+        std::fs::remove_file(out.join("sources.toml")).unwrap();
+    }
+
+    fn hash_query_embedder() -> crate::context::cli::ProdEmbedder {
+        crate::context::cli::ProdEmbedder::Hash(HashEmbedder::new(384))
+    }
+
+    /// A review of a file that calls `verify_token`, as `build_file_context`
+    /// would describe it to the injector.
+    fn request_for_verify_token_caller() -> crate::context::inject::InjectionRequest {
+        crate::context::inject::InjectionRequest {
+            file_path: "src/handler.rs".into(),
+            language: Some("rust".into()),
+            identifiers: vec!["verify_token".into(), "VerifyOpts".into()],
+            structural_names: vec!["verify_token".into()],
+            structural_fingerprints: vec![],
+            text: "fn handle(req: &Request) -> Result<Claims, AuthError> { \
+                   verify_token(req.bearer(), VerifyOpts { allow_expired: false }) }"
+                .into(),
+        }
+    }
+
+    /// The default configuration (multi-source on, `inject_min_score` 0.80)
+    /// must inject the definition a reviewed file calls. Before the fix the
+    /// floor was compared with the reciprocal-rank-fusion score from
+    /// `merge_and_rerank`, at most `1/61 * 1.3 * 1.2 * 1.1` (about 0.028), so
+    /// every chunk was dropped by the floor and nothing was ever injected.
+    #[test]
+    fn default_config_injects_the_definition_a_reviewed_file_calls() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        index_mini_rust_with_default_context(home);
+
+        let injector = build_injector_with_embedder(home, &[], None, hash_query_embedder)
+            .expect("injector wired");
+        let out = injector.inject(&request_for_verify_token_caller());
+
+        let t = &out.telemetry;
+        assert!(
+            t.retrieved_chunk_count > 0,
+            "retrieval found nothing: {t:?}"
+        );
+        assert!(
+            t.injected_chunk_count > 0,
+            "default config injected nothing: retrieved {}, dropped by floor {}, \
+             score p90 {:?}",
+            t.retrieved_chunk_count,
+            t.suppressed_by_floor,
+            t.rerank_score_p90,
+        );
+        let block = out.rendered.expect("a context block is rendered");
+        assert!(
+            block.contains("pub fn verify_token"),
+            "the called definition is in the block:\n{block}"
+        );
+    }
+
+    /// The other side of the same gate: a file that shares nothing with the
+    /// indexed source gets candidates back from retrieval (vector search
+    /// always returns neighbours) but none clears the floor, so nothing is
+    /// injected. Without it the fix could be "inject whatever was retrieved".
+    ///
+    /// The unrelated file is Python on purpose. An unrelated *Rust* file
+    /// would still get the nearest vector neighbour injected: relevance is
+    /// min-max normalised per source and a language match adds 0.5, so that
+    /// neighbour scores about 0.9. That was true before multi-source too and
+    /// is not fixed here (filed as #879).
+    #[test]
+    fn default_config_injects_nothing_for_an_unrelated_file() {
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        index_mini_rust_with_default_context(home);
+
+        let injector = build_injector_with_embedder(home, &[], None, hash_query_embedder)
+            .expect("injector wired");
+        let out = injector.inject(&crate::context::inject::InjectionRequest {
+            file_path: "scripts/report.py".into(),
+            language: Some("python".into()),
+            identifiers: vec!["parse_csv_row".into()],
+            structural_names: vec!["parse_csv_row".into()],
+            structural_fingerprints: vec![],
+            text: "def parse_csv_row(line):\n    return line.split(',')".into(),
+        });
+
+        let t = &out.telemetry;
+        assert!(
+            t.retrieved_chunk_count > 0,
+            "the gate, not retrieval, must be what excludes these: {t:?}"
+        );
+        assert_eq!(
+            t.suppressed_by_floor, t.retrieved_chunk_count,
+            "every unrelated candidate is dropped by the floor: {t:?}"
+        );
+        assert_eq!(t.injected_chunk_count, 0);
+        assert!(out.rendered.is_none(), "{:?}", out.rendered);
     }
 }

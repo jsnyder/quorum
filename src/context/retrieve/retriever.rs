@@ -298,11 +298,29 @@ pub enum RetrievalLeg {
 #[derive(Debug, Clone)]
 pub struct ScoredChunk {
     pub chunk: Chunk,
+    /// Ordering key. Straight out of [`Retriever::query`] it is the rerank
+    /// score; after [`super::multi_source::merge_and_rerank`] it is the
+    /// reciprocal-rank-fusion score, which only ranks (at most about 0.03)
+    /// and is not comparable with any threshold. Gate on
+    /// [`ScoredChunk::relevance`] instead.
     pub score: f32,
+    /// The rerank breakdown from the chunk's own source. Fusion never
+    /// rewrites it, so `components.score` stays the relevance signal.
     pub components: ScoreBreakdown,
     /// Legs whose hit-list contained this chunk, in fixed order:
     /// [Bm25, Vector, Structural]. Non-empty for every surfaced chunk.
     pub source_legs: Vec<RetrievalLeg>,
+}
+
+impl ScoredChunk {
+    /// How relevant the chunk is to the query, in the units of
+    /// `inject_min_score` and `Calibrator::injection_threshold_for`: the
+    /// rerank score computed within the chunk's own source. Unlike
+    /// [`ScoredChunk::score`] it survives multi-source fusion unchanged.
+    #[must_use]
+    pub fn relevance(&self) -> f32 {
+        self.components.score
+    }
 }
 
 impl AsRef<[RetrievalLeg]> for ScoredChunk {

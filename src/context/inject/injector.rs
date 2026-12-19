@@ -200,13 +200,17 @@ impl ContextInjectionSource for ContextInjector {
             };
         }
 
-        // Strip NaN scores up front. The gate filters below use `>=`,
-        // which already drops NaNs (NaN is unordered), but the drop is
-        // silent — a retriever that suddenly emits NaN would look like
-        // "everything scored below threshold" on dashboards. Counting
-        // NaN drops separately makes the upstream bug visible.
+        // Strip NaN scores up front: the ordering key and the relevance the
+        // gates read. The gate filters below use `>=`, which already drops
+        // NaNs (NaN is unordered), but the drop is silent — a retriever that
+        // suddenly emits NaN would look like "everything scored below
+        // threshold" on dashboards. Counting NaN drops separately makes the
+        // upstream bug visible.
         let before_nan = hits.len();
-        let hits: Vec<ScoredChunk> = hits.into_iter().filter(|h| !h.score.is_nan()).collect();
+        let hits: Vec<ScoredChunk> = hits
+            .into_iter()
+            .filter(|h| !h.score.is_nan() && !h.relevance().is_nan())
+            .collect();
         tele.nan_scores_dropped = (before_nan - hits.len()) as u32;
         if tele.nan_scores_dropped > 0 {
             tracing::warn!(
@@ -222,8 +226,10 @@ impl ContextInjectionSource for ContextInjector {
             };
         }
 
-        // Capture the rerank score distribution before any gating so
-        // dashboards can see whether `inject_min_score` is binding.
+        // Capture the relevance (rerank score) distribution before any
+        // gating so dashboards can see whether `inject_min_score` is binding.
+        // It is the distribution the gates below compare with, not the
+        // fusion score the hits are ordered by.
         // Returns None only if every score was NaN — an upstream bug.
         if let Some(dist) = score_distribution(&hits) {
             tele.rerank_score_min = Some(dist.min);
@@ -246,9 +252,16 @@ impl ContextInjectionSource for ContextInjector {
         //
         // Both stages run before precedence/plan so neither sees chunks the
         // operator has already flagged as misleading.
+        //
+        // Both compare `relevance()`, never `score`: after multi-source
+        // fusion `score` is a reciprocal-rank-fusion value of at most about
+        // 0.03, so a floor read from it dropped every chunk (#877).
         let floor = self.context.inject_min_score;
         let before_floor = hits.len();
-        let hits: Vec<ScoredChunk> = hits.into_iter().filter(|h| h.score >= floor).collect();
+        let hits: Vec<ScoredChunk> = hits
+            .into_iter()
+            .filter(|h| h.relevance() >= floor)
+            .collect();
         tele.suppressed_by_floor = (before_floor - hits.len()) as u32;
 
         let hits = if let Some(cal) = self.calibrator.as_ref() {
@@ -267,7 +280,7 @@ impl ContextInjectionSource for ContextInjector {
                         "calibrator returned NaN threshold for {}",
                         h.chunk.id
                     );
-                    !thr.is_nan() && h.score >= thr
+                    !thr.is_nan() && h.relevance() >= thr
                 })
                 .collect();
             tele.suppressed_by_calibrator = (before_cal - kept.len()) as u32;
@@ -361,7 +374,7 @@ fn score_distribution(hits: &[ScoredChunk]) -> Option<ScoreDist> {
     // serve a misleading distribution.
     let mut scores: Vec<f32> = hits
         .iter()
-        .map(|h| h.score)
+        .map(ScoredChunk::relevance)
         .filter(|s| !s.is_nan())
         .collect();
     if scores.is_empty() {
@@ -447,6 +460,104 @@ mod tests {
             },
             source_legs: vec![],
         }
+    }
+
+    /// A hit as `merge_and_rerank` hands it over: `score` is the
+    /// reciprocal-rank-fusion value, `components.score` the rerank score from
+    /// its own source.
+    fn fused(id: &str, fusion: f32, relevance: f32) -> ScoredChunk {
+        let mut c = scored(id, relevance);
+        c.score = fusion;
+        c
+    }
+
+    fn injector_over(
+        min_score: f32,
+        cal: Option<Calibrator>,
+        hits: Vec<ScoredChunk>,
+    ) -> (ContextInjector, InjectionRequest) {
+        let sources = SourcesConfig {
+            sources: vec![],
+            context: ctx_with_min_score(min_score),
+        };
+        let retriever: Arc<RetrieverFn> = Arc::new(move |_q| Ok(hits.clone()));
+        let mut injector = ContextInjector::new(&sources, retriever);
+        if let Some(cal) = cal {
+            injector = injector.with_calibrator(Arc::new(cal));
+        }
+        let req = InjectionRequest {
+            file_path: "x.rs".into(),
+            language: Some("rust".into()),
+            identifiers: vec!["foo".into()],
+            structural_names: vec![],
+            structural_fingerprints: vec![],
+            text: "foo".into(),
+        };
+        (injector, req)
+    }
+
+    #[test]
+    fn floor_reads_relevance_not_the_fusion_score() {
+        // After multi-source fusion `score` is at most about 0.03. The floor
+        // must keep a relevant chunk whose fusion score is tiny and drop an
+        // irrelevant one whose fusion score happens to be large.
+        let (injector, req) = injector_over(
+            0.8,
+            None,
+            vec![
+                fused("relevant", 0.016, 0.9),
+                fused("irrelevant", 0.95, 0.3),
+            ],
+        );
+        let out = injector.inject(&req);
+        assert_eq!(out.telemetry.suppressed_by_floor, 1);
+        assert_eq!(
+            out.telemetry.injected_chunk_ids,
+            vec!["relevant".to_string()]
+        );
+    }
+
+    #[test]
+    fn calibrator_threshold_reads_relevance_not_the_fusion_score() {
+        // One `ContextMisleading` confirmation raises "flagged" above its
+        // relevance; "clean" keeps the base threshold. Both have fusion
+        // scores far below any threshold, so a gate that read `score` would
+        // drop both at the floor and the calibrator would never be consulted.
+        let mut cal = Calibrator::new(0.8);
+        cal.record_misleading("flagged", "misleading context");
+        let raised = cal.injection_threshold_for("flagged");
+        assert!(raised > 0.85 && raised.is_finite(), "raised={raised}");
+        let (injector, req) = injector_over(
+            0.8,
+            Some(cal),
+            vec![fused("clean", 0.016, 0.85), fused("flagged", 0.015, 0.85)],
+        );
+        let out = injector.inject(&req);
+        assert_eq!(out.telemetry.suppressed_by_floor, 0);
+        assert_eq!(out.telemetry.suppressed_by_calibrator, 1);
+        assert_eq!(out.telemetry.injected_chunk_ids, vec!["clean".to_string()]);
+    }
+
+    #[test]
+    fn score_distribution_telemetry_reports_relevance() {
+        // `rerank_score_*` exists to show whether `inject_min_score` is
+        // binding, so it must describe what the floor compares with.
+        let (injector, req) = injector_over(0.8, None, vec![fused("a", 0.016, 0.9)]);
+        let out = injector.inject(&req);
+        let p90 = out.telemetry.rerank_score_p90.expect("populated");
+        assert!((p90 - 0.9).abs() < 1e-6, "p90={p90}");
+    }
+
+    #[test]
+    fn nan_relevance_is_counted_as_a_nan_drop() {
+        let (injector, req) = injector_over(
+            0.5,
+            None,
+            vec![fused("ok", 0.02, 0.9), fused("bad", 0.02, f32::NAN)],
+        );
+        let out = injector.inject(&req);
+        assert_eq!(out.telemetry.nan_scores_dropped, 1);
+        assert_eq!(out.telemetry.suppressed_by_floor, 0);
     }
 
     fn ctx_with_min_score(min_score: f32) -> ContextConfig {

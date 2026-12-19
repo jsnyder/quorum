@@ -44,8 +44,21 @@ jobs:
         # the full LLM review; if unset, it cleanly falls back to AST-only. No code
         # change to switch -- just add the secrets.
         run: |
-          files=$(git diff --name-only ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
-            | grep -vE '(^|/)docs/|\.(md|markdown|txt|lock)$' || true)
+          range="${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}"
+          # Binary files are not source: passed to `quorum review` they fail to
+          # read as UTF-8 and the whole review is reported as failed (#881
+          # checked in a sqlite index fixture). Decided from the checked-out
+          # content (a NUL in the first 8000 bytes, git's own test), never
+          # from `git diff --numstat`: that honours the PR's .gitattributes,
+          # so a contributor could mark a source file binary to keep it out
+          # of review.
+          is_binary() {
+            [ -f "$1" ] || return 1
+            [ "$(head -c 8000 -- "$1" | LC_ALL=C tr -d '\000' | wc -c)" -ne "$(head -c 8000 -- "$1" | wc -c)" ]
+          }
+          files=$(git diff --name-only "$range" \
+            | grep -vE '(^|/)docs/|\.(md|markdown|txt|lock)$' \
+            | while IFS= read -r f; do is_binary "$f" || printf '%s\n' "$f"; done || true)
           if [ -z "$files" ]; then
             echo "No reviewable code files changed; nothing to review."
             echo '[]' > findings.json
