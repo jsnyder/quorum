@@ -135,7 +135,12 @@ def deep_verdict(x):
     """A --deep finding's verify verdict (#882): "unconfirmed" when its title
     carries the label quorum adds, else what its reasoning starts with
     ("confirmed:" / "unconfirmed:", as the verify prompt asks); None for
-    findings that went through no verify turn."""
+    findings that went through no verify turn. Since #896 the finding says it
+    itself (`verify_verdict`), which is read first: an "unanswered" finding
+    (#902, a candidate the verify turn skipped) carries the same title label
+    as an unconfirmed one."""
+    if isinstance(x.get("verify_verdict"), str):
+        return x["verify_verdict"]
     if x.get("title", "").lower().startswith(UNCONFIRMED_PREFIX):
         return "unconfirmed"
     reasoning = (x.get("reasoning") or "").lstrip().lower()

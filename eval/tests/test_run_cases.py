@@ -116,6 +116,21 @@ def test_each_recorded_finding_keeps_its_description_and_verdict():
         ("d1", "unconfirmed"), ("d2", "confirmed"), ("d3", None)]
 
 
+def test_an_unanswered_finding_is_not_recorded_as_unconfirmed():
+    # #902: a candidate the verify turn skipped is kept with the same
+    # "Unconfirmed: " title label, so only the `verify_verdict` field tells
+    # it from one the model ruled unconfirmed.
+    stdout = ('[{"file": "src/a.rs", "findings": ['
+              '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: race", "description": "d1",'
+              ' "reasoning": "unanswered: the verify turn gave no verdict for this candidate",'
+              ' "verify_verdict": "unanswered"},'
+              '{"line_start": 12, "line_end": 12, "title": "Unconfirmed: leak", "description": "d2",'
+              ' "reasoning": "unconfirmed: callers not seen", "verify_verdict": "unconfirmed"}]}]')
+    r = run_cases.result_from_run(
+        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 2; ..."), "audit")
+    assert [f["verdict"] for f in r["all"]] == ["unanswered", "unconfirmed"]
+
+
 def test_summary_reports_completion_and_a_conservative_recall():
     # Codex on #884: recall over completed cases alone flatters a run whose
     # failures fell on hard cases, so the summary also counts an errored
