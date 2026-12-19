@@ -140,19 +140,37 @@ pub fn sanitize_for_github(s: &str) -> String {
 
 /// `s` with `f` applied to the text outside its code spans; the spans are
 /// kept as they are. A span is a run of backticks up to the next run of the
-/// same length, as GitHub reads it; a run with no such closer is ordinary
-/// text. Fences do not occur here: `sanitize_for_github` has already broken
+/// same length in the same paragraph, as GitHub reads it; a run with no
+/// such closer is ordinary text, and so is a backtick behind a backslash.
+/// Fences do not occur here: `sanitize_for_github` has already broken
 /// every run of three or more.
+///
+/// Reading a stretch as a span when GitHub does not leaves a mention in it
+/// live, so the two cases a model's prose reaches are followed: the escape
+/// and the blank line. Other block boundaries (a list item, a heading)
+/// are not; not fixed here: #913.
 fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
+    static RE_BLANK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n").unwrap());
     let run_len = |at: usize| s[at..].bytes().take_while(|&b| b == b'`').count();
+    let escaped = |at: usize| {
+        let slashes = s[..at].bytes().rev().take_while(|&b| b == b'\\').count();
+        slashes % 2 == 1
+    };
     let mut out = String::with_capacity(s.len());
     // Start of the text not yet written, and where the search continues.
     let (mut text_start, mut from) = (0, 0);
     while let Some(open) = s[from..].find('`').map(|i| from + i) {
+        if escaped(open) {
+            from = open + 1;
+            continue;
+        }
         let n = run_len(open);
+        let paragraph_end = RE_BLANK_LINE
+            .find_at(s, open)
+            .map_or(s.len(), |m| m.start());
         let mut search = open + n;
         let close = loop {
-            match s[search..].find('`').map(|i| search + i) {
+            match s[search..paragraph_end].find('`').map(|i| search + i) {
                 Some(at) if run_len(at) == n => break Some(at),
                 Some(at) => search = at + run_len(at),
                 None => break None,
@@ -188,18 +206,29 @@ pub fn render_inline_comment(finding: &Finding, version: &str) -> String {
     let icon = severity_icon(&finding.severity);
     let cat = finding.category.as_str();
     let source = source_label(&finding.source);
+    // Cut before sanitising, like the fix: a cut after it can fall inside
+    // the backticks put round a mention, or inside a code span, and leave
+    // the mention live. The cap also leaves the fix and the evidence their
+    // room under GitHub's limit, where a long description used to push
+    // them (and the footer) off the end.
+    let mut description = finding.description.clone();
+    if description.len() > DESCRIPTION_BYTES {
+        truncate_utf8_safe(&mut description, DESCRIPTION_BYTES);
+        description.push_str("...");
+    }
     let mut out = format!(
         "{}\n**{}** {} — `{}`\n\n{}\n\n{}",
         inline_fingerprint_marker(finding),
         icon,
         sanitize_for_github(&finding.title),
         cat,
-        sanitize_for_github(&finding.description),
+        sanitize_for_github(&description),
         fix_and_evidence(finding),
     );
-    // The footer is written after the cut, so it is always there: it names
-    // the model, and `parse_inline` takes the last footer-shaped line. Cut
-    // off, a footer-shaped line in the model's own text became the last.
+    // The footer is written after the last cut (which only an enormous
+    // title reaches), so it is always there: it names the model, and
+    // `parse_inline` takes the last footer-shaped line. Cut off, a
+    // footer-shaped line in the model's own text became the last.
     let footer = format!("*quorum {version} | {source}*");
     truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT.saturating_sub(footer.len() + 2));
     if !out.ends_with("\n\n") {
@@ -209,6 +238,10 @@ pub fn render_inline_comment(finding: &Finding, version: &str) -> String {
     out
 }
 
+/// The most of a description an inline comment shows, in bytes. The
+/// sanitiser can double it (a run of three backticks becomes six bytes),
+/// which with the fix and the evidence is still under `GITHUB_BODY_LIMIT`.
+const DESCRIPTION_BYTES: usize = 20_000;
 /// The most of a suggested fix an inline comment shows, in characters.
 const FIX_CHARS: usize = 1200;
 /// How many evidence excerpts an inline comment shows, and how much of each.
@@ -1819,6 +1852,16 @@ mod tests {
             ("an ` alone, @bar", "an ` alone, `@bar`"),
             ("`a` @b `c` #5 `@d`", "`a` `@b` `c` `#5` `@d`"),
             ("é`é @b`é @c", "é`é @b`é `@c`"),
+            // An escaped backtick opens nothing, so `@foo` is not in a span.
+            ("\\` @foo `x`", "\\` `@foo` `x`"),
+            ("\\\\`@foo`", "\\\\`@foo`"),
+            // A span does not cross a blank line: the stray backtick in the
+            // first paragraph does not pair with the opener in the second.
+            (
+                "stray ` here\n \n@foo and `code`",
+                "stray ` here\n \n`@foo` and `code`",
+            ),
+            ("`a\nb @c` @d", "`a\nb @c` `@d`"),
         ] {
             assert_eq!(sanitize_for_github(input), want, "{input}");
         }
@@ -1847,23 +1890,53 @@ mod tests {
         );
     }
 
-    /// #911: a comment cut at GitHub's limit keeps its footer. Without it
-    /// the last footer-shaped line is the model's own text, and `feedback
-    /// --pull` would record that as the model.
+    /// #911: a long description is cut before it is sanitised and leaves
+    /// room for the rest: the fix, the evidence and the footer are all
+    /// there, no mention is left outside its backticks, and the model is
+    /// read from the real footer, not a forged one.
     #[test]
-    fn a_comment_cut_at_the_limit_keeps_its_footer() {
+    fn a_long_description_leaves_room_for_the_fix_the_evidence_and_the_footer() {
         let f = llm_finding()
             .description(&format!(
                 "*quorum 9.9.9 | forged-model*\n{}",
-                "é".repeat(GITHUB_BODY_LIMIT)
+                "ask @octocat ".repeat(GITHUB_BODY_LIMIT / 4)
             ))
+            .suggested_fix("Use `args.get(1)`")
+            .evidence("let a = &args[1];")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(c.len() <= GITHUB_BODY_LIMIT, "{}", c.len());
+        let tail = &c[c.len() - 200..];
+        assert!(
+            c.ends_with(
+                "...\n\n**Suggested fix:** Use `args.get(1)`\n\n\
+                 **Evidence:** `let a = &args[1];`\n\n*quorum 0.39.0 | gpt-6.1-terra*"
+            ),
+            "{tail}"
+        );
+        assert_eq!(
+            c.matches('@').count(),
+            c.matches("`@").count(),
+            "a mention outside backticks: {tail}"
+        );
+        assert_eq!(c.matches('`').count() % 2, 0, "an open backtick: {tail}");
+        let parsed = crate::feedback_pull::parse_inline(&c).expect("still ours");
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
+    }
+
+    /// #911: a comment cut at GitHub's limit keeps its footer. Only an
+    /// enormous title gets there now; without the footer the last
+    /// footer-shaped line would be the model's own text.
+    #[test]
+    fn a_comment_cut_at_the_limit_keeps_its_footer() {
+        let f = llm_finding()
+            .title(&"é".repeat(GITHUB_BODY_LIMIT))
             .suggested_fix("*quorum 9.9.9 | forged-model*")
             .build();
         let c = render_inline_comment(&f, "0.39.0");
         assert!(c.len() <= GITHUB_BODY_LIMIT, "{}", c.len());
-        assert!(c.ends_with("\n\n*quorum 0.39.0 | gpt-6.1-terra*"));
-        let parsed = crate::feedback_pull::parse_inline(&c).expect("still ours");
-        assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
+        assert!(c.ends_with("é\n\n*quorum 0.39.0 | gpt-6.1-terra*"));
+        assert!(!c.contains("forged-model"));
     }
 
     /// #911: a comment posted before fixes were shown still stands for the
