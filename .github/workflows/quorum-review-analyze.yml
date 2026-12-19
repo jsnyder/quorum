@@ -7,8 +7,6 @@ permissions:
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    # A deep review is a tool-calling loop per file; this bounds a runaway one.
-    timeout-minutes: 45
     steps:
       # The PR head, not the default merge commit with main: the diff below
       # is head against base, and since #767 quorum refuses (exit 3) a diff
@@ -34,6 +32,9 @@ jobs:
       - name: Write the PR title and description
         run: jq -r '.pull_request.title, (.pull_request.body // "")' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/pr-description.txt"
       - name: Run review
+        # A deep review is a tool-calling loop per file; this bounds a runaway
+        # one. On the step, not the job, so the cost line below still runs.
+        timeout-minutes: 40
         # Generate findings.json for the companion "report" workflow to post as PR
         # comments. This job must SUCCEED regardless of what the review finds:
         #   - quorum exits 1 (warnings) / 2 (critical) when it finds issues; those
@@ -94,7 +95,7 @@ jobs:
         # Bookkeeping: a failure here must not fail the job the report waits on.
         continue-on-error: true
         run: |
-          quorum stats --json 2> /dev/null | jq -r --arg mode "${QUORUM_COST_MODE:-none}" \
+          quorum stats --json | jq -r --arg mode "${QUORUM_COST_MODE:-none}" \
             --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
             '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d)"' \
