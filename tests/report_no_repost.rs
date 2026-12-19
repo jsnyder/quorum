@@ -370,6 +370,81 @@ fn review_github_pr_skips_the_post_when_the_head_moved() {
     assert_eq!(rt.block_on(post_count(&server)), 1, "{err}");
 }
 
+/// #910: the diff is fetched before the head, on purpose. A push between
+/// the two requests then shows up in the head and the post is skipped; the
+/// other order would pass the check and place comments by the newer diff.
+/// Here the PR's head is the analysed commit until its diff has been
+/// served, and another commit after.
+#[test]
+fn a_push_between_the_diff_fetch_and_the_head_fetch_skips_the_post() {
+    struct MovesAfterTheDiff(std::sync::atomic::AtomicBool);
+    impl wiremock::Respond for MovesAfterTheDiff {
+        fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
+            use std::sync::atomic::Ordering::SeqCst;
+            let wants_diff = req
+                .headers
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("diff"));
+            if wants_diff {
+                self.0.store(true, SeqCst);
+                let body: String = (1..=20).map(|_| "+x\n").collect();
+                return ResponseTemplate::new(200).set_body_string(format!(
+                    "--- /dev/null\n+++ b/src/lib.rs\n@@ -0,0 +1,20 @@\n{body}"
+                ));
+            }
+            let head = if self.0.load(SeqCst) { "b" } else { "a" };
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"title": "t", "head": {"sha": head.repeat(40)}}))
+        }
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        work.path().join("lib.py"),
+        "def run(user):\n    return eval(user)\n",
+    )
+    .unwrap();
+    let findings = findings_json(work.path(), "f.json", &[finding("Unchecked index", 3)]);
+    let analysed = "a".repeat(40);
+    let repo = ["--github-repo", "acme/widget", "--head-sha", &analysed];
+
+    for args in [
+        vec!["report", findings.to_str().unwrap(), "--pr", "7"],
+        vec!["review", "lib.py", "--github-pr", "7"],
+    ] {
+        let server = rt.block_on(async {
+            let s = MockServer::start().await;
+            // Mounted first, so the PR itself is answered here and
+            // `mount_github` serves the rest.
+            Mock::given(method("GET"))
+                .and(path("/repos/acme/widget/pulls/7"))
+                .respond_with(MovesAfterTheDiff(false.into()))
+                .mount(&s)
+                .await;
+            mount_github(&s, serde_json::json!([])).await;
+            s
+        });
+        let out = quorum_at(home.path(), &server.uri())
+            .current_dir(work.path())
+            .args(&args)
+            .args(repo)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(3), "{args:?}: {err}");
+        assert_eq!(rt.block_on(post_count(&server)), 0, "{args:?}: {err}");
+        assert!(
+            err.contains(&format!(
+                "Not posting: PR #7's head is now {}",
+                "b".repeat(40)
+            )),
+            "{args:?}: {err}"
+        );
+    }
+}
+
 /// #910: `--head-sha` is a full commit SHA. An abbreviation could never
 /// equal the PR's head, so every run would skip its post; it is refused.
 #[test]
