@@ -412,14 +412,14 @@ pub struct ReportOpts {
     pub head_sha: Option<String>,
 }
 
-/// A full commit SHA (SHA-1 or SHA-256), lowercased. `--head-sha` is
+/// A full commit SHA, lowercased as GitHub reports them. `--head-sha` is
 /// compared with the PR head GitHub reports, so an abbreviation would never
 /// match and every run would skip its post.
 fn parse_commit_sha(s: &str) -> Result<String, String> {
-    if matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
         Ok(s.to_ascii_lowercase())
     } else {
-        Err("expected a full commit SHA (40 or 64 hex characters)".to_string())
+        Err("expected a full commit SHA (40 hex characters)".to_string())
     }
 }
 

@@ -5761,7 +5761,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 /// after the analysis, and a push in between used to put the old commit's
 /// findings on the new one. `None` (post) without the flag.
 fn stale_head_notice(pr_number: u64, analysed: Option<&str>, current: &str) -> Option<String> {
-    let analysed = analysed.filter(|a| !a.eq_ignore_ascii_case(current))?;
+    let analysed = analysed.filter(|a| *a != current)?;
     Some(format!(
         "Not posting: PR #{pr_number}'s head is now {current}, and these findings are for {analysed}. The review of the new head posts its own."
     ))

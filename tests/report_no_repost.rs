@@ -348,19 +348,26 @@ fn review_github_pr_skips_the_post_when_the_head_moved() {
     let alone = review(&[]);
     assert_eq!(alone.status.code(), Some(2), "eval() is a critical finding");
 
-    let stale = "b".repeat(40);
-    let out = review(&[
-        "--github-pr",
-        "7",
-        "--github-repo",
-        "acme/widget",
-        "--head-sha",
-        &stale,
-    ]);
+    let posting = |head: &str| {
+        review(&[
+            "--github-pr",
+            "7",
+            "--github-repo",
+            "acme/widget",
+            "--head-sha",
+            head,
+        ])
+    };
+    let out = posting(&"b".repeat(40));
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), alone.status.code(), "{err}");
     assert_eq!(rt.block_on(post_count(&server)), 0, "{err}");
     assert!(err.contains("Not posting: PR #7's head is now"), "{err}");
+
+    let out = posting(&"a".repeat(40));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), alone.status.code(), "{err}");
+    assert_eq!(rt.block_on(post_count(&server)), 1, "{err}");
 }
 
 /// #910: `--head-sha` is a full commit SHA. An abbreviation could never
@@ -371,7 +378,13 @@ fn a_head_sha_that_is_not_a_full_commit_sha_is_refused() {
     let work = tempfile::tempdir().unwrap();
     let diff = diff_file(work.path());
     let findings = findings_json(work.path(), "f.json", &[finding("x", 3)]);
-    for bad in ["abc1234", "", &"g".repeat(40), &"a".repeat(41)] {
+    for bad in [
+        "abc1234",
+        "",
+        &"g".repeat(40),
+        &"a".repeat(41),
+        &"a".repeat(64),
+    ] {
         let mut args = report_args(&findings, &diff);
         args.extend(["--head-sha", bad]);
         // A closed local port: were the value accepted, the run would fail
@@ -381,7 +394,8 @@ fn a_head_sha_that_is_not_a_full_commit_sha_is_refused() {
             .output()
             .unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(!out.status.success(), "{bad:?}: {err}");
+        // clap's usage-error code, as for every other rejected flag value.
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {err}");
         assert!(err.contains("full commit SHA"), "{bad:?}: {err}");
     }
     // Without `--github-pr` there is no PR head to compare with.
