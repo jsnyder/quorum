@@ -57,7 +57,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {
@@ -177,7 +177,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {
@@ -316,7 +316,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {
@@ -501,7 +501,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {
@@ -648,7 +648,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {
@@ -755,7 +755,7 @@
                     "type": "integer"
                   },
                   "path_glob": {
-                    "description": "File glob pattern (e.g. '*.py', optional)",
+                    "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs').",
                     "type": "string"
                   },
                   "pattern": {

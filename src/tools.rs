@@ -21,6 +21,9 @@ struct AccumulatorState<'a> {
     /// Files this call left out because the repository keeps them from the
     /// model (#891). Only `grep` counts any.
     kept_from_model: usize,
+    /// `grep` found a match after `max_results` was reached (#903), so the
+    /// result is not every match.
+    more_matches: bool,
 }
 
 /// The files a repository keeps from the model (#891), as the deep tools see
@@ -81,7 +84,21 @@ const KEPT_FROM_MODEL: &str = "kept from the model by the repository's review co
 
 impl AccumulatorState<'_> {
     fn is_full(&self) -> bool {
-        self.results.len() >= self.max_results || *self.total_bytes >= self.byte_budget
+        self.at_match_cap() || self.out_of_bytes()
+    }
+
+    fn at_match_cap(&self) -> bool {
+        self.results.len() >= self.max_results
+    }
+
+    fn out_of_bytes(&self) -> bool {
+        *self.total_bytes >= self.byte_budget
+    }
+
+    /// Whether `grep` has nothing left to learn. At the match cap it reads
+    /// on until one more match shows the result was cut (#903).
+    fn grep_is_done(&self) -> bool {
+        self.out_of_bytes() || self.more_matches
     }
 
     fn push(&mut self, entry: String) {
@@ -101,6 +118,46 @@ pub struct ToolRegistry {
     root: PathBuf,
     read_scan_limit: u64,
     exclusions: Option<std::sync::Arc<ModelExclusions>>,
+}
+
+/// `grep`'s `path_glob` (#903). With no `/` it is matched against the file
+/// name, in any directory, which is what `*.ts` always did. With one it is
+/// matched against the path from the tool root, and from each name of the
+/// root (#895: the prompt shows paths from the repository root).
+struct PathGlob {
+    pattern: glob::Pattern,
+    on_file_name: bool,
+    root_names: Vec<String>,
+}
+
+/// The options `.quorum/review.toml` globs use: `*` stays in one directory.
+const PATH_GLOB_OPTIONS: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+impl PathGlob {
+    /// `relative` is the file's path from the tool root.
+    fn matches(&self, relative: &Path) -> bool {
+        if self.on_file_name {
+            return relative.file_name().is_some_and(|name| {
+                self.pattern
+                    .matches_with(&name.to_string_lossy(), PATH_GLOB_OPTIONS)
+            });
+        }
+        let relative = slashed(relative);
+        self.pattern.matches_with(&relative, PATH_GLOB_OPTIONS)
+            || self.root_names.iter().any(|root| {
+                self.pattern
+                    .matches_with(&format!("{root}/{relative}"), PATH_GLOB_OPTIONS)
+            })
+    }
+}
+
+/// `path` with `/` between its components, as globs are written.
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 /// See [`ToolRegistry::root_names`].
@@ -167,7 +224,7 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {
                         "pattern": { "type": "string", "description": "Search pattern (substring match)" },
-                        "path_glob": { "type": "string", "description": "File glob pattern (e.g. '*.py', optional)" },
+                        "path_glob": { "type": "string", "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs')." },
                         "max_results": { "type": "integer", "description": "Max matches to return (default 20)" }
                     },
                     "required": ["pattern"]
@@ -277,6 +334,35 @@ impl ToolRegistry {
         all.extend(in_repository.clone());
         all.retain(|name| !name.as_os_str().is_empty());
         RootNames { all, in_repository }
+    }
+
+    /// `None` for no filter: no `path_glob`, an empty one, or `*`.
+    fn path_glob(&self, raw: Option<&str>) -> anyhow::Result<Option<PathGlob>> {
+        let Some(raw) = raw.filter(|g| !g.is_empty() && *g != "*") else {
+            return Ok(None);
+        };
+        let normalized = raw.replace('\\', "/");
+        let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+        let pattern = glob::Pattern::new(normalized).map_err(|e| {
+            anyhow::anyhow!(
+                "Invalid path_glob '{raw}': {e}. Use e.g. '*.ts' (any directory) or 'src/**/*.ts' (from the tool root)."
+            )
+        })?;
+        let on_file_name = !normalized.contains('/');
+        let root_names = if on_file_name {
+            Vec::new()
+        } else {
+            self.root_names()
+                .all
+                .iter()
+                .map(|name| slashed(name).trim_end_matches('/').to_string())
+                .collect()
+        };
+        Ok(Some(PathGlob {
+            pattern,
+            on_file_name,
+            root_names,
+        }))
     }
 
     fn exec_read_file(
@@ -447,10 +533,13 @@ impl ToolRegistry {
         let pattern = args["pattern"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("pattern required"))?;
-        let max = args["max_results"]
+        // At least one: with a cap of 0 a search that found a match would
+        // answer "No matches found."
+        let max = (args["max_results"]
             .as_u64()
-            .unwrap_or(MAX_GREP_RESULTS as u64) as usize;
-        let path_glob = args["path_glob"].as_str();
+            .unwrap_or(MAX_GREP_RESULTS as u64) as usize)
+            .max(1);
+        let path_glob = self.path_glob(args["path_glob"].as_str())?;
 
         let mut results = Vec::new();
         let mut total_bytes = 0usize;
@@ -460,39 +549,37 @@ impl ToolRegistry {
             total_bytes: &mut total_bytes,
             byte_budget: max_output_bytes,
             kept_from_model: 0,
+            more_matches: false,
         };
-        self.grep_recursive(&self.root, pattern, path_glob, &mut acc)?;
+        self.grep_recursive(&self.root, pattern, path_glob.as_ref(), &mut acc)?;
         let kept = acc.kept_from_model;
+        let cut_at_cap = acc.more_matches;
 
         let found = if results.is_empty() {
             "No matches found.".to_string()
         } else {
             results.join("\n")
         };
-        // The model should know the search was partial, so the note's room
-        // is taken from the matches. Only a budget smaller than the note
-        // itself drops it (it is never cut): the run's stderr note still
-        // counts the files.
-        let note = format!("\n[{kept} file(s) {KEPT_FROM_MODEL} were not searched]");
-        if kept == 0 || max_output_bytes < note.len() {
-            return Ok(truncate(&found, max_output_bytes));
-        }
-        Ok(truncate(&found, max_output_bytes - note.len()) + &note)
+        // The model should know the search was partial, so a note's room
+        // is taken from the matches. Only a budget too small for a note
+        // drops it (it is never cut).
+        let notes = grep_notes(kept, cut_at_cap.then_some(max));
+        Ok(with_notes(&found, &notes, max_output_bytes))
     }
 
     fn grep_recursive(
         &self,
         dir: &Path,
         pattern: &str,
-        glob: Option<&str>,
+        glob: Option<&PathGlob>,
         acc: &mut AccumulatorState<'_>,
     ) -> anyhow::Result<()> {
-        if acc.is_full() {
+        if acc.grep_is_done() {
             return Ok(());
         }
         let entries = std::fs::read_dir(dir)?;
         for entry in entries.flatten() {
-            if acc.is_full() {
+            if acc.grep_is_done() {
                 break;
             }
             let path = entry.path();
@@ -515,17 +602,9 @@ impl ToolRegistry {
             if path.is_dir() {
                 self.grep_recursive(&path, pattern, glob, acc)?;
             } else if path.is_file() {
-                if let Some(g) = glob
-                    && g != "*"
-                {
-                    let ext_match = g.trim_start_matches("*.");
-                    if let Some(ext) = path.extension() {
-                        if ext.to_string_lossy() != ext_match {
-                            continue;
-                        }
-                    } else {
-                        continue;
-                    }
+                let rel = path.strip_prefix(&self.root).unwrap_or(&path);
+                if glob.is_some_and(|g| !g.matches(rel)) {
+                    continue;
                 }
                 if self.exclusions.is_some() {
                     // Asked about the canonical path, as `read_file` asks.
@@ -540,14 +619,18 @@ impl ToolRegistry {
                     }
                 }
                 if let Ok(content) = std::fs::read_to_string(&path) {
-                    let rel = path.strip_prefix(&self.root).unwrap_or(&path);
                     for (i, line) in content.lines().enumerate() {
-                        if acc.is_full() {
+                        if acc.grep_is_done() {
                             break;
                         }
-                        if line.contains(pattern) {
-                            acc.push(format!("{}:{}: {}", rel.display(), i + 1, line.trim()));
+                        if !line.contains(pattern) {
+                            continue;
                         }
+                        if acc.at_match_cap() {
+                            acc.more_matches = true;
+                            break;
+                        }
+                        acc.push(format!("{}:{}: {}", rel.display(), i + 1, line.trim()));
                     }
                 }
             }
@@ -580,6 +663,7 @@ impl ToolRegistry {
             total_bytes: &mut total_bytes,
             byte_budget: max_output_bytes,
             kept_from_model: 0,
+            more_matches: false,
         };
         self.list_recursive(&dir, pattern, &mut acc)?;
 
@@ -677,6 +761,37 @@ fn skip_line(reader: &mut impl std::io::BufRead) -> std::io::Result<bool> {
         let len = buf.len();
         reader.consume(len);
     }
+}
+
+/// What a `grep` result ends with when it is not every match: `kept` files
+/// were kept from the model, and the search stopped at `cut_at` matches
+/// with more to find. The kept-files note is first, so it is the last to
+/// be dropped for room: the run's stderr note counts those files too.
+fn grep_notes(kept: usize, cut_at: Option<usize>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if kept > 0 {
+        notes.push(format!(
+            "\n[{kept} file(s) {KEPT_FROM_MODEL} were not searched]"
+        ));
+    }
+    if let Some(max) = cut_at {
+        notes.push(format!(
+            "\n[stopped at the max_results cap of {max}: there are more matches. Narrow the pattern or path_glob, or raise max_results]"
+        ));
+    }
+    notes
+}
+
+/// `body` followed by each of `notes` that fits in `max` whole, earlier
+/// notes first; `body` is truncated to the room they leave.
+fn with_notes(body: &str, notes: &[String], max: usize) -> String {
+    let mut tail = String::new();
+    for note in notes {
+        if tail.len() + note.len() <= max {
+            tail.push_str(note);
+        }
+    }
+    truncate(body, max - tail.len()) + &tail
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -1754,5 +1869,235 @@ mod tests {
             "No matches found."
         );
         assert_eq!(exclusions.refused_reads() + exclusions.grep_skipped(), 0);
+    }
+
+    /// Files that all hold `marker`, at several depths and extensions.
+    fn setup_glob_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        for file in [
+            "top.ts",
+            "src/a.ts",
+            "src/a.rs",
+            "src/deep/b.ts",
+            "other/c.ts",
+            "tests/t.rs",
+            "tests/sub/u.rs",
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "let marker = 1;\n").unwrap();
+        }
+        dir
+    }
+
+    /// The files a `grep` for `marker` under `path_glob` found, sorted.
+    fn globbed(reg: &ToolRegistry, path_glob: &str) -> Vec<String> {
+        let out = reg
+            .execute(
+                "grep",
+                &serde_json::json!({"pattern": "marker", "path_glob": path_glob}),
+                usize::MAX,
+            )
+            .unwrap();
+        let mut files: Vec<String> = out
+            .lines()
+            .filter_map(|l| l.split_once(":1: "))
+            .map(|(file, _)| file.replace('\\', "/"))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn grep_path_glob_with_a_directory_matches_the_root_relative_path() {
+        let dir = setup_glob_repo();
+        let reg = ToolRegistry::new(dir.path());
+        assert_eq!(globbed(&reg, "src/**/*.ts"), ["src/a.ts", "src/deep/b.ts"]);
+        // `*` stays inside one directory.
+        assert_eq!(globbed(&reg, "tests/*.rs"), ["tests/t.rs"]);
+        assert_eq!(globbed(&reg, "src/deep/*"), ["src/deep/b.ts"]);
+        assert_eq!(globbed(&reg, "src/*"), ["src/a.rs", "src/a.ts"]);
+        assert_eq!(
+            globbed(&reg, "src/**"),
+            ["src/a.rs", "src/a.ts", "src/deep/b.ts"]
+        );
+        assert_eq!(globbed(&reg, "./src/*.ts"), ["src/a.ts"]);
+        assert_eq!(
+            globbed(&reg, "**/*.ts"),
+            ["other/c.ts", "src/a.ts", "src/deep/b.ts", "top.ts"]
+        );
+        // A whole path names one file.
+        assert_eq!(globbed(&reg, "tests/sub/u.rs"), ["tests/sub/u.rs"]);
+    }
+
+    /// What `*.ts` did before it was a glob: every directory.
+    #[test]
+    fn grep_path_glob_without_a_directory_matches_the_file_name_anywhere() {
+        let dir = setup_glob_repo();
+        let reg = ToolRegistry::new(dir.path());
+        assert_eq!(
+            globbed(&reg, "*.ts"),
+            ["other/c.ts", "src/a.ts", "src/deep/b.ts", "top.ts"]
+        );
+        assert_eq!(globbed(&reg, "a.*"), ["src/a.rs", "src/a.ts"]);
+        assert_eq!(globbed(&reg, "*").len(), 7);
+        assert_eq!(globbed(&reg, "").len(), 7);
+        assert_eq!(globbed(&reg, "*.py"), [] as [&str; 0]);
+    }
+
+    /// #895: the prompt names files from the repository root, so a glob
+    /// built from that name is read with the root's name removed.
+    #[test]
+    fn grep_path_glob_accepts_the_tool_root_named_from_the_repository_root() {
+        let dir = setup_monorepo();
+        let reg = ToolRegistry::new(&dir.path().join("signals/github"));
+        let grep = |path_glob: &str| {
+            reg.execute(
+                "grep",
+                &serde_json::json!({"pattern": "export", "path_glob": path_glob}),
+                usize::MAX,
+            )
+            .unwrap()
+        };
+        let plain = grep("src/*.ts");
+        assert!(plain.contains("marker"), "{plain}");
+        assert_eq!(grep("signals/github/src/*.ts"), plain);
+        // Still only the tool root: `outside.ts` is above it.
+        assert_eq!(grep("*.ts"), plain);
+        assert_eq!(grep("signals/*.ts"), "No matches found.");
+    }
+
+    #[test]
+    fn grep_with_an_invalid_path_glob_is_a_tool_error_that_says_so() {
+        let dir = setup_glob_repo();
+        let reg = ToolRegistry::new(dir.path());
+        let err = reg
+            .execute(
+                "grep",
+                &serde_json::json!({"pattern": "marker", "path_glob": "src/[*.ts"}),
+                usize::MAX,
+            )
+            .expect_err("`src/[*.ts` is not a glob")
+            .to_string();
+        assert!(err.starts_with("Invalid path_glob 'src/[*.ts': "), "{err}");
+    }
+
+    #[test]
+    fn grep_cut_at_the_match_cap_says_so() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("three.txt"), "hit 1\nmiss\nhit 2\nhit 3\n").unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let grep = |max: u64| {
+            reg.execute(
+                "grep",
+                &serde_json::json!({"pattern": "hit", "max_results": max}),
+                usize::MAX,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            grep(2),
+            "three.txt:1: hit 1\nthree.txt:3: hit 2\n[stopped at the max_results cap of 2: there are more matches. Narrow the pattern or path_glob, or raise max_results]"
+        );
+        // Exactly as many matches as the cap: nothing was cut.
+        assert_eq!(
+            grep(3),
+            "three.txt:1: hit 1\nthree.txt:3: hit 2\nthree.txt:4: hit 3"
+        );
+        assert_eq!(grep(4), grep(3));
+        // A cap of 0 is read as 1: it could only answer "No matches found."
+        assert_eq!(
+            grep(0),
+            "three.txt:1: hit 1\n[stopped at the max_results cap of 1: there are more matches. Narrow the pattern or path_glob, or raise max_results]"
+        );
+    }
+
+    /// The match after the cap may be in a later file.
+    #[test]
+    fn grep_cut_at_the_match_cap_by_a_later_file_says_so() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..MAX_GREP_RESULTS + 1 {
+            std::fs::write(dir.path().join(format!("f{i:02}.txt")), "hit\n").unwrap();
+        }
+        let reg = ToolRegistry::new(dir.path());
+        let out = reg
+            .execute("grep", &serde_json::json!({"pattern": "hit"}), usize::MAX)
+            .unwrap();
+        assert_eq!(out.lines().filter(|l| l.ends_with(":1: hit")).count(), 20);
+        assert!(
+            out.ends_with("\n[stopped at the max_results cap of 20: there are more matches. Narrow the pattern or path_glob, or raise max_results]"),
+            "{out}"
+        );
+    }
+
+    /// Notes take their room from the body, an earlier note has first
+    /// call on it, and none is ever cut.
+    #[test]
+    fn with_notes_keeps_each_note_whole_or_drops_it_earlier_ones_first() {
+        let body = "x".repeat(400);
+        let notes = [
+            "\n[first note]".to_string(),
+            "\n[the second note]".to_string(),
+        ];
+        let (first, both) = (notes[0].len(), notes[0].len() + notes[1].len());
+        for budget in 0..=500 {
+            let out = with_notes(&body, &notes, budget);
+            assert!(out.len() <= budget, "{} > {budget}: {out}", out.len());
+            assert_eq!(out.contains("[first"), budget >= first, "{budget}: {out}");
+            assert_eq!(out.contains("[the"), budget >= both, "{budget}: {out}");
+            if budget >= both {
+                assert!(out.ends_with("\n[first note]\n[the second note]"), "{out}");
+            }
+        }
+        assert_eq!(
+            with_notes("short", &notes, 500),
+            "short\n[first note]\n[the second note]"
+        );
+        assert_eq!(with_notes("short", &[], 500), "short");
+    }
+
+    /// The note for files kept from the model had the budget to itself
+    /// before the cap note existed, so it comes first.
+    #[test]
+    fn grep_notes_put_the_files_kept_from_the_model_first() {
+        let kept =
+            "\n[2 file(s) kept from the model by the repository's review config were not searched]";
+        let cap = "\n[stopped at the max_results cap of 20: there are more matches. Narrow the pattern or path_glob, or raise max_results]";
+        assert_eq!(grep_notes(2, Some(20)), [kept, cap]);
+        assert_eq!(grep_notes(2, None), [kept]);
+        assert_eq!(grep_notes(0, Some(20)), [cap]);
+        assert!(grep_notes(0, None).is_empty());
+    }
+
+    #[test]
+    fn grep_cut_at_the_cap_still_skips_files_kept_from_the_model() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("kept.txt"), "hit\n").unwrap();
+        std::fs::write(dir.path().join("open.txt"), "hit 1\nhit 2\n").unwrap();
+        let kept = dir.path().canonicalize().unwrap().join("kept.txt");
+        let exclusions = std::sync::Arc::new(ModelExclusions::new(move |p: &Path| p == kept));
+        let reg = ToolRegistry::new(dir.path()).with_exclusions(exclusions);
+        let grep = |max: u64, budget: usize| {
+            reg.execute(
+                "grep",
+                &serde_json::json!({"pattern": "hit", "max_results": max}),
+                budget,
+            )
+            .unwrap()
+        };
+        // Nothing cut: the walk visits every file, so the kept one is counted.
+        let kept_note =
+            "\n[1 file(s) kept from the model by the repository's review config were not searched]";
+        assert_eq!(
+            grep(2, usize::MAX),
+            format!("open.txt:1: hit 1\nopen.txt:2: hit 2{kept_note}")
+        );
+        // Cut: whether the kept file was reached first is the directory's
+        // order, so only the cap note's place is pinned.
+        let cut = grep(1, usize::MAX);
+        assert!(cut.starts_with("open.txt:1: hit 1\n["), "{cut}");
+        assert!(cut.ends_with("\n[stopped at the max_results cap of 1: there are more matches. Narrow the pattern or path_glob, or raise max_results]"), "{cut}");
+        assert!(!cut.contains("hit 2"), "{cut}");
+        assert!(!cut.contains("kept.txt"), "{cut}");
     }
 }
