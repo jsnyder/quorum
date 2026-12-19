@@ -142,6 +142,8 @@ pub fn sanitize_for_github(s: &str) -> String {
 /// kept as they are. A span is a run of backticks up to the next run of the
 /// same length in the same paragraph, as GitHub reads it; a run with no
 /// such closer is ordinary text, and so is a backtick behind a backslash.
+/// A backtick in the text is written escaped, so it stays ordinary text
+/// whatever `f` adds after it.
 /// Fences do not occur here: `sanitize_for_github` has already broken
 /// every run of three or more.
 ///
@@ -163,6 +165,19 @@ fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
     // make a run of three, which closes nothing, and every span after it
     // would be read differently from here.
     let push_text = |out: &mut String, text: &str, next_is_span: bool| {
+        // A backtick left in the text closes nothing, and would pair with
+        // the first backtick `f` adds after it: in "a ` b @c" the span
+        // would be " b " and `@c` live. Escaped, it is a literal backtick.
+        let mut literal = String::with_capacity(text.len());
+        let mut slashes = 0usize;
+        for c in text.chars() {
+            if c == '`' && slashes.is_multiple_of(2) {
+                literal.push('\\');
+            }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            literal.push(c);
+        }
+        let text = literal.as_str();
         let neutralised = f(text);
         let added_backtick = neutralised.ends_with('`') && !text.ends_with('`');
         out.push_str(&neutralised);
@@ -1864,7 +1879,8 @@ mod tests {
             ("`x @bar` and @baz", "`x @bar` and `@baz`"),
             ("``a ` @bar #3`` then #4", "``a ` @bar #3`` then `#4`"),
             // No closer: not a span, so the mention is live and is wrapped.
-            ("an ` alone, @bar", "an ` alone, `@bar`"),
+            ("an ` alone, @bar", "an \\` alone, `@bar`"),
+            ("a `` b @c ` d #4", "a \\`\\` b `@c` \\` d `#4`"),
             ("`a` @b `c` #5 `@d`", "`a` `@b` `c` `#5` `@d`"),
             ("é`é @b`é @c", "é`é @b`é `@c`"),
             // An escaped backtick opens nothing, so `@foo` is not in a span.
@@ -1874,12 +1890,12 @@ mod tests {
             // first paragraph does not pair with the opener in the second.
             (
                 "stray ` here\n \n@foo and `code`",
-                "stray ` here\n \n`@foo` and `code`",
+                "stray \\` here\n \n`@foo` and `code`",
             ),
             ("`a\nb @c` @d", "`a\nb @c` `@d`"),
             (
                 "one `a`\n\ntwo ` @b\n\nthree `c` @d",
-                "one `a`\n\ntwo ` `@b`\n\nthree `c` `@d`",
+                "one `a`\n\ntwo \\` `@b`\n\nthree `c` `@d`",
             ),
             // The backtick put after a mention does not join the next
             // span's opening run.
