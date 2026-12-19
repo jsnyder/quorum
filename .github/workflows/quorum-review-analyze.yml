@@ -109,9 +109,16 @@ jobs:
       # so there is no lookup that works -- the number has to be carried.
       - name: Record the PR number for the report job
         run: echo "${{ github.event.pull_request.number }}" > pr-number.txt
+      # #910: the commit these findings are for, read from the checkout the
+      # review ran on. The report job runs later and posts against the PR as
+      # it is then; a push in between put this commit's findings on the next
+      # one. `quorum report --head-sha` skips the post when the head moved.
+      - name: Record the analysed commit for the report job
+        run: git rev-parse HEAD > head-sha.txt
       - uses: actions/upload-artifact@v7
         with:
           name: quorum-findings
           path: |
             findings.json
             pr-number.txt
+            head-sha.txt

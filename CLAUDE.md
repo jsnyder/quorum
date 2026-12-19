@@ -49,6 +49,7 @@ cargo run -- feedback --file src/x.rs --finding "..." --verdict wontfix --reason
 cargo run -- feedback --pull owner/repo#42     # record verdicts from replies to quorum's PR comments
 cargo run -- report findings.json --pr 42     # post findings to GitHub PR
 cargo run -- review src/*.rs --github-pr 42   # review + post to PR in one step
+cargo run -- report findings.json --pr 42 --head-sha <sha>  # the commit the findings are for (#910; also on review --github-pr): when the PR's head is no longer that commit, nothing is posted, stderr says so, and the exit code is 0 (review: its own code). CI carries the SHA in head-sha.txt beside findings.json
 cargo run -- serve                           # MCP server (stdio)
 cargo run -- daemon --watch-dir .            # persistent daemon
 ```

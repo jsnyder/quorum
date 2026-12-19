@@ -46,10 +46,26 @@ jobs:
             echo "::error::Invalid PR number: '$PR_NUMBER'"
             exit 1
           fi
+          # #910: the commit the analyze job reviewed, carried the same way.
+          # `report` posts nothing (exit 0) when the PR's head is no longer
+          # that commit: the analyze run of the newer head posts its own.
+          # An analyze run from a branch cut before #910 uploads no
+          # head-sha.txt; its findings are posted unchecked, as before.
+          if [ -e head-sha.txt ]; then
+            HEAD_SHA=$(tr -d '[:space:]' < head-sha.txt)
+            if ! echo "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'; then
+              echo "::error::Invalid head SHA in head-sha.txt: '$HEAD_SHA'"
+              exit 1
+            fi
+            set -- --head-sha "$HEAD_SHA"
+          else
+            echo "::warning::head-sha.txt missing (analyze ran from a branch older than #910); posting without the head check"
+            set --
+          fi
           # #775: `report` does not re-post findings already commented on
           # this PR; it reads the PR's own comments. `feedback --pull` (#734)
           # is not run here: its rows would land in this runner's throwaway
           # home and serve nothing. Maintainers run it locally.
-          quorum report findings.json --pr "$PR_NUMBER"
+          quorum report findings.json --pr "$PR_NUMBER" "$@"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

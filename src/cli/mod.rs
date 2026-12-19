@@ -404,6 +404,23 @@ pub struct ReportOpts {
     /// Local diff file (default: fetch from PR API)
     #[arg(long)]
     pub diff_file: Option<PathBuf>,
+
+    /// The commit the findings are for (full SHA). When the PR's head is no
+    /// longer that commit, nothing is posted and the exit code is 0: the
+    /// review of the newer head posts its own
+    #[arg(long, value_parser = parse_commit_sha)]
+    pub head_sha: Option<String>,
+}
+
+/// A full commit SHA (SHA-1 or SHA-256), lowercased. `--head-sha` is
+/// compared with the PR head GitHub reports, so an abbreviation would never
+/// match and every run would skip its post.
+fn parse_commit_sha(s: &str) -> Result<String, String> {
+    if matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(s.to_ascii_lowercase())
+    } else {
+        Err("expected a full commit SHA (40 or 64 hex characters)".to_string())
+    }
 }
 
 #[derive(Parser)]
@@ -758,6 +775,12 @@ pub struct ReviewOpts {
     /// Repository in owner/repo format (default: auto-detect)
     #[arg(long)]
     pub github_repo: Option<String>,
+
+    /// The commit being reviewed (full SHA). When the PR's head is no longer
+    /// that commit at posting time, nothing is posted and the exit code is
+    /// the review's own
+    #[arg(long, requires = "github_pr", value_parser = parse_commit_sha)]
+    pub head_sha: Option<String>,
 }
 
 /// CLI surface for `--fp-kind` (#123 Layer 1). Variants map onto

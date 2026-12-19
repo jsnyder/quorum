@@ -1320,6 +1320,10 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
             return 3;
         }
     };
+    if let Some(notice) = stale_head_notice(opts.pr, opts.head_sha.as_deref(), &commit_sha) {
+        eprintln!("{notice}");
+        return 0;
+    }
 
     let run_id = ulid::Ulid::generate().to_string();
     let version = env!("CARGO_PKG_VERSION").to_string();
@@ -5722,6 +5726,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 return 3;
             }
         };
+        // #910: skipped on purpose, so the review's own code stands.
+        if let Some(notice) = stale_head_notice(pr_number, opts.head_sha.as_deref(), &commit_sha) {
+            eprintln!("{notice}");
+            return review_exit;
+        }
 
         let run_id = ulid::Ulid::generate().to_string();
         let version = env!("CARGO_PKG_VERSION").to_string();
@@ -5745,6 +5754,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     }
 
     floor_incomplete(output::compute_exit_code(&all_findings))
+}
+
+/// #910: why this run posts nothing, when the findings are for a commit
+/// (`--head-sha`) that is no longer the PR's head. The CI report job runs
+/// after the analysis, and a push in between used to put the old commit's
+/// findings on the new one. `None` (post) without the flag.
+fn stale_head_notice(pr_number: u64, analysed: Option<&str>, current: &str) -> Option<String> {
+    let analysed = analysed.filter(|a| !a.eq_ignore_ascii_case(current))?;
+    Some(format!(
+        "Not posting: PR #{pr_number}'s head is now {current}, and these findings are for {analysed}. The review of the new head posts its own."
+    ))
 }
 
 /// Post the review to the PR and return the run's exit code. A PR diff that
@@ -5909,6 +5929,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         github_pr,
         github_token,
         github_repo,
+        head_sha,
     } = opts;
 
     let mode_flag = match mode {
@@ -5939,6 +5960,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         (pr_description_file.is_some(), "--pr-description-file"),
         (github_token.is_some(), "--github-token"),
         (github_repo.is_some(), "--github-repo"),
+        (head_sha.is_some(), "--head-sha"),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
