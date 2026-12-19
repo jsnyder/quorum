@@ -159,7 +159,13 @@ impl PathGlob {
 
 /// `path` with `/` between its components, as globs are written.
 fn slashed(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let path = path.to_string_lossy();
+    // Only where `\` is the separator: elsewhere it is part of a name.
+    if std::path::MAIN_SEPARATOR == '\\' {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
 }
 
 /// See [`ToolRegistry::root_names`].
@@ -345,6 +351,10 @@ impl ToolRegistry {
         };
         let normalized = raw.replace('\\', "/");
         let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+        if normalized.is_empty() {
+            // `./` is the root: every file.
+            return Ok(None);
+        }
         // A directory (`src/`) is everything under it.
         let normalized = match normalized.strip_suffix('/') {
             Some(dir) => format!("{dir}/**"),
@@ -619,7 +629,13 @@ impl ToolRegistry {
                 continue;
             }
             if path.is_dir() {
-                self.grep_recursive(&path, pattern, glob, acc)?;
+                let walked = self.grep_recursive(&path, pattern, glob, acc);
+                // Past the cap the walk only looks for one more match: a
+                // directory it cannot read there does not cost the matches
+                // already found.
+                if !acc.at_match_cap() {
+                    walked?;
+                }
             } else if path.is_file() {
                 let rel = path.strip_prefix(&self.root).unwrap_or(&path);
                 if glob.is_some_and(|g| !g.matches(rel)) {
@@ -1969,6 +1985,7 @@ mod tests {
         assert_eq!(globbed(&reg, "a.*"), ["src/a.rs", "src/a.ts"]);
         assert_eq!(globbed(&reg, "*").len(), 7);
         assert_eq!(globbed(&reg, "").len(), 7);
+        assert_eq!(globbed(&reg, "./").len(), 7);
     }
 
     /// A glob that selects no file searched nothing, which is not the
@@ -2065,6 +2082,46 @@ mod tests {
             grep(0),
             "three.txt:1: hit 1\n[stopped at the max_results cap of 1: there are more matches. Narrow the pattern or path_glob, or raise max_results]"
         );
+    }
+
+    /// A `\` in a file name is not a directory separator where `/` is.
+    #[cfg(unix)]
+    #[test]
+    fn grep_path_glob_does_not_read_a_backslash_in_a_name_as_a_directory() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("src\\a.ts"), "let marker = 1;\n").unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        assert_eq!(globbed(&reg, "src/*.ts"), [] as [&str; 0]);
+        assert_eq!(globbed(&reg, "*.ts").len(), 1);
+    }
+
+    /// Reading on past the cap must not turn a found result into an error.
+    #[cfg(unix)]
+    #[test]
+    fn grep_keeps_its_matches_when_a_directory_past_the_cap_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        for name in ["p", "q"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        // The walk's order is the directory's: the match goes in whichever
+        // it reads first, and the other is made unreadable.
+        let order: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        std::fs::write(order[0].join("hit.txt"), "hit\n").unwrap();
+        let locked = &order[1];
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let got = reg.execute(
+            "grep",
+            &serde_json::json!({"pattern": "hit", "max_results": 1}),
+            usize::MAX,
+        );
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = got.expect("the match was found before the unreadable directory");
+        assert!(out.ends_with("hit.txt:1: hit"), "{out}");
     }
 
     /// The match after the cap may be in a later file.
