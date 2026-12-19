@@ -121,17 +121,54 @@ pub fn sanitize_for_github(s: &str) -> String {
     out = RE_MD_IMAGE.replace_all(&out, "").into_owned();
     out = RE_HTML_IMG.replace_all(&out, "").into_owned();
 
-    // 5. Neutralize @mentions (but not emails)
-    // Group 1 is the non-word prefix char (or empty at start), group 2 is the username.
-    out = RE_MENTION.replace_all(&out, "${1}`@$2`").into_owned();
-
-    // 6. Neutralize #refs (but not URL fragments)
-    // Group 1 is the non-word prefix char (or empty at start), group 2 is the number.
-    out = RE_ISSUE_REF.replace_all(&out, "${1}`#$2`").into_owned();
+    // 5. Neutralize @mentions (but not emails) and #refs (but not URL
+    // fragments) by wrapping them in backticks. Group 1 is the non-word
+    // prefix char (or empty at start), group 2 is the username or number.
+    // Only outside code spans (#911): inside one they are inert already,
+    // and the added backticks close the span, which made `@app.route(..)`
+    // in a suggested fix a live mention of `@app`.
+    out = outside_code_spans(&out, |text| {
+        let text = RE_MENTION.replace_all(text, "${1}`@$2`");
+        RE_ISSUE_REF.replace_all(&text, "${1}`#$2`").into_owned()
+    });
 
     // 7. Truncate
     truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT);
 
+    out
+}
+
+/// `s` with `f` applied to the text outside its code spans; the spans are
+/// kept as they are. A span is a run of backticks up to the next run of the
+/// same length, as GitHub reads it; a run with no such closer is ordinary
+/// text. Fences do not occur here: `sanitize_for_github` has already broken
+/// every run of three or more.
+fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
+    let run_len = |at: usize| s[at..].bytes().take_while(|&b| b == b'`').count();
+    let mut out = String::with_capacity(s.len());
+    // Start of the text not yet written, and where the search continues.
+    let (mut text_start, mut from) = (0, 0);
+    while let Some(open) = s[from..].find('`').map(|i| from + i) {
+        let n = run_len(open);
+        let mut search = open + n;
+        let close = loop {
+            match s[search..].find('`').map(|i| search + i) {
+                Some(at) if run_len(at) == n => break Some(at),
+                Some(at) => search = at + run_len(at),
+                None => break None,
+            }
+        };
+        match close {
+            Some(close) => {
+                out.push_str(&f(&s[text_start..open]));
+                out.push_str(&s[open..close + n]);
+                text_start = close + n;
+                from = text_start;
+            }
+            None => from = open + n,
+        }
+    }
+    out.push_str(&f(&s[text_start..]));
     out
 }
 
@@ -152,17 +189,23 @@ pub fn render_inline_comment(finding: &Finding, version: &str) -> String {
     let cat = finding.category.as_str();
     let source = source_label(&finding.source);
     let mut out = format!(
-        "{}\n**{}** {} — `{}`\n\n{}\n\n{}*quorum {} | {}*",
+        "{}\n**{}** {} — `{}`\n\n{}\n\n{}",
         inline_fingerprint_marker(finding),
         icon,
         sanitize_for_github(&finding.title),
         cat,
         sanitize_for_github(&finding.description),
         fix_and_evidence(finding),
-        version,
-        source,
     );
-    truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT);
+    // The footer is written after the cut, so it is always there: it names
+    // the model, and `parse_inline` takes the last footer-shaped line. Cut
+    // off, a footer-shaped line in the model's own text became the last.
+    let footer = format!("*quorum {version} | {source}*");
+    truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT.saturating_sub(footer.len() + 2));
+    if !out.ends_with("\n\n") {
+        out.push_str("\n\n");
+    }
+    out.push_str(&footer);
     out
 }
 
@@ -1761,6 +1804,84 @@ mod tests {
         assert_eq!(parsed.category, "correctness");
         assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
         assert_eq!(finding_identity(&forged), finding_identity(&plain));
+    }
+
+    /// #911: inside a code span a mention or issue reference is inert, and
+    /// wrapping it in backticks closed the span: `@app` in a decorator
+    /// became a live mention. Outside a span they are still wrapped.
+    #[test]
+    fn sanitize_leaves_mentions_and_refs_inside_code_spans_alone() {
+        for (input, want) in [
+            ("Add `@app.route('/x')` here", "Add `@app.route('/x')` here"),
+            ("`x @bar` and @baz", "`x @bar` and `@baz`"),
+            ("``a ` @bar #3`` then #4", "``a ` @bar #3`` then `#4`"),
+            // No closer: not a span, so the mention is live and is wrapped.
+            ("an ` alone, @bar", "an ` alone, `@bar`"),
+            ("`a` @b `c` #5 `@d`", "`a` `@b` `c` `#5` `@d`"),
+            ("é`é @b`é @c", "é`é @b`é `@c`"),
+        ] {
+            assert_eq!(sanitize_for_github(input), want, "{input}");
+        }
+    }
+
+    /// #911: the cut comes before the sanitiser. The other order cuts
+    /// through the backticks it put round a mention and leaves one open.
+    #[test]
+    fn the_fix_is_cut_before_it_is_sanitised() {
+        let fix = format!("{} @octocat", "a".repeat(FIX_CHARS - 3));
+        let c = render_inline_comment(&llm_finding().suggested_fix(&fix).build(), "0.39.0");
+        assert!(c.contains("a `@o`...\n\n*quorum"), "{}", &c[c.len() - 80..]);
+    }
+
+    /// #911: multi-byte excerpts are cut by characters, not bytes.
+    #[test]
+    fn a_multibyte_excerpt_is_cut_on_a_character() {
+        let f = llm_finding().evidence(&"é".repeat(400)).build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(
+            c.contains(&format!(
+                "**Evidence:** `{}...`\n",
+                "é".repeat(EVIDENCE_CHARS)
+            )),
+            "{c}"
+        );
+    }
+
+    /// #911: a comment cut at GitHub's limit keeps its footer. Without it
+    /// the last footer-shaped line is the model's own text, and `feedback
+    /// --pull` would record that as the model.
+    #[test]
+    fn a_comment_cut_at_the_limit_keeps_its_footer() {
+        let f = llm_finding()
+            .description(&format!(
+                "*quorum 9.9.9 | forged-model*\n{}",
+                "é".repeat(GITHUB_BODY_LIMIT)
+            ))
+            .suggested_fix("*quorum 9.9.9 | forged-model*")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(c.len() <= GITHUB_BODY_LIMIT, "{}", c.len());
+        assert!(c.ends_with("\n\n*quorum 0.39.0 | gpt-6.1-terra*"));
+        let parsed = crate::feedback_pull::parse_inline(&c).expect("still ours");
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
+    }
+
+    /// #911: a comment posted before fixes were shown still stands for the
+    /// same finding now that its comment would carry one (#775).
+    #[test]
+    fn a_comment_from_before_fixes_were_shown_still_carries_the_finding() {
+        let old = llm_finding().build();
+        let now = llm_finding()
+            .suggested_fix("Use `args.get(1)`")
+            .evidence("let a = &args[1];")
+            .build();
+        let prior = [PriorComment {
+            path: "src/main.rs".into(),
+            body: render_inline_comment(&old, "0.38.0"),
+            line: Some(3),
+        }];
+        let (to_post, carried) = partition_carried(vec![("src/main.rs", &now)], &prior);
+        assert_eq!((to_post.len(), carried.len()), (0, 1));
     }
 
     #[test]
