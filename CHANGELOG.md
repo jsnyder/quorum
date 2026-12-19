@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-18
+
+**`--deep` now lists every suspect and then verifies each one, and its tools work on monorepo paths.** The candidates-then-verify flow (#882) replaces the single "produce findings" turn; on the 39 reviewer-reported defects of eval/real it finds about 31 by line position, against about 19 for `--deep` in v0.38.0 and for the standard review, at roughly 40% more cost per run than the old `--deep`. Findings the model could not confirm are kept in a separate Unverified tier, capped at medium (#896). The largest single fix was the tool root (#895): the model's first `read_file` or `list_files` call failed on about two thirds of files because the prompt showed one path and the tools expected another. Measured and not shipped: a lookup phase before verify, a stricter or independent verifier (including a different model family), and removing verify; none separated real findings from the rest better than today's verify turn. `--deep` stays opt-in. The standard review is unchanged apart from the fixes below.
+
 ### Behaviour changes
 
 - **`--deep`: a verify answer that skips candidates no longer costs the file its findings** (#902). The candidates turn's list had no numbers, and the verify turn asked for a verdict per candidate "in the order of your list". When the answer gave fewer verdicts than there were candidates ("2 verdicts for 5 candidates"), the file failed (exit 3) and every finding in it was lost, the confirmed ones included. Rare on `main`; about 40% of files in a prototype that put a tool phase between the two turns.
