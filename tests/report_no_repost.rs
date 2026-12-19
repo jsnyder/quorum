@@ -265,6 +265,57 @@ fn review_github_pr_does_not_repost_either() {
     assert!(second.is_empty(), "re-posted: {second:#?}");
 }
 
+/// #911: what a developer needs to act on a finding reaches the PR. The
+/// inline comment carries the suggested fix and the evidence, neutralised
+/// like the description; a finding outside the changed lines names its
+/// file in the review body.
+#[test]
+fn the_posted_review_carries_the_fix_the_evidence_and_the_body_findings_file() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(MockServer::start());
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let diff = diff_file(work.path());
+
+    let mut inline = finding("Unchecked index into argv", 3);
+    inline.suggested_fix = Some("Use `args.get(1)` and thank @octocat, see #12".into());
+    inline.evidence = vec!["let a = &args[1]; // @octocat".into()];
+    let mut outside = finding("Stale cache key", 40);
+    outside.in_diff = Some(false);
+
+    rt.block_on(mount_github(&server, serde_json::json!([])));
+    report(
+        home.path(),
+        &server.uri(),
+        &findings_json(work.path(), "f.json", &[inline, outside]),
+        &diff,
+    );
+
+    let posts: Vec<_> = rt
+        .block_on(server.received_requests())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.method == wiremock::http::Method::POST)
+        .collect();
+    let review: serde_json::Value = serde_json::from_slice(&posts[0].body).unwrap();
+    let comments = review["comments"].as_array().unwrap();
+    assert_eq!(comments.len(), 1, "{review:#}");
+    let comment = comments[0]["body"].as_str().unwrap();
+    assert!(
+        comment.contains("**Suggested fix:** Use `args.get(1)` and thank `@octocat`, see `#12`"),
+        "{comment}"
+    );
+    assert!(
+        comment.contains("**Evidence:** `let a = &args[1]; // @octocat`"),
+        "{comment}"
+    );
+    let body = review["body"].as_str().unwrap();
+    assert!(
+        body.contains("**-** Stale cache key — `correctness` `src/lib.rs:40`"),
+        "{body}"
+    );
+}
+
 /// How many create-review POSTs the server received.
 async fn post_count(server: &MockServer) -> usize {
     server

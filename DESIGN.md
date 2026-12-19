@@ -493,10 +493,23 @@ consistent with the terminal format:
 ```
 **!** Finding title — `category`
 
-Description text with suggested fix.
+Description text.
+
+**Suggested fix:** The reviewer's proposed change.
+
+**Evidence:** `first excerpt`, `second excerpt`, `third excerpt` and 2 more
 
 *quorum 0.27.0 | model-name, source*
 ```
+
+The "Suggested fix" paragraph and the "Evidence" line appear only when the
+finding has them. The fix is prose, sanitized like the description and cut
+at 1,200 characters. It is not a GitHub `suggestion` block: the finding's
+line range is where the defect is, not necessarily the lines the fix
+replaces. Evidence is at most three excerpts, each on one line in a code
+span and cut at 160 characters; the rest are counted. The description is cut
+at 20,000 bytes before it is sanitized, so the rest always fits, and the
+footer is written last.
 
 ### Review body
 
@@ -514,7 +527,7 @@ N findings (M critical, K warning, J info) | X inline, Y in summary
 
 ### Findings outside changed lines
 
-**~** Title — `category` L42
+**~** Title — `category` `path/to/file.rs:42`
 
 Description.
 
@@ -533,7 +546,8 @@ The reviewer could not confirm these. They have no inline comment, and their sev
 ### Sanitization
 
 Always-on for PR comment bodies. Strips control characters, neutralizes
-@mentions and #refs (rendered as inline code), removes image/anchor HTML
+@mentions and #refs (rendered as inline code; left as they are inside a
+code span, where they are inert), removes image/anchor HTML
 tags, escapes backtick runs of 3+, and truncates at 60,000 chars.
 
 ### Re-run behavior

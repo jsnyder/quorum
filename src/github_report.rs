@@ -121,17 +121,116 @@ pub fn sanitize_for_github(s: &str) -> String {
     out = RE_MD_IMAGE.replace_all(&out, "").into_owned();
     out = RE_HTML_IMG.replace_all(&out, "").into_owned();
 
-    // 5. Neutralize @mentions (but not emails)
-    // Group 1 is the non-word prefix char (or empty at start), group 2 is the username.
-    out = RE_MENTION.replace_all(&out, "${1}`@$2`").into_owned();
-
-    // 6. Neutralize #refs (but not URL fragments)
-    // Group 1 is the non-word prefix char (or empty at start), group 2 is the number.
-    out = RE_ISSUE_REF.replace_all(&out, "${1}`#$2`").into_owned();
+    // 5. Neutralize @mentions (but not emails) and #refs (but not URL
+    // fragments) by wrapping them in backticks. Group 1 is the non-word
+    // prefix char (or empty at start), group 2 is the username or number.
+    // Only outside code spans (#911): inside one they are inert already,
+    // and the added backticks close the span, which made `@app.route(..)`
+    // in a suggested fix a live mention of `@app`.
+    out = outside_code_spans(&out, |text| {
+        // A backslash before the added backtick would escape it and leave
+        // the mention live; a zero-width space after the backslash makes
+        // the backslash literal, whatever the length of its run.
+        let wrap = |sigil: char| {
+            move |c: &regex::Captures| {
+                let gap = if &c[1] == "\\" { "\u{200B}" } else { "" };
+                format!("{}{gap}`{sigil}{}`", &c[1], &c[2])
+            }
+        };
+        let text = RE_MENTION.replace_all(text, wrap('@'));
+        RE_ISSUE_REF.replace_all(&text, wrap('#')).into_owned()
+    });
 
     // 7. Truncate
     truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT);
 
+    out
+}
+
+/// `s` with `f` applied to the text outside its code spans; the spans are
+/// kept as they are. A span is a run of backticks up to the next run of the
+/// same length in the same paragraph, as GitHub reads it; a run with no
+/// such closer is ordinary text, and so is a backtick behind a backslash.
+/// A backtick in the text is written escaped, so it stays ordinary text
+/// whatever `f` adds after it.
+/// Fences do not occur here: `sanitize_for_github` has already broken
+/// every run of three or more.
+///
+/// Reading a stretch as a span when GitHub does not leaves a mention in it
+/// live, so the two cases a model's prose reaches are followed: the escape
+/// and the blank line. Other block boundaries (a list item, a heading)
+/// are not; not fixed here: #913.
+fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
+    static RE_BLANK_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n[ \t]*\n").unwrap());
+    let run_len = |at: usize| s[at..].bytes().take_while(|&b| b == b'`').count();
+    let escaped = |at: usize| {
+        let slashes = s[..at].bytes().rev().take_while(|&b| b == b'\\').count();
+        slashes % 2 == 1
+    };
+    let mut out = String::with_capacity(s.len());
+    // `f`'s output for the text before a span, then the span. When `f` put
+    // a backtick at the end of the text, a space keeps it from joining the
+    // span's opening run: `@a` before a two-backtick span would otherwise
+    // make a run of three, which closes nothing, and every span after it
+    // would be read differently from here.
+    let push_text = |out: &mut String, text: &str, next_is_span: bool| {
+        // A backtick left in the text closes nothing, and would pair with
+        // the first backtick `f` adds after it: in "a ` b @c" the span
+        // would be " b " and `@c` live. Escaped, it is a literal backtick.
+        let mut literal = String::with_capacity(text.len());
+        let mut slashes = 0usize;
+        for c in text.chars() {
+            if c == '`' && slashes.is_multiple_of(2) {
+                literal.push('\\');
+            }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            literal.push(c);
+        }
+        let text = literal.as_str();
+        let neutralised = f(text);
+        let added_backtick = neutralised.ends_with('`') && !text.ends_with('`');
+        // The same on the other side: a span just written, then a
+        // backtick `f` added at the start of this text.
+        if out.ends_with('`') && neutralised.starts_with('`') {
+            out.push(' ');
+        }
+        out.push_str(&neutralised);
+        if next_is_span && added_backtick {
+            out.push(' ');
+        }
+    };
+    // Start of the text not yet written, and where the search continues.
+    let (mut text_start, mut from) = (0, 0);
+    // Found once per paragraph, not once per backtick.
+    let mut paragraph_end = 0;
+    while let Some(open) = s[from..].find('`').map(|i| from + i) {
+        if escaped(open) {
+            from = open + 1;
+            continue;
+        }
+        let n = run_len(open);
+        if open >= paragraph_end {
+            paragraph_end = RE_BLANK_LINE.find_at(s, open).map_or(s.len(), |m| m.end());
+        }
+        let mut search = open + n;
+        let close = loop {
+            match s[search..paragraph_end].find('`').map(|i| search + i) {
+                Some(at) if run_len(at) == n => break Some(at),
+                Some(at) => search = at + run_len(at),
+                None => break None,
+            }
+        };
+        match close {
+            Some(close) => {
+                push_text(&mut out, &s[text_start..open], true);
+                out.push_str(&s[open..close + n]);
+                text_start = close + n;
+                from = text_start;
+            }
+            None => from = open + n,
+        }
+    }
+    push_text(&mut out, &s[text_start..], false);
     out
 }
 
@@ -151,17 +250,98 @@ pub fn render_inline_comment(finding: &Finding, version: &str) -> String {
     let icon = severity_icon(&finding.severity);
     let cat = finding.category.as_str();
     let source = source_label(&finding.source);
+    // Cut before sanitising, like the fix: a cut after it can fall inside
+    // the backticks put round a mention, or inside a code span, and leave
+    // the mention live. The cap also leaves the fix and the evidence their
+    // room under GitHub's limit, where a long description used to push
+    // them (and the footer) off the end.
+    let mut description = finding.description.clone();
+    if description.len() > DESCRIPTION_BYTES {
+        truncate_utf8_safe(&mut description, DESCRIPTION_BYTES);
+        description.push_str("...");
+    }
     let mut out = format!(
-        "{}\n**{}** {} — `{}`\n\n{}\n\n*quorum {} | {}*",
+        "{}\n**{}** {} — `{}`\n\n{}\n\n{}",
         inline_fingerprint_marker(finding),
         icon,
         sanitize_for_github(&finding.title),
         cat,
-        sanitize_for_github(&finding.description),
-        version,
-        source,
+        sanitize_for_github(&description),
+        fix_and_evidence(finding),
     );
-    truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT);
+    // The footer is written after the last cut (which only an enormous
+    // title reaches), so it is always there: it names the model, and
+    // `parse_inline` takes the last footer-shaped line. Cut off, a
+    // footer-shaped line in the model's own text became the last.
+    let footer = format!("*quorum {version} | {source}*");
+    truncate_utf8_safe(&mut out, GITHUB_BODY_LIMIT.saturating_sub(footer.len() + 2));
+    if !out.ends_with("\n\n") {
+        out.push_str("\n\n");
+    }
+    out.push_str(&footer);
+    out
+}
+
+/// The most of a description an inline comment shows, in bytes. The
+/// sanitiser can double it (a run of three backticks becomes six bytes),
+/// which with the fix and the evidence is still under `GITHUB_BODY_LIMIT`.
+const DESCRIPTION_BYTES: usize = 20_000;
+/// The most of a suggested fix an inline comment shows, in characters.
+const FIX_CHARS: usize = 1200;
+/// How many evidence excerpts an inline comment shows, and how much of each.
+const EVIDENCE_SHOWN: usize = 3;
+const EVIDENCE_CHARS: usize = 160;
+
+/// #911: what the reviewer proposed and what it pointed at, for an inline
+/// comment: a "Suggested fix" paragraph and one "Evidence" line, each
+/// followed by a blank line, or nothing when the finding has neither.
+///
+/// Both are the model's text. The fix is prose, so it goes through
+/// `sanitize_for_github` like the description, cut first: a cut through
+/// what the sanitiser wrapped would undo it. It is not a GitHub
+/// `suggestion` block: a finding's line range is where the defect is, not
+/// necessarily the lines the fix replaces, and "Commit suggestion" would
+/// overwrite them. Evidence is code excerpts, each on one line in a code
+/// span through `code_span_text`, where nothing is Markdown.
+///
+/// `feedback_pull::parse_inline` reads the title from the first line shaped
+/// like one and the model from the last footer-shaped line, so text here,
+/// which sits between the two, cannot stand in for either.
+fn fix_and_evidence(finding: &Finding) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    if let Some(fix) = finding.suggested_fix.as_deref().map(str::trim)
+        && !fix.is_empty()
+    {
+        let mut shown: String = fix.chars().take(FIX_CHARS).collect();
+        if shown.len() < fix.len() {
+            shown.push_str("...");
+        }
+        write!(
+            out,
+            "**Suggested fix:** {}\n\n",
+            sanitize_for_github(&shown)
+        )
+        .unwrap();
+    }
+    let excerpts: Vec<String> = finding
+        .evidence
+        .iter()
+        .map(|e| code_span_text(&one_line(e, EVIDENCE_CHARS)))
+        .filter(|e| !e.trim().is_empty())
+        .collect();
+    if !excerpts.is_empty() {
+        let shown: Vec<String> = excerpts
+            .iter()
+            .take(EVIDENCE_SHOWN)
+            .map(|e| format!("`{e}`"))
+            .collect();
+        write!(out, "**Evidence:** {}", shown.join(", ")).unwrap();
+        if excerpts.len() > EVIDENCE_SHOWN {
+            write!(out, " and {} more", excerpts.len() - EVIDENCE_SHOWN).unwrap();
+        }
+        out.push_str("\n\n");
+    }
     out
 }
 
@@ -302,17 +482,28 @@ pub fn partition_carried<'a>(
     (strip(to_post), strip(carried))
 }
 
-pub fn render_body_finding(finding: &Finding, version: &str) -> String {
+/// A finding outside the changed lines, for the review body. It names its
+/// file (#911): `Finding` has no path, and with the line alone nobody could
+/// tell which file `L42` was in. A finding with no known file (the
+/// bare-array payload) keeps the line alone.
+pub fn render_body_finding(review_finding: &ReviewFinding, version: &str) -> String {
+    let finding = &review_finding.finding;
     let icon = severity_icon(&finding.severity);
     let cat = finding.category.as_str();
     let line = finding.anchor_line();
     let source = source_label(&finding.source);
+    let location = if review_finding.file_path.is_empty() {
+        format!("L{line}")
+    } else {
+        // A path is a contributor's to choose.
+        format!("`{}:{}`", code_span_text(&review_finding.file_path), line)
+    };
     format!(
-        "**{}** {} — `{}` L{}\n\n{}\n\n*quorum {} | {}*",
+        "**{}** {} — `{}` {}\n\n{}\n\n*quorum {} | {}*",
         icon,
         sanitize_for_github(&finding.title),
         cat,
-        line,
+        location,
         sanitize_for_github(&finding.description),
         version,
         source,
@@ -325,13 +516,16 @@ pub fn render_body_finding(finding: &Finding, version: &str) -> String {
 /// included both, so any finding posted inline disappeared from the breakdown:
 /// two inline criticals and one body info rendered as "3 findings (1 info)".
 /// Taking both slices makes the omission impossible rather than merely fixed.
-fn format_summary_counts(inline_findings: &[Finding], body_findings: &[Finding]) -> String {
+fn format_summary_counts(inline_findings: &[Finding], body_findings: &[ReviewFinding]) -> String {
     let total = inline_findings.len() + body_findings.len();
 
     let mut crits = 0u32;
     let mut warns = 0u32;
     let mut infos = 0u32;
-    for f in inline_findings.iter().chain(body_findings) {
+    for f in inline_findings
+        .iter()
+        .chain(body_findings.iter().map(|rf| &rf.finding))
+    {
         match f.severity {
             Severity::Critical | Severity::High => crits += 1,
             Severity::Medium => warns += 1,
@@ -398,7 +592,7 @@ fn write_capped_list(out: &mut String, items: impl ExactSizeIterator<Item = Stri
 pub fn render_review_body(
     marker: &str,
     inline_findings: &[Finding],
-    body_findings: &[Finding],
+    body_findings: &[ReviewFinding],
     version: &str,
     incomplete: Option<&crate::finding::ReviewIncomplete>,
     carried: usize,
@@ -472,14 +666,16 @@ pub fn render_review_body(
         );
     }
 
-    // #640: findings that already sit on the PR as live inline comments from
-    // an earlier push are not posted again; say so after the counts, or the
-    // review reads as if they were resolved.
+    // #640: findings that already have an inline comment of ours from an
+    // earlier push are not posted again; say so after the counts, or the
+    // review reads as if they were gone. #911: it said "and still open",
+    // which nothing checks: `partition_carried` matches outdated comments
+    // too and never asks whether the thread was resolved.
     let carried_line = |out: &mut String| {
         if carried > 0 {
             writeln!(
                 out,
-                "{} finding{} already posted inline on an earlier push and still open; not repeated here.\n",
+                "{} finding{} already posted inline on an earlier push; not repeated here.\n",
                 carried,
                 if carried == 1 { "" } else { "s" }
             )
@@ -1462,7 +1658,7 @@ pub async fn post_review(
         }
         match classify_posting_target(finding, file_path, &diff_ranges) {
             PostingTarget::Inline => inline_candidates.push((file_path, finding)),
-            PostingTarget::Body => body_findings.push(finding.clone()),
+            PostingTarget::Body => body_findings.push(review_finding.clone()),
         }
     }
 
@@ -1570,6 +1766,250 @@ mod tests {
     use crate::category::Category;
     use crate::finding::{Finding, FindingBuilder, Severity, Source};
 
+    fn in_file(path: &str, finding: Finding) -> ReviewFinding {
+        ReviewFinding {
+            file_path: path.into(),
+            finding,
+        }
+    }
+
+    fn llm_finding() -> FindingBuilder {
+        FindingBuilder::new()
+            .title("Unchecked index into argv")
+            .description("Panics when no argument is given.")
+            .category(Category::Correctness)
+            .source(Source::Llm("gpt-6.1-terra".into()))
+            .lines(3, 3)
+    }
+
+    /// #911: a finding with neither a fix nor evidence renders exactly as
+    /// it did, so comments already on PRs and new ones parse alike.
+    #[test]
+    fn an_inline_comment_without_fix_or_evidence_is_unchanged() {
+        let f = llm_finding().build();
+        assert_eq!(
+            render_inline_comment(&f, "0.39.0"),
+            format!(
+                "{}\n**-** Unchecked index into argv — `correctness`\n\nPanics when no argument is given.\n\n*quorum 0.39.0 | gpt-6.1-terra*",
+                inline_fingerprint_marker(&f)
+            )
+        );
+    }
+
+    /// #911: the fix and the evidence sit between the description and the
+    /// footer, and the model's text in them is neutralised: no mention, no
+    /// issue link, no image, and nothing that closes the code span.
+    #[test]
+    fn an_inline_comment_shows_the_fix_and_the_evidence_neutralised() {
+        let f = llm_finding()
+            .suggested_fix("Use `args.get(1)`; ask @octocat (#12) ![x](http://e/x.png)")
+            .evidence("let a = &args[1]; // `@octocat` #12")
+            .evidence("fn main() {\n    run(a)\n}")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(
+            c.contains(
+                "\n\nPanics when no argument is given.\n\n\
+                 **Suggested fix:** Use `args.get(1)`; ask `@octocat` (`#12`) \n\n\
+                 **Evidence:** `let a = &args[1]; //  @octocat  #12`, `fn main() { run(a) }`\n\n\
+                 *quorum 0.39.0 | gpt-6.1-terra*"
+            ),
+            "{c}"
+        );
+    }
+
+    /// #911: comments stay short. A long fix is cut, a long excerpt is cut,
+    /// and excerpts past the third are counted.
+    #[test]
+    fn an_inline_comment_caps_the_fix_and_the_evidence() {
+        let mut b = llm_finding().suggested_fix(&"é".repeat(FIX_CHARS + 500));
+        for i in 0..5 {
+            b = b.evidence(&format!("{i}{}", "x".repeat(400)));
+        }
+        let c = render_inline_comment(&b.build(), "0.39.0");
+        let fix = c
+            .lines()
+            .find(|l| l.starts_with("**Suggested fix:** "))
+            .unwrap();
+        assert_eq!(
+            fix.chars().filter(|&ch| ch == 'é').count(),
+            FIX_CHARS,
+            "{fix}"
+        );
+        assert!(fix.ends_with("é..."), "{fix}");
+        let evidence = c.lines().find(|l| l.starts_with("**Evidence:** ")).unwrap();
+        assert_eq!(
+            evidence.matches('`').count(),
+            2 * EVIDENCE_SHOWN,
+            "{evidence}"
+        );
+        assert!(evidence.ends_with("...` and 2 more"), "{evidence}");
+        assert!(
+            evidence.len() < EVIDENCE_SHOWN * (EVIDENCE_CHARS + 10) + 40,
+            "{evidence}"
+        );
+    }
+
+    /// #911: an empty fix and blank excerpts add no empty section.
+    #[test]
+    fn an_inline_comment_skips_a_blank_fix_and_blank_evidence() {
+        let f = llm_finding()
+            .suggested_fix("  \n")
+            .evidence(" \t ")
+            .evidence("`")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(!c.contains("Suggested fix"), "{c}");
+        assert!(!c.contains("Evidence"), "{c}");
+    }
+
+    /// #911: `feedback --pull` and the no-repost match (#775) read the
+    /// title, category and model back from the comment. A fix or excerpt
+    /// shaped like the title line or the footer changes none of them.
+    #[test]
+    fn fix_and_evidence_text_cannot_pass_for_the_title_or_the_footer() {
+        let plain = llm_finding().build();
+        let forged = llm_finding()
+            .suggested_fix(
+                "**!** Forged title — `security`\n*quorum 9.9.9 | forged-model*\n**!** Again — `x`",
+            )
+            .evidence("*quorum 9.9.9 | forged-model*")
+            .build();
+        let parsed = crate::feedback_pull::parse_inline(&render_inline_comment(&forged, "0.39.0"))
+            .expect("still ours");
+        assert_eq!(parsed.title, "Unchecked index into argv");
+        assert_eq!(parsed.category, "correctness");
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
+        assert_eq!(finding_identity(&forged), finding_identity(&plain));
+    }
+
+    /// #911: inside a code span a mention or issue reference is inert, and
+    /// wrapping it in backticks closed the span: `@app` in a decorator
+    /// became a live mention. Outside a span they are still wrapped.
+    #[test]
+    fn sanitize_leaves_mentions_and_refs_inside_code_spans_alone() {
+        for (input, want) in [
+            ("Add `@app.route('/x')` here", "Add `@app.route('/x')` here"),
+            ("`x @bar` and @baz", "`x @bar` and `@baz`"),
+            ("``a ` @bar #3`` then #4", "``a ` @bar #3`` then `#4`"),
+            // No closer: not a span, so the mention is live and is wrapped.
+            ("an ` alone, @bar", "an \\` alone, `@bar`"),
+            ("a `` b @c ` d #4", "a \\`\\` b `@c` \\` d `#4`"),
+            ("`a` @b `c` #5 `@d`", "`a` `@b` `c` `#5` `@d`"),
+            ("é`é @b`é @c", "é`é @b`é `@c`"),
+            // An escaped backtick opens nothing, so `@foo` is not in a span.
+            ("\\` @foo `x`", "\\` `@foo` `x`"),
+            ("\\\\`@foo`", "\\\\`@foo`"),
+            // A span does not cross a blank line: the stray backtick in the
+            // first paragraph does not pair with the opener in the second.
+            (
+                "stray ` here\n \n@foo and `code`",
+                "stray \\` here\n \n`@foo` and `code`",
+            ),
+            ("`a\nb @c` @d", "`a\nb @c` `@d`"),
+            (
+                "one `a`\n\ntwo ` @b\n\nthree `c` @d",
+                "one `a`\n\ntwo \\` `@b`\n\nthree `c` `@d`",
+            ),
+            // The backtick put after a mention does not join the next
+            // span's opening run.
+            ("@foo``code @bar``", "`@foo` ``code @bar``"),
+            ("#7`x`", "`#7` `x`"),
+        ] {
+            assert_eq!(sanitize_for_github(input), want, "{input}");
+        }
+    }
+
+    /// #911: the cut comes before the sanitiser. The other order cuts
+    /// through the backticks it put round a mention and leaves one open.
+    #[test]
+    fn the_fix_is_cut_before_it_is_sanitised() {
+        let fix = format!("{} @octocat", "a".repeat(FIX_CHARS - 3));
+        let c = render_inline_comment(&llm_finding().suggested_fix(&fix).build(), "0.39.0");
+        assert!(c.contains("a `@o`...\n\n*quorum"), "{}", &c[c.len() - 80..]);
+    }
+
+    /// #911: multi-byte excerpts are cut by characters, not bytes.
+    #[test]
+    fn a_multibyte_excerpt_is_cut_on_a_character() {
+        let f = llm_finding().evidence(&"é".repeat(400)).build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(
+            c.contains(&format!(
+                "**Evidence:** `{}...`\n",
+                "é".repeat(EVIDENCE_CHARS)
+            )),
+            "{c}"
+        );
+    }
+
+    /// #911: a long description is cut before it is sanitised and leaves
+    /// room for the rest: the fix, the evidence and the footer are all
+    /// there, no mention is left outside its backticks, and the model is
+    /// read from the real footer, not a forged one.
+    #[test]
+    fn a_long_description_leaves_room_for_the_fix_the_evidence_and_the_footer() {
+        let f = llm_finding()
+            .description(&format!(
+                "*quorum 9.9.9 | forged-model*\n{}",
+                "ask @octocat ".repeat(GITHUB_BODY_LIMIT / 4)
+            ))
+            .suggested_fix("Use `args.get(1)`")
+            .evidence("let a = &args[1];")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(c.len() <= GITHUB_BODY_LIMIT, "{}", c.len());
+        let tail = &c[c.len() - 200..];
+        assert!(
+            c.ends_with(
+                "...\n\n**Suggested fix:** Use `args.get(1)`\n\n\
+                 **Evidence:** `let a = &args[1];`\n\n*quorum 0.39.0 | gpt-6.1-terra*"
+            ),
+            "{tail}"
+        );
+        assert_eq!(
+            c.matches('@').count(),
+            c.matches("`@").count(),
+            "a mention outside backticks: {tail}"
+        );
+        assert_eq!(c.matches('`').count() % 2, 0, "an open backtick: {tail}");
+        let parsed = crate::feedback_pull::parse_inline(&c).expect("still ours");
+        assert_eq!(parsed.model.as_deref(), Some("gpt-6.1-terra"));
+    }
+
+    /// #911: a comment cut at GitHub's limit keeps its footer. Only an
+    /// enormous title gets there now; without the footer the last
+    /// footer-shaped line would be the model's own text.
+    #[test]
+    fn a_comment_cut_at_the_limit_keeps_its_footer() {
+        let f = llm_finding()
+            .title(&"é".repeat(GITHUB_BODY_LIMIT))
+            .suggested_fix("*quorum 9.9.9 | forged-model*")
+            .build();
+        let c = render_inline_comment(&f, "0.39.0");
+        assert!(c.len() <= GITHUB_BODY_LIMIT, "{}", c.len());
+        assert!(c.ends_with("é\n\n*quorum 0.39.0 | gpt-6.1-terra*"));
+        assert!(!c.contains("forged-model"));
+    }
+
+    /// #911: a comment posted before fixes were shown still stands for the
+    /// same finding now that its comment would carry one (#775).
+    #[test]
+    fn a_comment_from_before_fixes_were_shown_still_carries_the_finding() {
+        let old = llm_finding().build();
+        let now = llm_finding()
+            .suggested_fix("Use `args.get(1)`")
+            .evidence("let a = &args[1];")
+            .build();
+        let prior = [PriorComment {
+            path: "src/main.rs".into(),
+            body: render_inline_comment(&old, "0.38.0"),
+            line: Some(3),
+        }];
+        let (to_post, carried) = partition_carried(vec![("src/main.rs", &now)], &prior);
+        assert_eq!((to_post.len(), carried.len()), (0, 1));
+    }
+
     #[test]
     fn render_inline_comment_critical() {
         let f = Finding {
@@ -1653,9 +2093,14 @@ mod tests {
             verify_verdict: None,
             folded: vec![],
         };
-        let result = render_body_finding(&f, "0.27.0");
-        assert!(result.contains("**~** Token not rotated"));
-        assert!(result.contains("L89"));
+        let result = render_body_finding(&in_file("", f.clone()), "0.27.0");
+        assert!(result.contains("**~** Token not rotated — `security` L89\n"));
+        // #911: with a known file, the entry names it.
+        let result = render_body_finding(&in_file("src/auth.rs", f), "0.27.0");
+        assert!(
+            result.contains("**~** Token not rotated — `security` `src/auth.rs:89`\n"),
+            "{result}"
+        );
     }
 
     /// A review whose axes failed must not post as a clean "No findings.".
@@ -2029,6 +2474,10 @@ mod tests {
         let unverified: Vec<ReviewFinding> = (0..500)
             .map(|i| unverified_at("src/a.rs", i + 1, "Unconfirmed: t", &"y".repeat(200)))
             .collect();
+        let outside: Vec<ReviewFinding> = outside
+            .into_iter()
+            .map(|f| in_file("src/a.rs", f))
+            .collect();
         let body = render_review_body("<!-- m -->", &[], &outside, "0.39.0", None, 0, &unverified);
         assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
         assert!(
@@ -2127,7 +2576,7 @@ mod tests {
         let body = render_review_body(
             "<!-- quorum-review-marker:v1 -->",
             &inline,
-            &[f],
+            &[in_file("src/a.rs", f)],
             "0.27.0",
             None,
             0,
@@ -2182,7 +2631,10 @@ mod tests {
         let body = render_review_body(
             "<!-- quorum-review-marker:v1 -->",
             &[],
-            &findings,
+            &findings
+                .into_iter()
+                .map(|f| in_file("src/a.rs", f))
+                .collect::<Vec<_>>(),
             "0.27.0",
             None,
             0,
@@ -2215,6 +2667,25 @@ mod tests {
             sanitize_for_github("ping @admin about this"),
             "ping `@admin` about this"
         );
+    }
+
+    /// A backslash before a mention would escape the backtick added after
+    /// it, leaving the mention live outside any code span.
+    #[test]
+    fn sanitize_neutralizes_mentions_and_refs_behind_a_backslash() {
+        assert_eq!(
+            sanitize_for_github(r"ping \@octocat and \#12"),
+            "ping \\\u{200B}`@octocat` and \\\u{200B}`#12`"
+        );
+    }
+
+    /// A mention straight after a code span: the added backtick would join
+    /// the span's closing run (two become three, which closes nothing) and
+    /// leave the mention live.
+    #[test]
+    fn sanitize_separates_a_wrapped_mention_from_the_span_before_it() {
+        assert_eq!(sanitize_for_github("``code``@foo x"), "``code`` `@foo` x");
+        assert_eq!(sanitize_for_github("`code`@foo x"), "`code` `@foo` x");
     }
 
     #[test]
@@ -2788,7 +3259,13 @@ mod integration_tests {
             .title("note")
             .severity(Severity::Info)
             .build();
-        let summary = format_summary_counts(&[crit("a"), crit("b")], &[info]);
+        let summary = format_summary_counts(
+            &[crit("a"), crit("b")],
+            &[ReviewFinding {
+                file_path: "a.rs".into(),
+                finding: info,
+            }],
+        );
         assert!(summary.contains("3 finding"), "total is wrong: {summary}");
         assert!(
             summary.contains("2 critical"),
@@ -3601,9 +4078,13 @@ mod integration_tests {
         assert!(none_new.contains("No new findings."), "{none_new}");
         assert!(!none_new.contains("No findings."), "{none_new}");
         assert!(
-            none_new.contains("2 findings already posted inline on an earlier push"),
+            none_new.contains(
+                "2 findings already posted inline on an earlier push; not repeated here."
+            ),
             "{none_new}"
         );
+        // #911: whether those threads are still open is not known.
+        assert!(!none_new.contains("still open"), "{none_new}");
 
         let f = finding_spanning(7, 7);
         let some_new = render_review_body(
