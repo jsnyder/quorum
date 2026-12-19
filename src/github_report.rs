@@ -157,17 +157,32 @@ fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
         slashes % 2 == 1
     };
     let mut out = String::with_capacity(s.len());
+    // `f`'s output for the text before a span, then the span. When `f` put
+    // a backtick at the end of the text, a space keeps it from joining the
+    // span's opening run: `@a` before a two-backtick span would otherwise
+    // make a run of three, which closes nothing, and every span after it
+    // would be read differently from here.
+    let push_text = |out: &mut String, text: &str, next_is_span: bool| {
+        let neutralised = f(text);
+        let added_backtick = neutralised.ends_with('`') && !text.ends_with('`');
+        out.push_str(&neutralised);
+        if next_is_span && added_backtick {
+            out.push(' ');
+        }
+    };
     // Start of the text not yet written, and where the search continues.
     let (mut text_start, mut from) = (0, 0);
+    // Found once per paragraph, not once per backtick.
+    let mut paragraph_end = 0;
     while let Some(open) = s[from..].find('`').map(|i| from + i) {
         if escaped(open) {
             from = open + 1;
             continue;
         }
         let n = run_len(open);
-        let paragraph_end = RE_BLANK_LINE
-            .find_at(s, open)
-            .map_or(s.len(), |m| m.start());
+        if open >= paragraph_end {
+            paragraph_end = RE_BLANK_LINE.find_at(s, open).map_or(s.len(), |m| m.end());
+        }
         let mut search = open + n;
         let close = loop {
             match s[search..paragraph_end].find('`').map(|i| search + i) {
@@ -178,7 +193,7 @@ fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
         };
         match close {
             Some(close) => {
-                out.push_str(&f(&s[text_start..open]));
+                push_text(&mut out, &s[text_start..open], true);
                 out.push_str(&s[open..close + n]);
                 text_start = close + n;
                 from = text_start;
@@ -186,7 +201,7 @@ fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
             None => from = open + n,
         }
     }
-    out.push_str(&f(&s[text_start..]));
+    push_text(&mut out, &s[text_start..], false);
     out
 }
 
@@ -1862,6 +1877,14 @@ mod tests {
                 "stray ` here\n \n`@foo` and `code`",
             ),
             ("`a\nb @c` @d", "`a\nb @c` `@d`"),
+            (
+                "one `a`\n\ntwo ` @b\n\nthree `c` @d",
+                "one `a`\n\ntwo ` `@b`\n\nthree `c` `@d`",
+            ),
+            // The backtick put after a mention does not join the next
+            // span's opening run.
+            ("@foo``code @bar``", "`@foo` ``code @bar``"),
+            ("#7`x`", "`#7` `x`"),
         ] {
             assert_eq!(sanitize_for_github(input), want, "{input}");
         }
