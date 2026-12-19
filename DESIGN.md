@@ -231,7 +231,9 @@ Rules:
 Count line at bottom is dim.
 
 Findings `--deep` could not confirm come last in the file, under a dim
-heading, and the count line says how many of the findings they are:
+heading, and the count line says how many of the findings they are. A
+candidate the verify turn gave no verdict for is listed here too, with the
+same `Unconfirmed: ` label (`verify_verdict: unanswered` in `--json`):
 
 ```
   -- Unverified (the reviewer could not confirm these) --
@@ -498,7 +500,8 @@ Description text with suggested fix.
 
 ### Review body
 
-Findings `--deep` could not confirm (`verify_verdict: unconfirmed`) get no
+Findings `--deep` could not confirm (`verify_verdict: unconfirmed`, or
+`unanswered` when the verify turn gave the candidate no verdict) get no
 inline comment. They are listed last, in a collapsed section, one line each;
 the section is absent when there are none.
 
