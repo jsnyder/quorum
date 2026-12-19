@@ -128,8 +128,17 @@ pub fn sanitize_for_github(s: &str) -> String {
     // and the added backticks close the span, which made `@app.route(..)`
     // in a suggested fix a live mention of `@app`.
     out = outside_code_spans(&out, |text| {
-        let text = RE_MENTION.replace_all(text, "${1}`@$2`");
-        RE_ISSUE_REF.replace_all(&text, "${1}`#$2`").into_owned()
+        // A backslash before the added backtick would escape it and leave
+        // the mention live; a zero-width space after the backslash makes
+        // the backslash literal, whatever the length of its run.
+        let wrap = |sigil: char| {
+            move |c: &regex::Captures| {
+                let gap = if &c[1] == "\\" { "\u{200B}" } else { "" };
+                format!("{}{gap}`{sigil}{}`", &c[1], &c[2])
+            }
+        };
+        let text = RE_MENTION.replace_all(text, wrap('@'));
+        RE_ISSUE_REF.replace_all(&text, wrap('#')).into_owned()
     });
 
     // 7. Truncate
@@ -2652,6 +2661,16 @@ mod tests {
         assert_eq!(
             sanitize_for_github("ping @admin about this"),
             "ping `@admin` about this"
+        );
+    }
+
+    /// A backslash before a mention would escape the backtick added after
+    /// it, leaving the mention live outside any code span.
+    #[test]
+    fn sanitize_neutralizes_mentions_and_refs_behind_a_backslash() {
+        assert_eq!(
+            sanitize_for_github(r"ping \@octocat and \#12"),
+            "ping \\\u{200B}`@octocat` and \\\u{200B}`#12`"
         );
     }
 
