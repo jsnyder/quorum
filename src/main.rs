@@ -5763,7 +5763,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 fn stale_head_notice(pr_number: u64, analysed: Option<&str>, current: &str) -> Option<String> {
     let analysed = analysed.filter(|a| *a != current)?;
     Some(format!(
-        "Not posting: PR #{pr_number}'s head is now {current}, and these findings are for {analysed}. The review of the new head posts its own."
+        "Not posting: PR #{pr_number}'s head is now {current}, and these findings are for {analysed}. A review of the new head has to come from its own run."
     ))
 }
 

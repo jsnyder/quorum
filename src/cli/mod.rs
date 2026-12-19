@@ -407,7 +407,7 @@ pub struct ReportOpts {
 
     /// The commit the findings are for (full SHA). When the PR's head is no
     /// longer that commit, nothing is posted and the exit code is 0: the
-    /// review of the newer head posts its own
+    /// newer head's own review run is the one that should post
     #[arg(long, value_parser = parse_commit_sha)]
     pub head_sha: Option<String>,
 }

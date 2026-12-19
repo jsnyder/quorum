@@ -43,7 +43,7 @@ jobs:
           # and `report` posts against the PR as it is now; a push in between
           # put that commit's findings on the next one. With `--head-sha`,
           # `report` posts nothing (exit 0) when the PR's head has moved: the
-          # analyze run of the newer head posts its own.
+          # analyze run of the newer head is the one that should post.
           if ! echo "$ANALYSED_SHA" | grep -qE '^[0-9a-f]{40}$'; then
             echo "::error::Invalid head SHA for the analyze run: '$ANALYSED_SHA'"
             exit 1

@@ -547,7 +547,8 @@ is posted.
 `--head-sha <sha>` (`report`, `review --github-pr`) names the commit the
 findings are for. When the PR's head is another commit at posting time,
 nothing is posted: one line on stderr, exit 0 for `report` and the review's
-own code for `review`. The review of the newer head posts its own.
+own code for `review`. The newer head's own run is the one that should post; this run does not
+check that it does.
 
 ---
 

@@ -305,7 +305,7 @@ fn report_posts_only_when_the_pr_head_is_the_analysed_commit() {
     assert_eq!(rt.block_on(post_count(&server)), 0, "{err}");
     assert!(
         err.contains(&format!(
-            "Not posting: PR #7's head is now {}, and these findings are for {stale}.",
+            "Not posting: PR #7's head is now {}, and these findings are for {stale}. A review of the new head has to come from its own run.",
             "a".repeat(40)
         )),
         "{err}"
