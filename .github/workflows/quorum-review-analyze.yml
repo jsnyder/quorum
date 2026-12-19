@@ -63,8 +63,15 @@ jobs:
           # QUORUM_REVIEW_MODE is `standard`, so the two can be compared, or deep
           # switched off, without a commit. --deep runs no axes: it is one
           # investigating reviewer per file.
-          mode_flag=--deep
+          # Effort none is a stopgap: api.openai.com rejects tools with any
+          # other reasoning effort on chat completions (not fixed here: #909).
+          # Measured on eval/real: the same recall as `low`, about 40% more findings.
+          mode_flag="--deep --reasoning-effort none"
           if [ "$QUORUM_REVIEW_MODE" = standard ]; then mode_flag=; fi
+          # For the cost line: the mode that ran and the files handed to it
+          # (the JSON lists only files with findings).
+          echo "QUORUM_COST_MODE=$([ -n "$mode_flag" ] && echo deep-effort-none || echo standard)" >> "$GITHUB_ENV"
+          echo "QUORUM_COST_FILES=$(echo "$files" | wc -l)" >> "$GITHUB_ENV"
           rc=0
           # shellcheck disable=SC2086 # $files is a list of paths, split on purpose
           quorum review --json $mode_flag --diff-file pr.diff --pr-description-file "$RUNNER_TEMP/pr-description.txt" $files > findings.json 2> quorum.err || rc=$?
@@ -86,11 +93,9 @@ jobs:
         if: always()
         # Bookkeeping: a failure here must not fail the job the report waits on.
         continue-on-error: true
-        env:
-          QUORUM_REVIEW_MODE: ${{ vars.QUORUM_REVIEW_MODE }}
         run: |
-          quorum stats --json 2> /dev/null | jq -r --arg mode "${QUORUM_REVIEW_MODE:-deep}" \
-            --arg files "$(jq '[.[] | select(.file)] | length' findings.json 2> /dev/null || echo 0)" \
+          quorum stats --json 2> /dev/null | jq -r --arg mode "${QUORUM_COST_MODE:-none}" \
+            --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
             '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d)"' \
             | tee -a "$GITHUB_STEP_SUMMARY"
