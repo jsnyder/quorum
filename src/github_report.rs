@@ -189,6 +189,11 @@ fn outside_code_spans(s: &str, f: impl Fn(&str) -> String) -> String {
         let text = literal.as_str();
         let neutralised = f(text);
         let added_backtick = neutralised.ends_with('`') && !text.ends_with('`');
+        // The same on the other side: a span just written, then a
+        // backtick `f` added at the start of this text.
+        if out.ends_with('`') && neutralised.starts_with('`') {
+            out.push(' ');
+        }
         out.push_str(&neutralised);
         if next_is_span && added_backtick {
             out.push(' ');
@@ -2672,6 +2677,15 @@ mod tests {
             sanitize_for_github(r"ping \@octocat and \#12"),
             "ping \\\u{200B}`@octocat` and \\\u{200B}`#12`"
         );
+    }
+
+    /// A mention straight after a code span: the added backtick would join
+    /// the span's closing run (two become three, which closes nothing) and
+    /// leave the mention live.
+    #[test]
+    fn sanitize_separates_a_wrapped_mention_from_the_span_before_it() {
+        assert_eq!(sanitize_for_github("``code``@foo x"), "``code`` `@foo` x");
+        assert_eq!(sanitize_for_github("`code`@foo x"), "`code` `@foo` x");
     }
 
     #[test]
