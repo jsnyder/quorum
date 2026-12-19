@@ -363,3 +363,95 @@ fn a_kept_verdict_without_a_finding_is_built_from_the_candidate() {
     assert_eq!(llm[0]["line_start"], 2);
     assert_eq!(llm[0]["reasoning"], "confirmed: line 2 unwraps the parse");
 }
+
+/// A verify answer that skips candidates does not fail the file (#902: it
+/// used to, "1 verdicts for 3 candidates", and the file lost the finding it
+/// did confirm). The verify request carries the candidates as quorum
+/// numbered them; the answered candidate is processed as before; each
+/// skipped one is kept as an unverified finding built from the candidate,
+/// `verify_verdict: "unanswered"`; and stderr says so in words, not only in
+/// a count. `deep_unanswered_candidates` is synthetic (hand-written, like
+/// `deep_verdict_without_finding`): three candidates in `a.rs`, and one
+/// `confirmed` verdict, for candidate 1.
+#[test]
+fn a_verify_answer_that_skips_candidates_keeps_them_as_unanswered_findings() {
+    let (out, sent) = deep_review("deep_unanswered_candidates", &[], &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(1..=2)), "{stderr}");
+    assert_eq!(sent.len(), 3, "loop, candidates, verify: {stderr}");
+    // In candidates mode the system prompt does not promise a findings array.
+    assert!(
+        !request_text(&sent[0]).contains("Your final response must be a JSON array of findings"),
+        "{}",
+        request_text(&sent[0])
+    );
+    let verify = sent[2]["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or_default();
+    assert!(
+        verify.starts_with(
+            "Quorum numbered the candidates you listed. The 3 numbered below are the full set to verify: \
+             your earlier notes and answers are evidence only, not further candidates.\n\
+             1. a.rs:2: text.parse::<i32>().unwrap() panics on non-numeric input\n\
+             2. a.rs:1: changed() returns i32, so a number above i32::MAX is a parse error too\n\
+             3. a.rs:2: surrounding whitespace is not trimmed before the parse\n\
+             Now verify each numbered candidate above"
+        ),
+        "{verify}"
+    );
+    assert!(
+        stderr.contains("candidates 3; confirmed 1, unconfirmed 0, refuted 0, unanswered 2;"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr
+            .matches("the verify turn gave no verdict for 2 of 3 candidates. 2 kept as unverified findings built from the candidate")
+            .count(),
+        1,
+        "said once: {stderr}"
+    );
+    let files: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    let llm: Vec<(String, String, String, u64)> = files
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|f| f["findings"].as_array().into_iter().flatten())
+        .filter(|f| f["source"].get("llm").is_some())
+        .map(|f| {
+            (
+                f["title"].as_str().unwrap_or_default().to_string(),
+                f["verify_verdict"].as_str().unwrap_or_default().to_string(),
+                f["severity"].as_str().unwrap_or_default().to_string(),
+                f["line_start"].as_u64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let row = |t: &str, v: &str, s: &str, l: u64| (t.to_string(), v.to_string(), s.to_string(), l);
+    assert_eq!(
+        llm,
+        vec![
+            row(
+                "unwrap() on a fallible parse can panic",
+                "confirmed",
+                "high",
+                2
+            ),
+            row(
+                "Unconfirmed: changed() returns i32, so a number above i32::MAX is a parse error too",
+                "unanswered",
+                "medium",
+                1
+            ),
+            row(
+                "Unconfirmed: surrounding whitespace is not trimmed before the parse",
+                "unanswered",
+                "medium",
+                2
+            ),
+        ],
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}

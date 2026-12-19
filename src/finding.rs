@@ -116,13 +116,17 @@ pub enum GroundingStatus {
 }
 
 /// What `--deep`'s verify turn ruled on a kept finding (#896). Refuted
-/// candidates are dropped, so there is no third value. Findings from every
-/// other route have none.
+/// candidates are dropped, so there is no value for them. Findings from
+/// every other route have none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyVerdict {
     Confirmed,
     Unconfirmed,
+    /// The verify turn gave no verdict for the candidate (#902): the
+    /// finding was built from the candidate, and nothing checked it. Not
+    /// the model's `unconfirmed`, which is a verdict it gave.
+    Unanswered,
 }
 
 /// What a review could not do. Carried in the `_meta` entry of `--json`
@@ -247,18 +251,22 @@ pub struct Finding {
 pub const UNVERIFIED_SEVERITY_CAP: Severity = Severity::Medium;
 
 impl Finding {
-    /// A `--deep` finding the verify turn could not confirm: shown in a
-    /// lower tier by the human output and the PR review.
+    /// A `--deep` finding the verify turn did not confirm (it said
+    /// `unconfirmed`, or gave no verdict, #902): shown in a lower tier by
+    /// the human output and the PR review.
     pub fn is_unverified(&self) -> bool {
-        self.verify_verdict == Some(VerifyVerdict::Unconfirmed)
+        matches!(
+            self.verify_verdict,
+            Some(VerifyVerdict::Unconfirmed | VerifyVerdict::Unanswered)
+        )
     }
 
     /// Records `--deep`'s verify verdict; the one place it is set (#896).
-    /// An unconfirmed finding above [`UNVERIFIED_SEVERITY_CAP`] is lowered
+    /// An unverified finding above [`UNVERIFIED_SEVERITY_CAP`] is lowered
     /// to it, and what it was goes in `clamped_from_severity`.
     pub fn set_verify_verdict(&mut self, verdict: VerifyVerdict) {
         self.verify_verdict = Some(verdict);
-        if verdict == VerifyVerdict::Unconfirmed && self.severity > UNVERIFIED_SEVERITY_CAP {
+        if self.is_unverified() && self.severity > UNVERIFIED_SEVERITY_CAP {
             self.clamped_from_severity = Some(self.severity.clone());
             self.severity = UNVERIFIED_SEVERITY_CAP;
         }
@@ -1613,6 +1621,23 @@ mod tests {
         let f: Finding = serde_json::from_str(legacy).expect("legacy load");
         assert_eq!(f.verify_verdict, None);
         assert!(!f.is_unverified());
+    }
+
+    /// #902: a candidate the verify turn skipped is unverified like an
+    /// unconfirmed one (lower tier, capped at medium), under its own value.
+    #[test]
+    fn an_unanswered_finding_is_unverified_and_capped_under_its_own_value() {
+        let mut f = FindingBuilder::new().severity(Severity::High).build();
+        f.set_verify_verdict(VerifyVerdict::Unanswered);
+        assert!(f.is_unverified());
+        assert_eq!(
+            (f.severity.clone(), f.clamped_from_severity.clone()),
+            (Severity::Medium, Some(Severity::High))
+        );
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.contains("\"verify_verdict\":\"unanswered\""), "{json}");
+        let back: Finding = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.verify_verdict, Some(VerifyVerdict::Unanswered));
     }
 
     #[test]
