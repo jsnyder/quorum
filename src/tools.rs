@@ -24,6 +24,8 @@ struct AccumulatorState<'a> {
     /// `grep` found a match after `max_results` was reached (#903), so the
     /// result is not every match.
     more_matches: bool,
+    /// Files `grep`'s `path_glob` let through, kept from the model or not.
+    files_in_glob: usize,
 }
 
 /// The files a repository keeps from the model (#891), as the deep tools see
@@ -343,6 +345,12 @@ impl ToolRegistry {
         };
         let normalized = raw.replace('\\', "/");
         let normalized = normalized.strip_prefix("./").unwrap_or(&normalized);
+        // A directory (`src/`) is everything under it.
+        let normalized = match normalized.strip_suffix('/') {
+            Some(dir) => format!("{dir}/**"),
+            None => normalized.to_string(),
+        };
+        let normalized = normalized.as_str();
         let pattern = glob::Pattern::new(normalized).map_err(|e| {
             anyhow::anyhow!(
                 "Invalid path_glob '{raw}': {e}. Use e.g. '*.ts' (any directory) or 'src/**/*.ts' (from the tool root)."
@@ -550,10 +558,21 @@ impl ToolRegistry {
             byte_budget: max_output_bytes,
             kept_from_model: 0,
             more_matches: false,
+            files_in_glob: 0,
         };
         self.grep_recursive(&self.root, pattern, path_glob.as_ref(), &mut acc)?;
         let kept = acc.kept_from_model;
         let cut_at_cap = acc.more_matches;
+        if path_glob.is_some() && acc.files_in_glob == 0 {
+            // Not "No matches found.": no file was searched at all.
+            let raw = args["path_glob"].as_str().unwrap_or_default();
+            return Ok(truncate(
+                &format!(
+                    "No files match path_glob '{raw}'. With no '/' it is matched against the file name in any directory; with one, against the path from the tool root ('src/**' is everything under src)."
+                ),
+                max_output_bytes,
+            ));
+        }
 
         let found = if results.is_empty() {
             "No matches found.".to_string()
@@ -606,6 +625,7 @@ impl ToolRegistry {
                 if glob.is_some_and(|g| !g.matches(rel)) {
                     continue;
                 }
+                acc.files_in_glob += 1;
                 if self.exclusions.is_some() {
                     // Asked about the canonical path, as `read_file` asks.
                     // One that does not resolve is not searched either.
@@ -664,6 +684,7 @@ impl ToolRegistry {
             byte_budget: max_output_bytes,
             kept_from_model: 0,
             more_matches: false,
+            files_in_glob: 0,
         };
         self.list_recursive(&dir, pattern, &mut acc)?;
 
@@ -787,9 +808,10 @@ fn grep_notes(kept: usize, cut_at: Option<usize>) -> Vec<String> {
 fn with_notes(body: &str, notes: &[String], max: usize) -> String {
     let mut tail = String::new();
     for note in notes {
-        if tail.len() + note.len() <= max {
-            tail.push_str(note);
+        if tail.len() + note.len() > max {
+            break;
         }
+        tail.push_str(note);
     }
     truncate(body, max - tail.len()) + &tail
 }
@@ -1922,6 +1944,11 @@ mod tests {
             ["src/a.rs", "src/a.ts", "src/deep/b.ts"]
         );
         assert_eq!(globbed(&reg, "./src/*.ts"), ["src/a.ts"]);
+        // A directory is everything under it.
+        assert_eq!(
+            globbed(&reg, "src/"),
+            ["src/a.rs", "src/a.ts", "src/deep/b.ts"]
+        );
         assert_eq!(
             globbed(&reg, "**/*.ts"),
             ["other/c.ts", "src/a.ts", "src/deep/b.ts", "top.ts"]
@@ -1942,7 +1969,32 @@ mod tests {
         assert_eq!(globbed(&reg, "a.*"), ["src/a.rs", "src/a.ts"]);
         assert_eq!(globbed(&reg, "*").len(), 7);
         assert_eq!(globbed(&reg, "").len(), 7);
-        assert_eq!(globbed(&reg, "*.py"), [] as [&str; 0]);
+    }
+
+    /// A glob that selects no file searched nothing, which is not the
+    /// same answer as text that is not there.
+    #[test]
+    fn grep_says_when_path_glob_matches_no_file() {
+        let dir = setup_glob_repo();
+        let reg = ToolRegistry::new(dir.path());
+        let grep = |pattern: &str, path_glob: &str| {
+            reg.execute(
+                "grep",
+                &serde_json::json!({"pattern": pattern, "path_glob": path_glob}),
+                usize::MAX,
+            )
+            .unwrap()
+        };
+        for path_glob in ["*.py", "src", "lib/**/*.ts"] {
+            let out = grep("marker", path_glob);
+            assert!(
+                out.starts_with(&format!("No files match path_glob '{path_glob}'. ")),
+                "{path_glob}: {out}"
+            );
+        }
+        // Files matched, the text did not.
+        assert_eq!(grep("no such text", "*.ts"), "No matches found.");
+        assert_eq!(grep("no such text", "*"), "No matches found.");
     }
 
     /// #895: the prompt names files from the repository root, so a glob
@@ -1964,7 +2016,10 @@ mod tests {
         assert_eq!(grep("signals/github/src/*.ts"), plain);
         // Still only the tool root: `outside.ts` is above it.
         assert_eq!(grep("*.ts"), plain);
-        assert_eq!(grep("signals/*.ts"), "No matches found.");
+        assert!(
+            grep("signals/*.ts").starts_with("No files match path_glob"),
+            "outside.ts is above the tool root"
+        );
     }
 
     #[test]
@@ -2023,9 +2078,10 @@ mod tests {
         let out = reg
             .execute("grep", &serde_json::json!({"pattern": "hit"}), usize::MAX)
             .unwrap();
-        assert_eq!(out.lines().filter(|l| l.ends_with(":1: hit")).count(), 20);
+        let cap = MAX_GREP_RESULTS;
+        assert_eq!(out.lines().filter(|l| l.ends_with(":1: hit")).count(), cap);
         assert!(
-            out.ends_with("\n[stopped at the max_results cap of 20: there are more matches. Narrow the pattern or path_glob, or raise max_results]"),
+            out.ends_with(&format!("\n[stopped at the max_results cap of {cap}: there are more matches. Narrow the pattern or path_glob, or raise max_results]")),
             "{out}"
         );
     }
@@ -2054,6 +2110,10 @@ mod tests {
             "short\n[first note]\n[the second note]"
         );
         assert_eq!(with_notes("short", &[], 500), "short");
+        // A later note that would fit is not kept past an earlier one that
+        // does not.
+        let long_first = ["\n[a long first note]".to_string(), "\n[b]".to_string()];
+        assert_eq!(with_notes("short", &long_first, 10), "short");
     }
 
     /// The note for files kept from the model had the budget to itself
