@@ -24,13 +24,6 @@ jobs:
           name: quorum-findings
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Validate head_sha format
-        run: |
-          HEAD_SHA="${{ github.event.workflow_run.head_sha }}"
-          if ! echo "$HEAD_SHA" | grep -qE '^[0-9a-f]{40}$'; then
-            echo "::error::Invalid head_sha format: $HEAD_SHA"
-            exit 1
-          fi
       - name: Post review
         run: |
           # #496: the PR number comes from the analyze job, which ran on
@@ -46,10 +39,24 @@ jobs:
             echo "::error::Invalid PR number: '$PR_NUMBER'"
             exit 1
           fi
+          # #910: the commit the analyze run reviewed. This job runs later,
+          # and `report` posts against the PR as it is now; a push in between
+          # put that commit's findings on the next one. With `--head-sha`,
+          # `report` posts nothing (exit 0) when the PR's head has moved: the
+          # analyze run of the newer head is the one that should post.
+          if ! echo "$ANALYSED_SHA" | grep -qE '^[0-9a-f]{40}$'; then
+            echo "::error::Invalid head SHA for the analyze run: '$ANALYSED_SHA'"
+            exit 1
+          fi
           # #775: `report` does not re-post findings already commented on
           # this PR; it reads the PR's own comments. `feedback --pull` (#734)
           # is not run here: its rows would land in this runner's throwaway
           # home and serve nothing. Maintainers run it locally.
-          quorum report findings.json --pr "$PR_NUMBER"
+          quorum report findings.json --pr "$PR_NUMBER" --head-sha "$ANALYSED_SHA"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The analyze run's head commit, from the event and so from GitHub,
+          # not from the artifact (which a fork's own workflow run writes).
+          # For a `pull_request` run it is the PR's head commit, the one the
+          # analyze job checks out. Through `env`, never pasted into the script.
+          ANALYSED_SHA: ${{ github.event.workflow_run.head_sha }}
