@@ -171,3 +171,60 @@ def test_a_hung_cell_is_a_per_file_error_not_a_crash(monkeypatch, tmp_path):
     monkeypatch.setattr(run_axes.subprocess, "run", hang)
     findings, meta = run_axes.run_quorum("quorum", tmp_path / "x.rs", "security", None, tmp_path)
     assert findings == [] and meta["error"] == "timeout"
+
+
+def _table(hits=10, decoys=0, noise=0, errors=0):
+    row = {"hits": hits, "decoy_hits": decoys, "noise": noise, "errors": errors}
+    return {"security": dict(row), "correctness": {"hits": 0, "decoy_hits": 0, "noise": 0, "errors": 0}}
+
+
+def test_gate_passes_a_run_inside_every_limit():
+    assert run_axes.gate(_table(hits=10, decoys=1, noise=3), min_hits=10, max_decoys=1, max_noise=3) == []
+
+
+def test_gate_fails_on_each_limit_separately():
+    # #814: the monthly gate used to check hits only, so noise, decoys and
+    # failed cells could all regress and still pass.
+    assert run_axes.gate(_table(hits=9), min_hits=10, max_decoys=5, max_noise=5) == ["hits 9 < floor 10"]
+    assert run_axes.gate(_table(decoys=2), min_hits=1, max_decoys=1, max_noise=5) == ["decoy hits 2 > ceiling 1"]
+    assert run_axes.gate(_table(noise=6), min_hits=1, max_decoys=5, max_noise=5) == ["noise 6 > ceiling 5"]
+    assert run_axes.gate(_table(errors=1), min_hits=1, max_decoys=5, max_noise=5) == ["1 cell(s) errored"]
+
+
+def test_gate_sums_across_axes():
+    t = _table(hits=4, noise=2)
+    t["correctness"].update(hits=6, noise=2)
+    assert run_axes.gate(t, min_hits=10, max_decoys=0, max_noise=4) == []
+    assert run_axes.gate(t, min_hits=11, max_decoys=0, max_noise=3) == ["hits 10 < floor 11", "noise 4 > ceiling 3"]
+
+
+def test_score_with_gate_flags_exits_1_on_a_breach_and_0_inside(tmp_path):
+    # The flags the monthly workflow passes, end to end through --score.
+    import json, subprocess, sys
+    _, f, _ = run_axes.corpus_files()[0]
+    raw = {"model": "m", "runs": [{"axis": "security", "corpus_axis": "security", "file": run_axes.corpus_key(f),
+                                    "findings": [], "meta": {"secs": 0}}]}
+    saved = tmp_path / "raw.json"
+    saved.write_text(json.dumps(raw))
+    script = HERE / "axes" / "run_axes.py"
+
+    def run(*flags):
+        return subprocess.run([sys.executable, str(script), "--score", str(saved), *flags], capture_output=True, text=True)
+
+    breach = run("--min-hits", "1")
+    assert breach.returncode == 1, breach.stdout + breach.stderr
+    assert "gate: hits 0 < floor 1" in breach.stdout
+    inside = run("--min-hits", "0")
+    assert inside.returncode == 0 and "gate: pass" in inside.stdout
+    assert run().returncode == 0  # no --min-hits: no gate, as before
+
+
+def test_a_ceiling_without_the_floor_is_an_error_not_a_silent_no_op(tmp_path):
+    import subprocess, sys
+    p = subprocess.run([sys.executable, str(HERE / "axes" / "run_axes.py"), "--score", str(tmp_path / "x.json"),
+                        "--max-noise", "4"], capture_output=True, text=True)
+    assert p.returncode == 2 and "--min-hits" in p.stderr, p.stderr
+
+
+def test_repeated_axes_run_once():
+    assert run_axes.parse_axes("security, security,correctness") == ["security", "correctness"]
