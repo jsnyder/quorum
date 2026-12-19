@@ -556,6 +556,14 @@ Each review includes a `quorum-review-marker` HTML comment. On re-run,
 previous quorum reviews are dismissed (best-effort) before the new review
 is posted.
 
+### A review for a commit that is no longer the head
+
+`--head-sha <sha>` (`report`, `review --github-pr`) names the commit the
+findings are for. When the PR's head is another commit at posting time,
+nothing is posted: one line on stderr, exit 0 for `report` and the review's
+own code for `review`. The newer head's own run is the one that should post; this run does not
+check that it does.
+
 ---
 
 ## 14. Anti-patterns
