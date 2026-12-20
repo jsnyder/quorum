@@ -86,6 +86,8 @@ jobs:
           QUORUM_API_KEY: ${{ secrets.QUORUM_API_KEY }}
           QUORUM_MODEL: ${{ secrets.QUORUM_MODEL }}
           QUORUM_REVIEW_MODE: ${{ vars.QUORUM_REVIEW_MODE }}
+          # Tool calls --deep may make per file (1 to 50); unset is empty here, which quorum reads as the default, 10.
+          QUORUM_DEEP_TOOL_CALLS: ${{ vars.QUORUM_DEEP_TOOL_CALLS }}
       # One line per run, in the log and the run summary, so the trial's cost
       # can be added up with `gh run view --log | grep quorum-cost`. The runner
       # starts with no state, so the 7-day totals are this run's. tokens_cached

@@ -4276,6 +4276,21 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // How many tool calls `--deep` runs per file: --deep-tool-calls, else
+    // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
+    // is exit 3 before any file is reviewed.
+    let deep_tool_calls = if opts.deep {
+        let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+        match agent::deep_tool_calls(opts.deep_tool_calls, lookup) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        agent::DEFAULT_TOOL_CALLS
+    };
 
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
@@ -4331,6 +4346,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
+                    max_tool_calls: deep_tool_calls,
                     project_notes: repo_scopes.with_notes(file_path, None),
                     ..agent::AgentConfig::default()
                 };
@@ -4768,6 +4784,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
+                        max_tool_calls: deep_tool_calls,
                         project_notes: repo_scopes.with_notes(&file_path, None),
                         ..agent::AgentConfig::default()
                     };
@@ -5930,6 +5947,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         reasoning_effort,
         deep,
         deep_single_pass,
+        deep_tool_calls,
         compact,
         show_suppressed,
         framework,
@@ -5964,6 +5982,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
     [
         (*deep, "--deep"),
         (*deep_single_pass, "--deep-single-pass"),
+        (deep_tool_calls.is_some(), "--deep-tool-calls"),
         (*ensemble, "--ensemble"),
         (!axes.is_empty(), "--axes"),
         (*judge, "--judge"),

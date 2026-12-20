@@ -226,13 +226,13 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "grep".into(),
                 description:
-                    "Search for a pattern across files. Returns matching lines with file paths."
+                    "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers."
                         .into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "pattern": { "type": "string", "description": "Search pattern (substring match)" },
-                        "path_glob": { "type": "string", "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the project root: '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs')." },
+                        "pattern": { "type": "string", "description": "Literal text to find (case-sensitive, within one line; not a regular expression). A single identifier works best." },
+                        "path_glob": { "type": "string", "description": "Glob for the files to search (optional). With no '/' it is matched against the file name in any directory ('*.py'). With a '/' it is matched against the path from the tool root (the directory list_files lists when given no path): '*' stays in one directory, '**' spans directories ('src/**/*.ts', 'tests/*.rs')." },
                         "max_results": { "type": "integer", "description": "Max matches to return (default 20)" }
                     },
                     "required": ["pattern"]

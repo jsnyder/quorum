@@ -152,6 +152,12 @@ pub fn validate_parallel(s: &str) -> Result<usize, String> {
     Ok(n)
 }
 
+/// Validate `--deep-tool-calls` for `quorum review`: the same rule as
+/// `QUORUM_DEEP_TOOL_CALLS` (`agent::parse_tool_calls`).
+pub fn validate_deep_tool_calls(s: &str) -> Result<usize, String> {
+    crate::agent::parse_tool_calls(s).map_err(|why| format!("--deep-tool-calls {s:?}: {why}"))
+}
+
 const VALID_KINDS: &[&str] = &[
     "rust",
     "rs",
@@ -658,6 +664,12 @@ pub struct ReviewOpts {
     /// QUORUM_DEEP_CANDIDATES=0). Cheaper, and finds less on eval/real
     #[arg(long, requires = "deep")]
     pub deep_single_pass: bool,
+
+    /// With --deep, the tool calls the model may make per file: 1 to 50
+    /// (default 10; also: QUORUM_DEEP_TOOL_CALLS, which this outranks).
+    /// After call N the next request ends the investigation
+    #[arg(long, requires = "deep", value_name = "N", value_parser = validate_deep_tool_calls)]
+    pub deep_tool_calls: Option<usize>,
 
     /// Unified diff file for change-scoped review
     #[arg(long)]
