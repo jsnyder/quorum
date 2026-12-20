@@ -148,10 +148,11 @@ fn definition(
     entry: &OutlineEntry<'_>,
     parent: Option<&str>,
 ) -> Definition {
+    // A unit variant serializes to its camelCase name; nothing else happens.
     let kind = serde_json::to_value(entry.symbol_type)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default();
+        .expect("a SymbolType serializes to a string");
     Definition {
         path: path.to_path_buf(),
         kind,
@@ -276,7 +277,7 @@ fn walk(root: &Path, dir: &Path, visit: &mut dyn FnMut(&Path, &Path)) {
 }
 
 /// A file or directory name the deep agent's search tools do not enter.
-pub fn skipped_name(name: &str) -> bool {
+fn skipped_name(name: &str) -> bool {
     name.starts_with('.') || matches!(name, "node_modules" | "target" | "__pycache__" | "venv")
 }
 

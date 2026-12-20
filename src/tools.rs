@@ -300,7 +300,7 @@ impl ToolRegistry {
         if self.find_definition {
             defs.push(ToolDefinition {
                 name: "find_definition".into(),
-                description: "Find where a function, method, type, field or constant is defined, by its name, and return its source with line numbers: the two definitions nearest the file under review in full (up to 90 lines each), any others by path and line. Useful when the code under review calls or uses something defined in another file. It reads Rust, TypeScript, JavaScript, Python and Go by syntax and matches the name only, without resolving imports, so a common name can have several definitions; imports and re-exports are not definitions. Where it finds none it returns the literal matches for the name instead, and says so.".into(),
+                description: "Find where a function, method, type, field or constant is defined, by its name, and return its source with line numbers: the two definitions nearest the file under review in full (up to 90 lines each), any others by path and line. Useful when the code under review calls or uses something defined in another file. It reads Rust, TypeScript, TSX, JavaScript, Python and Go by syntax and matches the name only, without resolving imports, so a common name can have several definitions; imports and re-exports are not definitions. Where it finds none it returns the literal matches for the name instead, and says so.".into(),
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -777,8 +777,12 @@ impl ToolRegistry {
             };
             // Asked about the canonical path, as `read_file` asks; one that
             // does not resolve is not searched either.
-            let Ok(canonical) = abs.canonicalize() else {
-                return true;
+            let canonical = match abs.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(_) => {
+                    exclusions.skip_in_definitions(abs.to_path_buf());
+                    return true;
+                }
             };
             if (exclusions.excluded)(&canonical) {
                 exclusions.skip_in_definitions(canonical);
@@ -825,7 +829,7 @@ impl ToolRegistry {
                 .map(|p| format!(" under '{p}'"))
                 .unwrap_or_default();
             let head = format!(
-                "No definition of '{name}' found by syntax in Rust, TypeScript, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), not definitions:\n"
+                "No definition of '{name}' found by syntax in Rust, TypeScript, TSX, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), not definitions:\n"
             );
             let mut grep_args = serde_json::json!({ "pattern": name });
             if let Some(p) = path_arg {
