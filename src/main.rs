@@ -1111,7 +1111,7 @@ fn deep_tools(
 #[derive(Default)]
 struct DeepListings {
     by_root: std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, Result<std::sync::Arc<str>, String>>,
+        std::collections::HashMap<std::path::PathBuf, Result<agent::ProjectListing, String>>,
     >,
 }
 
@@ -1119,18 +1119,14 @@ impl DeepListings {
     /// The listing for `tools`' root. An error (a root or directory that
     /// cannot be read) is the file's failure, remembered so every file of
     /// that root fails the same way without walking it again.
-    fn for_tools(&self, tools: &tools::ToolRegistry) -> anyhow::Result<std::sync::Arc<str>> {
+    fn for_tools(&self, tools: &tools::ToolRegistry) -> anyhow::Result<agent::ProjectListing> {
         let mut by_root = self
             .by_root
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         by_root
             .entry(tools.root().to_path_buf())
-            .or_insert_with(|| {
-                agent::project_listing_section(tools)
-                    .map(std::sync::Arc::from)
-                    .map_err(|e| format!("{e:#}"))
-            })
+            .or_insert_with(|| agent::project_listing_section(tools).map_err(|e| format!("{e:#}")))
             .clone()
             .map_err(anyhow::Error::msg)
     }

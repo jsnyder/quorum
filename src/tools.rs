@@ -119,8 +119,13 @@ pub struct ToolDefinition {
 pub struct ToolRegistry {
     root: PathBuf,
     read_scan_limit: u64,
+    summary_visit_limit: usize,
     exclusions: Option<std::sync::Arc<ModelExclusions>>,
 }
+
+/// The most files and directories [`ToolRegistry::root_listing`] visits to
+/// count a project it summarises. Past it the counts are lower bounds.
+const SUMMARY_VISIT_LIMIT: usize = 20_000;
 
 /// `grep`'s `path_glob` (#903). With no `/` it is matched against the file
 /// name, in any directory, which is what `*.ts` always did. With one it is
@@ -184,6 +189,7 @@ impl ToolRegistry {
         Self {
             root: root.to_path_buf(),
             read_scan_limit: READ_SCAN_LIMIT,
+            summary_visit_limit: SUMMARY_VISIT_LIMIT,
             exclusions: None,
         }
     }
@@ -204,6 +210,12 @@ impl ToolRegistry {
     #[cfg(test)]
     fn with_read_scan_limit(mut self, limit: u64) -> Self {
         self.read_scan_limit = limit;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_summary_visit_limit(mut self, limit: usize) -> Self {
+        self.summary_visit_limit = limit;
         self
     }
 
@@ -723,36 +735,135 @@ impl ToolRegistry {
         Ok((files, more))
     }
 
-    /// What `list_files` returns for the project root, for the `--deep`
-    /// prompt to carry before the model's first turn: the same walk, caps
-    /// and exclusions, as whole lines within `max_bytes`. `cut` says the
-    /// project has files the listing does not name.
+    /// The project root for the `--deep` prompt to carry before the
+    /// model's first turn. When everything fits (the tool's 200 files, and
+    /// `max_bytes`) it is what `list_files` returns for the root. A larger
+    /// project gets a [`ListingSummary`] instead: the first 200 paths in
+    /// name order can miss the directory under review altogether.
     pub fn root_listing(&self, max_bytes: usize) -> anyhow::Result<RootListing> {
         let (entries, more) = self.list_entries(&serde_json::json!({}), max_bytes)?;
-        let mut files = String::new();
-        let mut shown = 0usize;
-        for entry in &entries {
-            let sep = usize::from(shown > 0);
-            if files.len() + sep + entry.len() > max_bytes {
+        let files = entries.join("\n");
+        if !more && files.len() <= max_bytes {
+            return Ok(RootListing::Files(files));
+        }
+
+        let mut budget = self.summary_visit_limit;
+        let mut dirs = Vec::new();
+        let mut lines = Vec::new();
+        let (files, partial) =
+            self.count_dir(&self.root, 0, &mut budget, &mut dirs, Some(&mut lines))?;
+        // Level by level; within a level the walk's order, which is by path.
+        dirs.sort_by_key(|d| d.depth);
+        lines.extend(
+            dirs.iter()
+                .filter(|d| d.files > 0 || d.partial)
+                .map(DirCount::line),
+        );
+        let mut shown = String::new();
+        let mut whole = true;
+        for line in &lines {
+            let sep = usize::from(!shown.is_empty());
+            if shown.len() + sep + line.len() > max_bytes {
+                whole = false;
                 break;
             }
-            if shown > 0 {
-                files.push('\n');
+            if sep == 1 {
+                shown.push('\n');
             }
-            files.push_str(entry);
-            shown += 1;
+            shown.push_str(line);
         }
-        Ok(RootListing {
+        Ok(RootListing::Summary(ListingSummary {
+            lines: shown,
             files,
-            shown,
-            cut: more || shown < entries.len(),
-        })
+            counted_all: !partial,
+            whole,
+        }))
     }
 
-    /// Files under `dir`, depth first, each directory's entries in name
-    /// order: `read_dir` order is the filesystem's, and which 200 files a
-    /// capped listing names must not depend on it. At a cap the walk goes
-    /// on to the next file it would have listed, to set `more_matches`.
+    /// The files under `dir` that `list_files` would list, counted, with
+    /// one [`DirCount`] pushed for each directory below it. A directory's
+    /// own files are counted before its subdirectories are entered, and
+    /// each file and directory takes one of `budget`; when it runs out,
+    /// what is left is not counted and the result is `partial`.
+    /// `root_files` takes the paths of `dir`'s own files (the root's).
+    fn count_dir(
+        &self,
+        dir: &Path,
+        depth: usize,
+        budget: &mut usize,
+        dirs: &mut Vec<DirCount>,
+        root_files: Option<&mut Vec<String>>,
+    ) -> anyhow::Result<(usize, bool)> {
+        let (subdirs, files): (Vec<PathBuf>, Vec<PathBuf>) = Self::listed_entries(dir)?
+            .into_iter()
+            .partition(|path| path.is_dir());
+        let mut total = files.len().min(*budget);
+        *budget -= total;
+        let mut partial = total < files.len();
+        if let Some(out) = root_files {
+            out.extend(files.iter().map(|f| self.shown_path(f)));
+        }
+        for sub in subdirs {
+            let at = dirs.len();
+            dirs.push(DirCount {
+                path: self.shown_path(&sub),
+                depth: depth + 1,
+                files: 0,
+                partial: true,
+            });
+            if *budget == 0 {
+                partial = true;
+                continue;
+            }
+            *budget -= 1;
+            let (files, cut) = self.count_dir(&sub, depth + 1, budget, dirs, None)?;
+            dirs[at].files = files;
+            dirs[at].partial = cut;
+            total += files;
+            partial |= cut;
+        }
+        Ok((total, partial))
+    }
+
+    /// `path` as `list_files` prints it: from the tool root.
+    fn shown_path(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    /// What the listing walk shows of `dir`, in name order: `read_dir`
+    /// order is the filesystem's, and which 200 files a capped listing
+    /// names must not depend on it. Hidden entries, dependency and build
+    /// directories and symlinks are left out. The one place those rules
+    /// live: `list_files` and the summary's counts both walk through it.
+    fn listed_entries(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                !(name.starts_with('.')
+                    || name == "node_modules"
+                    || name == "target"
+                    || name == "__pycache__"
+                    || name == "venv")
+            })
+            .map(|entry| entry.path())
+            .filter(|path| {
+                !path
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+            })
+            .collect())
+    }
+
+    /// Files under `dir`, depth first, each directory's entries as
+    /// [`Self::listed_entries`] gives them. At a cap the walk goes on to
+    /// the next file it would have listed, to set `more_matches`.
     fn list_recursive(
         &self,
         dir: &Path,
@@ -762,28 +873,9 @@ impl ToolRegistry {
         if acc.more_matches {
             return Ok(());
         }
-        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.flatten().collect();
-        entries.sort_by_key(std::fs::DirEntry::file_name);
-        for entry in entries {
+        for path in Self::listed_entries(dir)? {
             if acc.more_matches {
                 break;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.')
-                || name == "node_modules"
-                || name == "target"
-                || name == "__pycache__"
-                || name == "venv"
-            {
-                continue;
-            }
-            if path
-                .symlink_metadata()
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                continue;
             }
             if path.is_dir() {
                 self.list_recursive(&path, glob, acc)?;
@@ -812,13 +904,50 @@ impl ToolRegistry {
     }
 }
 
-/// [`ToolRegistry::root_listing`]: the root's files, one path a line.
-pub struct RootListing {
-    pub files: String,
-    /// How many files `files` names.
-    pub shown: usize,
-    /// The walk stopped at a cap with more files to list.
-    pub cut: bool,
+/// [`ToolRegistry::root_listing`].
+pub enum RootListing {
+    /// Every file `list_files` returns for the root, one path a line.
+    Files(String),
+    /// The project is too large to list.
+    Summary(ListingSummary),
+}
+
+/// A project too large to list: the root's own files by path, then one
+/// line a directory with the number of files under it (`src/ (142 files)`),
+/// level by level, as deep as the byte cap allows.
+pub struct ListingSummary {
+    pub lines: String,
+    /// The files counted in the project.
+    pub files: usize,
+    /// False when counting stopped at the visit limit: `files` and every
+    /// count marked `+` are lower bounds, and some directories were not
+    /// entered ("not counted").
+    pub counted_all: bool,
+    /// False when the byte cap left lines out.
+    pub whole: bool,
+}
+
+/// One directory of a [`ListingSummary`].
+struct DirCount {
+    path: String,
+    depth: usize,
+    files: usize,
+    /// The visit limit stopped the count of this directory.
+    partial: bool,
+}
+
+impl DirCount {
+    fn line(&self) -> String {
+        match (self.files, self.partial) {
+            (0, true) => format!("{}/ (not counted)", self.path),
+            (n, partial) => format!(
+                "{}/ ({n}{} file{})",
+                self.path,
+                if partial { "+" } else { "" },
+                if n == 1 && !partial { "" } else { "s" }
+            ),
+        }
+    }
 }
 
 /// Whether the scan limit, not the end of the file, stopped the reader: the
@@ -1131,6 +1260,38 @@ mod tests {
         assert_eq!(listed, "alpha.rs\nlib/z.rs\nsrc/a.rs\nsrc/b.rs\nzeta.rs");
     }
 
+    /// The files of a full listing; panics on a summary.
+    fn full(listing: RootListing) -> String {
+        match listing {
+            RootListing::Files(files) => files,
+            RootListing::Summary(s) => panic!("a summary, not the files: {}", s.lines),
+        }
+    }
+
+    /// The summary; panics on a full listing.
+    fn summary(listing: RootListing) -> ListingSummary {
+        match listing {
+            RootListing::Summary(s) => s,
+            RootListing::Files(files) => panic!("the files, not a summary: {files}"),
+        }
+    }
+
+    /// `top.txt`, 150 files in `a/`, one in `b/` and 60 in `b/x/`: 212.
+    fn wide_project() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b/x")).unwrap();
+        std::fs::write(dir.path().join("top.txt"), "").unwrap();
+        std::fs::write(dir.path().join("b/one.txt"), "").unwrap();
+        for i in 0..150 {
+            std::fs::write(dir.path().join(format!("a/f{i:03}.txt")), "").unwrap();
+        }
+        for i in 0..60 {
+            std::fs::write(dir.path().join(format!("b/x/f{i:03}.txt")), "").unwrap();
+        }
+        dir
+    }
+
     #[test]
     fn the_root_listing_is_what_list_files_returns_for_the_root() {
         let dir = setup_repo();
@@ -1141,44 +1302,129 @@ mod tests {
         let tool = reg
             .execute("list_files", &serde_json::json!({}), usize::MAX)
             .unwrap();
-        let listing = reg.root_listing(8_000).unwrap();
-        assert_eq!(listing.files, tool);
-        assert_eq!(listing.shown, tool.lines().count());
-        assert!(!listing.cut);
-        assert!(!listing.files.contains("node_modules") && !listing.files.contains(".hidden"));
+        let files = full(reg.root_listing(8_000).unwrap());
+        assert_eq!(files, tool);
+        assert!(!files.contains("node_modules") && !files.contains(".hidden"));
     }
 
     #[test]
-    fn the_root_listing_says_it_was_cut_only_when_files_are_left_out() {
-        // Exactly the file cap: everything is listed, nothing is cut.
+    fn a_project_at_the_file_cap_is_listed_and_one_over_it_is_summarised() {
         let at_cap = project_of(200);
-        let listing = ToolRegistry::new(at_cap.path())
-            .root_listing(100_000)
-            .unwrap();
-        assert_eq!((listing.shown, listing.cut), (200, false));
+        let files = full(
+            ToolRegistry::new(at_cap.path())
+                .root_listing(100_000)
+                .unwrap(),
+        );
+        assert_eq!(files.lines().count(), 200);
+        assert!(files.starts_with("f000.txt\n") && files.ends_with("\nf199.txt"));
 
         let over = project_of(201);
-        let listing = ToolRegistry::new(over.path())
-            .root_listing(100_000)
-            .unwrap();
-        assert_eq!((listing.shown, listing.cut), (200, true));
-        // The first 200 by name, whatever order the directory gives them in.
-        assert!(listing.files.starts_with("f000.txt\nf001.txt\n"));
-        assert!(listing.files.ends_with("\nf199.txt"));
+        let s = summary(
+            ToolRegistry::new(over.path())
+                .root_listing(100_000)
+                .unwrap(),
+        );
+        // Every top-level file, and no directories to count.
+        assert_eq!(s.lines.lines().count(), 201);
+        assert_eq!((s.files, s.counted_all, s.whole), (201, true, true));
     }
 
     #[test]
-    fn the_root_listing_keeps_whole_lines_within_its_byte_cap() {
-        let dir = project_of(10);
-        // "f000.txt" is 8 bytes; three lines and two newlines are 26.
-        for (cap, shown) in [(26, 3), (25, 2), (34, 3), (7, 0)] {
-            let listing = ToolRegistry::new(dir.path()).root_listing(cap).unwrap();
-            assert_eq!(listing.shown, shown, "cap {cap}");
-            assert!(listing.cut, "cap {cap}");
-            assert!(listing.files.len() <= cap, "cap {cap}");
-            assert_eq!(listing.files.lines().count(), shown, "cap {cap}");
-            assert!(listing.files.lines().all(|l| l.len() == 8), "cap {cap}");
+    fn a_listing_over_the_byte_cap_is_summarised_too() {
+        let dir = wide_project();
+        std::fs::remove_dir_all(dir.path().join("b")).unwrap();
+        // 151 files: under the file cap, but not in 500 bytes.
+        let s = summary(ToolRegistry::new(dir.path()).root_listing(500).unwrap());
+        assert_eq!(s.lines, "top.txt\na/ (150 files)");
+    }
+
+    #[test]
+    fn a_summary_is_top_level_files_then_directories_level_by_level() {
+        let dir = wide_project();
+        // A deeper directory under the first one: breadth first puts it
+        // after every directory of the level above.
+        std::fs::create_dir_all(dir.path().join("a/deep")).unwrap();
+        std::fs::write(dir.path().join("a/deep/only.txt"), "").unwrap();
+        // An empty directory has nothing to show.
+        std::fs::create_dir_all(dir.path().join("empty")).unwrap();
+        let s = summary(ToolRegistry::new(dir.path()).root_listing(8_000).unwrap());
+        assert_eq!(
+            s.lines,
+            "top.txt\na/ (151 files)\nb/ (61 files)\na/deep/ (1 file)\nb/x/ (60 files)"
+        );
+        assert_eq!((s.files, s.counted_all, s.whole), (213, true, true));
+    }
+
+    #[test]
+    fn a_summary_goes_as_deep_as_its_byte_cap_and_keeps_whole_lines() {
+        let dir = wide_project();
+        // "top.txt\na/ (150 files)\nb/ (61 files)" is 36 bytes.
+        for (cap, lines) in [(36, 3), (35, 2), (50, 3), (7, 1), (6, 0)] {
+            let s = summary(ToolRegistry::new(dir.path()).root_listing(cap).unwrap());
+            assert_eq!(s.lines.lines().count(), lines, "cap {cap}: {}", s.lines);
+            assert!(s.lines.len() <= cap, "cap {cap}");
+            assert!(!s.whole, "cap {cap}");
+            assert_eq!(s.files, 212, "cap {cap}");
         }
+        let s = summary(ToolRegistry::new(dir.path()).root_listing(54).unwrap());
+        assert!(
+            s.whole && s.lines.ends_with("\nb/x/ (60 files)"),
+            "{}",
+            s.lines
+        );
+    }
+
+    #[test]
+    fn a_summary_counts_what_list_files_would_list() {
+        let dir = wide_project();
+        for skipped in [
+            "node_modules/p",
+            "target/debug",
+            ".git/objects",
+            "a/__pycache__",
+            "venv",
+        ] {
+            std::fs::create_dir_all(dir.path().join(skipped)).unwrap();
+            std::fs::write(dir.path().join(skipped).join("x.txt"), "").unwrap();
+        }
+        std::fs::write(dir.path().join("a/.hidden"), "").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("linked")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("top.txt"), dir.path().join("b/link.txt"))
+                .unwrap();
+        }
+        let reg = ToolRegistry::new(dir.path());
+        let s = summary(reg.root_listing(8_000).unwrap());
+        assert_eq!(
+            s.lines,
+            "top.txt\na/ (150 files)\nb/ (61 files)\nb/x/ (60 files)"
+        );
+        // Each count is the number of lines list_files prints for the directory.
+        let listed = |path: &str| {
+            ToolRegistry::new(dir.path())
+                .execute("list_files", &serde_json::json!({"path": path}), usize::MAX)
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!((listed("a"), listed("b"), listed("b/x")), (150, 61, 60));
+    }
+
+    #[test]
+    fn a_summary_stops_counting_at_its_visit_limit_and_says_so() {
+        let dir = wide_project();
+        // top.txt, a/ and 98 of its files are the 100 entries visited.
+        let reg = ToolRegistry::new(dir.path()).with_summary_visit_limit(100);
+        let s = summary(reg.root_listing(8_000).unwrap());
+        assert_eq!(s.lines, "top.txt\na/ (98+ files)\nb/ (not counted)");
+        assert_eq!((s.files, s.counted_all), (99, false));
+
+        // A limit the walk does not reach changes nothing.
+        let reg = ToolRegistry::new(dir.path()).with_summary_visit_limit(215);
+        let s = summary(reg.root_listing(8_000).unwrap());
+        assert_eq!((s.files, s.counted_all), (212, true));
+        assert!(!s.lines.contains('+'), "{}", s.lines);
     }
 
     #[test]
@@ -1186,6 +1432,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let reg = ToolRegistry::new(&dir.path().join("missing"));
         assert!(reg.root_listing(8_000).is_err());
+    }
+
+    /// The summary walk fails on a directory it cannot read, as the
+    /// listing walk does: a count that left one out would be wrong.
+    #[cfg(unix)]
+    #[test]
+    fn a_summary_fails_on_a_directory_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = wide_project();
+        let locked = dir.path().join("zz_locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable_anyway = std::fs::read_dir(&locked).is_ok();
+        let result = ToolRegistry::new(dir.path()).root_listing(8_000);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable_anyway {
+            assert!(result.is_err());
+        }
     }
 
     #[test]

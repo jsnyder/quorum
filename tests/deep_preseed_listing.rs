@@ -95,6 +95,52 @@ fn files_of_a_run_share_a_prefix_that_carries_the_project_listing() {
     }
 }
 
+/// A project too large to list (over the tool's 200 files) gets a summary
+/// of its directories, still shared byte for byte, and the first step
+/// sends the model to `list_files` instead of away from it. Listing the
+/// first 200 paths in name order showed quorum's own `.github`, `benches`,
+/// `docs` and `eval`, and never `src`.
+#[test]
+fn a_large_project_gets_a_shared_summary_and_is_sent_to_list_files() {
+    let repo = project();
+    std::fs::create_dir_all(repo.path().join("docs/guide")).unwrap();
+    for i in 0..199 {
+        std::fs::write(repo.path().join(format!("docs/d{i:03}.md")), "").unwrap();
+    }
+    std::fs::write(repo.path().join("docs/guide/intro.md"), "").unwrap();
+
+    for extra in [&["--parallel", "1"][..], &["--parallel", "2"][..]] {
+        let (out, sent) = review(repo.path(), extra);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{extra:?}: {stderr}");
+
+        let a = first_system_message(&sent, "src/a.rs");
+        let b = first_system_message(&sent, "src/b.rs");
+        let prefix = |system: &str| system[..system.find(FILE_PROMPT_START).unwrap()].to_string();
+        assert_eq!(prefix(&a).as_bytes(), prefix(&b).as_bytes(), "{extra:?}");
+        assert!(
+            prefix(&a).contains(
+                "<file_listing>\nCargo.toml\ndocs/ (200 files)\nsrc/ (3 files)\ndocs/guide/ (1 file)\nsrc/util/ (1 file)\n</file_listing>"
+            ),
+            "{extra:?}: {a}"
+        );
+        assert!(
+            prefix(&a).contains("## Project files (summary)"),
+            "{extra:?}: {a}"
+        );
+        for system in [&a, &b] {
+            assert!(
+                !system.contains("do not call list_files"),
+                "{extra:?}: {system}"
+            );
+            assert!(
+                system.contains("call list_files with a path for the directories relevant"),
+                "{extra:?}: {system}"
+            );
+        }
+    }
+}
+
 /// `--deep-single-pass` gets the listing too: it changes how the loop
 /// ends, not how it starts.
 #[test]
