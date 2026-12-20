@@ -1,0 +1,242 @@
+index	verdict	reason
+0	drop	in-file rate-limiter logic; test repair
+1	drop	tests-only fix
+2	drop	banned deepcopy; safe_deep_copy convention is visible in the same file
+3	drop	large redesign, does not localise a defect
+4	drop	local deadlock, same file
+5	drop	query-plan perf regression
+6	drop	unrelated CI check change
+7	drop	unrelated CI check change
+8	drop	_is_logs_stream_like is in the changed file
+9	drop	injection visible in the changed function
+10	drop	signature change breaks only out-of-tree subclasses; no in-repo override
+11	drop	second pass: borderline: in-place mutation of a caller's argument is a visible smell
+12	drop	in-file string trimming
+13	drop	benchmark
+14	drop	type-inference semantics in the diff
+15	drop	stabilisation, not a defect
+16	drop	compile error in the same file (merge skew)
+17	drop	docs
+18	drop	pre-existing bug in unchanged helper merely exposed; unsure
+19	drop	planned removal of workaround
+20	drop	feature
+21	drop	feature
+22	drop	typo
+23	drop	in-file follow-up
+24	drop	perf
+25	drop	in-diff inference change
+26	drop	in-file off-by-one / radix
+27	drop	feature gap
+28	drop	TODO follow-up
+29	drop	in-file match-arm ordering
+30	drop	feature extension
+31	drop	docs
+32	drop	docs
+33	drop	perf rewrite
+34	drop	refactor
+35	drop	refactor
+36	drop	refactor
+37	drop	docs
+38	drop	behaviour change inside the changed file
+39	drop	OS ioctl semantics, no in-repo code to read
+40	drop	script fix
+41	drop	heuristic design change in-file
+42	drop	wire-protocol errors in the new file itself
+43	drop	dropped option visible in the changed function
+44	drop	blame phrase is about a test, not a defect
+45	drop	stale imports still resolve through the ESM wrapper; not a defect
+46	drop	check and transfer list in the same changed file
+47	drop	timeout tuning
+48	drop	Windows TTY rewrite, no localised defect
+49	keep	keep (medium): symbols absent from ext/napi exports
+50	drop	template and script both in the diff
+51	drop	second pass: anchor is a Go template, outside the languages the runner reviews
+52	drop	in-file index bug
+53	drop	GetLineTypeMarker is in the changed file
+54	drop	library semantics (perfect-debounce), no in-repo code
+55	keep	keep (high): FindRunnerOptions.ToConds empty IDs
+56	drop	in-file list
+57	drop	in-file trimming bug
+58	drop	unsure: stale onChange closure after class-to-function conversion; fix message is thin ('fixes for failing tests') and the needed code is third-party editors holding the mount-time callback
+59	drop	defect and fix inside the changed file (effect-event seeding)
+60	drop	contract is go-github's GetRuleset includesParents flag: outside the repository
+61	keep	caller-not-updated: ngalert/api/util.go withReq passes a context-less request
+62	drop	false match: fix commit is an unrelated feature; '#123251' reference is not this PR's defect
+63	drop	planned follow-up implementing a test suite, not a defect
+64	drop	Unmarshal/Marshal nil mismatch lives in the one changed file
+65	drop	planned follow-up using a new feature toggle
+66	drop	unsure: depends on Monaco/dnd blur behaviour, not on a named piece of repository code
+67	drop	docs/navigation update, not a defect
+68	keep	callee-contract: processAndEmitChunk emits stashed parts it does not return
+69	keep	sibling-invariant: createInngestAgent keeps its own until-idle registry and has no override
+70	drop	feature (opt-in), not a defect in the intro
+71	drop	unsure: one-condition change inside the changed file; needs deep step-guard semantics, no single out-of-diff symbol
+72	drop	build tooling; alias/visited interaction not localisable to one out-of-diff symbol
+73	drop	unsure: an uncovered engine (Inngest takes no claim) rather than a regression of the intro; fix is broad
+74	drop	fix commit has no description; defect cannot be established
+75	drop	second pass: real but cosmetic; dropped to keep the set clean
+76	keep	caller-not-updated: polledPullRequestEvent in routes.ts sets no pull_request.user
+77	keep	callee-contract: ToolCallFilter reads the marker the new strip deletes
+78	drop	second pass: also needs knowledge of the Inngest SDK (no nested step.run), not only repository code
+79	drop	feature PR, no localised defect
+80	drop	unsure: visual contrast regression, cannot verify from code
+81	drop	gap present since the tool was introduced, inside the changed file
+82	drop	false match: referenced PR is an unrelated memory change
+83	keep	caller-not-updated: AgentPlaygroundTestChat mounts the composer without ThreadInputProvider
+84	drop	defect and fix inside the changed file
+85	drop	intro only exposed a latent partial-write bug elsewhere; not localised in the intro diff
+86	keep	callee-contract: MastraModelOutput.fullStream is a getter (output.ts)
+87	drop	$not handling and the guard are in the same changed file
+88	drop	planned follow-up feature
+89	drop	rename refactor
+90	keep	callee-contract: agent.ts treats options.instructions as a full override
+91	drop	second pass: part of the mechanism was taken from the fix message, not traced in code
+92	drop	product default preference, not a defect
+93	drop	detached method visible in the changed file, and the WorkOS provider is in the same diff
+94	drop	stacked follow-up migration
+95	drop	stacked follow-up feature
+96	drop	consolidation refactor
+97	drop	planned follow-up feature
+98	drop	visible in the changed file: its own comment says Workflow is thenable
+99	drop	unsure: defect is that nothing imports the new module (an absence), plus bundler sideEffects; no single named symbol
+100	drop	fix addresses a different PR's refactor (#14453); #14745 only skipped tests
+101	drop	defect and fix inside the changed file
+102	drop	test configuration
+103	drop	intro is test-only
+104	drop	build type error against an external SDK type
+105	drop	formatting
+106	keep	caller-not-updated: llm-mapping-step bails on any thrown tool error except ToolNotFoundError
+107	drop	merge skew: the regexp_replace(snapshot, ...) query is not in stores/pg at the intro commit
+108	drop	defect and fix inside the changed file
+109	drop	feature extension, not a defect
+110	drop	feature extension, not a defect
+111	drop	perf refactor of existing count
+112	drop	feature removal
+113	drop	encapsulation refactor
+114	drop	planned migration onto new path
+115	drop	planned compatibility layer
+116	drop	crate extraction, no defect
+117	drop	second pass: needs is a bundled JSON data file and the effect is launch copy
+118	drop	gap in unchanged normalize.rs; not localised in intro diff (unsure)
+119	drop	copy/state follow-up spread over many files; not one localised defect
+120	drop	stacked PR 2 of 3
+121	drop	prompt wording/design change; orchestrator skills predate intro (unsure)
+122	drop	stacked PR
+123	drop	perf (duplicate read), same file
+124	drop	CI config revert
+125	drop	tests-only, merge skew
+126	keep	app/list/updated snapshots lose is_accessible in the TUI
+127	drop	terminal-specific rendering; fix adds a workaround, not localised
+128	drop	stacked migration PR
+129	drop	policy softening in same file; design call
+130	drop	defect (file_redirect/variable_assignment allowed) is visible in bash.rs inside the intro diff
+131	drop	perf regression; 32-file diff and callee state_db.rs is in the diff
+132	drop	test hardening
+133	drop	tests-only, merge skew
+134	drop	clippy lint
+135	drop	tests-only
+136	drop	stacked follow-up
+137	drop	test Bazel hermeticity
+138	drop	planned follow-up
+139	drop	visible in changed file: Location.Valid() is checked three lines above the new unguarded calls
+140	drop	unsure: at intro commit the sign-in page reloads mocked metadata, leak may only exist after later IndexedDB change
+141	drop	merge skew between two PRs; build break
+142	drop	second pass: multi-hop React re-render chain; one named symbol does not reveal it
+143	drop	unsure: needs knowledge of inbox thread grants across subsystems, not one named symbol; worked around elsewhere
+144	drop	feature extension
+145	drop	spec cast cleanup
+146	drop	stacked part 2 of 3
+147	drop	feature follow-up
+148	drop	feature follow-up
+149	drop	spelling check visible in changed file
+150	drop	feature follow-up
+151	drop	second pass: borderline: incomplete feature wiring rather than a regression
+152	drop	CSS cascade redesign
+153	drop	unsure: wrongness depends on workflow data shape, not on a named piece of code; logic is local to new file
+154	drop	predicate default local to changed file; policy call
+155	drop	deliberate removal later revisited, not a defect
+156	drop	flag removal follow-up
+157	drop	merge skew build break
+158	drop	fix does not blame intro for this bug
+159	drop	app upgrades
+160	drop	feature
+161	drop	feature gap after removal; fix in unrelated service, not localised
+162	drop	UX gap/design; not localised in intro diff
+163	drop	follow-up feature
+164	keep	defineSettingsFrontComponent files are not unwrapped by the front-component build
+165	keep	Trigger rename in the side panel still uses the now-denied generic mutation
+166	keep	Instance command registered under an already-released version
+167	drop	second pass: same pattern as 166 (version registration); one instance kept
+168	drop	design change (Redis vs PG)
+169	keep	Select with no options and no empty option renders nothing
+170	drop	CSS layout, same file
+171	drop	feature follow-up, not a defect
+172	drop	in-file idempotency logic
+173	drop	data drift in production DBs, not code elsewhere
+174	keep	callee in unchanged sync-status service only resets stage
+175	drop	unsure: concurrency in experiment; fix outside diff, no clear anchor
+176	drop	second pass: needs stale-closure reasoning across files; not sure one symbol reveals it
+177	drop	unrelated crash fix; regressed backoff is visible in diff
+178	drop	E2E test id; needs would be a test
+179	drop	in-file state logic
+180	drop	feature extension
+181	drop	planned refactor of a temporary workaround
+182	drop	unsure: broken code in unchanged hook, timing-dependent, no clear changed-line anchor (27-file diff)
+183	drop	feature completion
+184	keep	swapped helper treats missing permission entry as deny
+185	drop	design decoupling, no concrete defect
+186	keep	removed applyOrderToBuilder was adding relation JOINs
+187	drop	third-party TypeORM DISTINCT behaviour, not repo code
+188	drop	visibility restore after another PR
+189	drop	not a regression pair
+190	drop	std Path::with_file_name behaviour, in changed file
+191	drop	unsure: removed settings observation is in the diff itself
+192	drop	race within changed files
+193	drop	visual styling; no clear contract
+194	drop	in-file (markdown.rs) alignment lost
+195	drop	wrong intro; in-file
+196	drop	refactor
+197	drop	stack size of inline buffer; in-file/platform
+198	drop	in-file; cause is another PR
+199	drop	feature
+200	drop	feature
+201	drop	dependency upgrade removing workaround
+202	drop	external crate feature interaction
+203	drop	in-file geometry logic
+204	drop	unsure: stale chunk id across await, both files in diff
+205	drop	OS file-event behaviour
+206	drop	in-file layout logic
+207	drop	compositor behaviour
+208	drop	UI layout
+209	drop	in-file closure logic
+210	drop	in-file
+211	drop	perf
+212	keep	is_movable gates HTCAPTION in gpui_windows
+213	drop	OS posix_spawnp behaviour
+214	drop	perf
+215	drop	schema design gap
+216	drop	tests only
+217	drop	in-file multi-window logic
+218	drop	in-file rewrite of checkout logic
+219	drop	both delegate and picker are in the diff; index panic visible there
+220	drop	feature
+221	drop	feature/format change
+222	drop	unsure: flag lifecycle mostly in changed file
+223	drop	test flake
+224	keep	can_save without reload; Item::reload default is unimplemented!
+225	drop	AppKit behaviour
+226	drop	AppKit cursor behaviour; in-file
+227	drop	merge-conflict revert
+228	keep	surrounding_markers nearest-match fallback in object.rs
+229	drop	unsure: fix is a restructure; no single localised defect
+230	drop	second pass: borderline: swallowed read error is visible in the changed file
+231	drop	list measurement, pre-existing made visible
+232	drop	build fix for other arch, in-file
+233	drop	feature
+234	drop	GPU limits, platform
+235	drop	model behaviour
+236	drop	unsure: branch_diff refresh relied on side effect; mechanism not readable from one symbol
+237	drop	in-file duplicated path
+238	drop	sysinfo library behaviour
+239	drop	in-file byte offsets
+240	drop	in-file ordering

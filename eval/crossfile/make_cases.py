@@ -14,7 +14,7 @@ DEFECT = ("path", "start_line", "line", "url", "title", "bug", "shape", "needs",
           "anchored_at_cause", "source", "language", "confidence")
 
 
-def main():
+def build():
     cases = {}
     for n, l in enumerate((HERE / "kept.jsonl").read_text().splitlines(), 1):
         d = json.loads(l)
@@ -27,7 +27,11 @@ def main():
                                  "pr": d["pr"], "commit": d["commit"], "base": d["base"], "defects": []})
         assert c["base"] == d["base"], n
         c["defects"].append({f: d[f] for f in DEFECT})
-    cs = list(cases.values())
+    return list(cases.values())
+
+
+def main():
+    cs = build()
     (HERE / "cases.json").write_text(json.dumps(cs, indent=1) + "\n")
     print(len(cs), "cases,", sum(len(c["defects"]) for c in cs), "defects")
 
