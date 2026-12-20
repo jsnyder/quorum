@@ -134,6 +134,15 @@ pub struct ToolRegistry {
 /// count a project it summarises. Past it the counts are lower bounds.
 const SUMMARY_VISIT_LIMIT: usize = 20_000;
 
+/// How many directory levels below the root a [`ListingSummary`] lists.
+/// The summary is in every `--deep` request of a run, and what the model
+/// needs from it is where to point `list_files`: the top two levels say
+/// that. Uncapped, this repository's went six levels down to
+/// `tests/fixtures/context/repos/mini-rust/docs/adr/`, noise in every
+/// request. Deeper directories are still walked: their files are in their
+/// parents' counts.
+const SUMMARY_MAX_DEPTH: usize = 2;
+
 /// `grep`'s `path_glob` (#903). With no `/` it is matched against the file
 /// name, in any directory, which is what `*.ts` always did. With one it is
 /// matched against the path from the tool root, and from each name of the
@@ -774,6 +783,7 @@ impl ToolRegistry {
         dirs.sort_by_key(|d| d.depth);
         lines.extend(
             dirs.iter()
+                .filter(|d| d.depth <= SUMMARY_MAX_DEPTH)
                 .filter(|d| d.files > 0 || d.partial)
                 .map(DirCount::line),
         );
@@ -955,7 +965,7 @@ pub enum RootListing {
 
 /// A project too large to list: the root's own files by path, then one
 /// line a directory with the number of files under it (`src/ (142 files)`),
-/// level by level, as deep as the byte cap allows.
+/// level by level, for [`SUMMARY_MAX_DEPTH`] levels within the byte cap.
 pub struct ListingSummary {
     pub lines: String,
     /// The files counted in the project.
@@ -1392,6 +1402,10 @@ mod tests {
         std::fs::write(dir.path().join("a/deep/only.txt"), "").unwrap();
         // An empty directory has nothing to show.
         std::fs::create_dir_all(dir.path().join("empty")).unwrap();
+        // A third level, in the first directory: were the order depth
+        // first, or the depth uncapped, it would come before `b/`.
+        std::fs::create_dir_all(dir.path().join("a/deep/er")).unwrap();
+        std::fs::write(dir.path().join("a/deep/er/x.txt"), "").unwrap();
         let s = summary(
             ToolRegistry::new(dir.path())
                 .root_listing(8_000, &str::len)
@@ -1399,9 +1413,33 @@ mod tests {
         );
         assert_eq!(
             s.lines,
-            "top.txt\na/ (151 files)\nb/ (61 files)\na/deep/ (1 file)\nb/x/ (60 files)"
+            "top.txt\na/ (152 files)\nb/ (61 files)\na/deep/ (2 files)\nb/x/ (60 files)"
         );
-        assert_eq!((s.files, s.counted_all, s.whole), (213, true, true));
+        assert_eq!((s.files, s.counted_all, s.whole), (214, true, true));
+    }
+
+    /// Two levels of directories are listed. A deeper one is not, with room
+    /// to spare, and its files are in the counts of the directories above.
+    #[test]
+    fn a_directory_below_the_second_level_is_counted_in_its_parents_and_not_listed() {
+        let dir = wide_project();
+        std::fs::create_dir_all(dir.path().join("b/x/y/z")).unwrap();
+        for i in 0..7 {
+            std::fs::write(dir.path().join(format!("b/x/y/f{i}.txt")), "").unwrap();
+        }
+        std::fs::write(dir.path().join("b/x/y/z/deepest.txt"), "").unwrap();
+        let s = summary(
+            ToolRegistry::new(dir.path())
+                .root_listing(100_000, &str::len)
+                .unwrap(),
+        );
+        // 60 in b/x itself, 7 in b/x/y and 1 in b/x/y/z.
+        assert_eq!(
+            s.lines,
+            "top.txt\na/ (150 files)\nb/ (69 files)\nb/x/ (68 files)"
+        );
+        assert_eq!((s.files, s.whole), (220, true));
+        assert_eq!(SUMMARY_MAX_DEPTH, 2);
     }
 
     #[test]

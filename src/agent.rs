@@ -139,7 +139,8 @@ pub fn project_listing_section(tools: &ToolRegistry) -> anyhow::Result<ProjectLi
             let mut note = format!(
                 "The project under review has {}{plus} files, too many to list here, so this is a summary: \
                  every file at the project root, then one line a directory with the number of files under it \
-                 (its subdirectories included), level by level.",
+                 (its subdirectories included), for the directories at the root and one level below; \
+                 deeper directories are counted in their parents and not listed.",
                 s.files
             );
             if !s.whole {
@@ -4681,6 +4682,10 @@ mod tests {
         assert!(label.starts_with("## Project files (summary)\n"), "{label}");
         assert!(label.contains("has 212 files"), "{label}");
         assert!(label.contains("this is a summary"), "{label}");
+        assert!(
+            label.contains("deeper directories are counted in their parents and not listed"),
+            "{label}"
+        );
         assert!(
             label.contains("list_files with a path shows a directory's files"),
             "{label}"
