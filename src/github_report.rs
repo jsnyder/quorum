@@ -759,8 +759,9 @@ pub fn render_review_body(
             } else {
                 OUTSIDE_SECTION_OVERHEAD
             };
-        write_body_findings(&mut out, held, version, reserve);
-        writeln!(out, "</details>\n").unwrap();
+        const CLOSE: &str = "</details>\n";
+        write_body_findings(&mut out, held, version, reserve + CLOSE.len() + 1);
+        writeln!(out, "{CLOSE}").unwrap();
     }
 
     if !body_findings.is_empty() {
@@ -1841,75 +1842,65 @@ pub async fn post_review(
         "{}/repos/{}/{}/pulls/{}/reviews",
         base, req.owner, req.repo, req.pr_number
     );
-    let refused = |status: u16, message: String| GitHubReportError::Api { status, message };
-
     // #916: one retry, and only where it cannot post the review twice. A
     // rate-limit answer created nothing; a request that failed in transit
     // is retried only after `create_review` found no review with this
     // run's marker on the PR.
-    let first = create_review(client, req, &url, &create_req, &marker).await?;
-    let review_id = match first {
+    let review_id = match create_review(client, req, &url, &create_req, &marker).await? {
         Attempt::Created(id) => id,
         Attempt::Refused {
             status,
             message,
             rate_limit_wait: None,
-        } => return Err(refused(status, message)),
-        first => {
-            let rate_limited = match &first {
+        } => return Err(GitHubReportError::Api { status, message }),
+        Attempt::NotCreated(e) => {
+            eprintln!(
+                "\nThe review post failed in transit ({e}); no review from this run is on the PR, so retrying once."
+            );
+            create_review(client, req, &url, &create_req, &marker)
+                .await?
+                .created()?
+        }
+        Attempt::Refused {
+            status,
+            rate_limit_wait: Some(wait),
+            ..
+        } => {
+            eprintln!(
+                "\nGitHub rate-limited the review post ({status}); waiting {}s, then retrying once.",
+                wait.as_secs()
+            );
+            tokio::time::sleep(wait).await;
+            match create_review(client, req, &url, &create_req, &marker).await? {
+                // Rate-limited again, with inline comments to drop: they
+                // are what GitHub is refusing (107 of them on
+                // home_assistant PR 218), so the review goes up without
+                // them rather than not at all. Any other refusal, or one
+                // with nothing to drop, is the error it always was.
                 Attempt::Refused {
                     status,
                     rate_limit_wait: Some(wait),
                     ..
-                } => {
-                    eprintln!(
-                        "\nGitHub rate-limited the review post ({status}); waiting {}s, then retrying once.",
-                        wait.as_secs()
-                    );
-                    tokio::time::sleep(*wait).await;
-                    true
-                }
-                Attempt::NotCreated(e) => {
-                    eprintln!(
-                        "\nThe review post failed in transit ({e}); no review from this run is on the PR, so retrying once."
-                    );
-                    false
-                }
-                _ => false,
-            };
-            match create_review(client, req, &url, &create_req, &marker).await? {
-                Attempt::Created(id) => id,
-                Attempt::NotCreated(e) => return Err(GitHubReportError::Http(e)),
-                // Without inline comments there is nothing left to drop.
-                Attempt::Refused {
-                    status, message, ..
-                } if !rate_limited || create_req.comments.is_empty() => {
-                    return Err(refused(status, message));
-                }
-                Attempt::Refused { status, .. } => {
-                    // The inline comments are what GitHub is refusing (107
-                    // of them on home_assistant PR 218), so the review goes
-                    // up without them rather than not at all. Highest
-                    // severity first, as the cap ranks them.
+                } if !create_req.comments.is_empty() => {
+                    // Highest severity first, as the cap ranks them.
                     let all = rank_by_severity(&to_post);
                     eprintln!(
-                        "GitHub refused the retry ({status}); posting the review without inline comments: all {} finding{} are listed in the review body.",
+                        "GitHub refused the retry ({status}); waiting {}s, then posting the review without inline comments: all {} finding{} are listed in the review body.",
+                        wait.as_secs(),
                         all.len(),
                         if all.len() == 1 { "" } else { "s" }
                     );
+                    tokio::time::sleep(wait).await;
                     not_inline = Some(NotInline {
                         findings: as_review_findings(&all),
                         reason: NotInlineReason::RateLimited,
                     });
                     create_req = build(&[], not_inline.clone());
-                    match create_review(client, req, &url, &create_req, &marker).await? {
-                        Attempt::Created(id) => id,
-                        Attempt::NotCreated(e) => return Err(GitHubReportError::Http(e)),
-                        Attempt::Refused {
-                            status, message, ..
-                        } => return Err(refused(status, message)),
-                    }
+                    create_review(client, req, &url, &create_req, &marker)
+                        .await?
+                        .created()?
                 }
+                second => second.created()?,
             }
         }
     };
@@ -2009,6 +2000,20 @@ enum Attempt {
     /// The request failed in transit, and the PR has no review with this
     /// run's marker: safe to send again.
     NotCreated(reqwest::Error),
+}
+
+impl Attempt {
+    /// The review's id, or the error this attempt is when nothing more is
+    /// to be tried.
+    fn created(self) -> Result<u64, GitHubReportError> {
+        match self {
+            Self::Created(id) => Ok(id),
+            Self::Refused {
+                status, message, ..
+            } => Err(GitHubReportError::Api { status, message }),
+            Self::NotCreated(e) => Err(GitHubReportError::Http(e)),
+        }
+    }
 }
 
 /// Send one create-review request. A request that fails in transit (a

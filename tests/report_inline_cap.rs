@@ -487,7 +487,7 @@ fn a_post_refused_twice_goes_up_without_inline_comments() {
     }
     assert!(body.contains("| 0 inline, 7 in summary"), "{body}");
     assert!(
-        err.contains("GitHub refused the retry (403); posting the review without inline comments: all 7 findings are listed in the review body."),
+        err.contains("GitHub refused the retry (403); waiting 0s, then posting the review without inline comments: all 7 findings are listed in the review body."),
         "{err}"
     );
     assert!(err.contains("done (0 inline, 7 in summary"), "{err}");
@@ -675,4 +675,86 @@ fn a_post_lost_in_transit_is_not_retried_when_its_outcome_cannot_be_checked() {
         "{err}"
     );
     assert!(err.contains("a retry could post the review twice"), "{err}");
+}
+
+/// The body-only fallback through `review --github-pr`: the run keeps the
+/// review's own exit code (1 here, for a medium finding), not 3 and not 0.
+#[test]
+fn review_github_pr_keeps_the_reviews_exit_code_after_the_body_only_fallback() {
+    let fx = fixture();
+    let src = "use std::time::SystemTime;\nfn main() {\n    let t = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();\n    println!(\"{:?}\", t);\n}\n";
+    std::fs::write(fx.work.path().join("lib.rs"), src).unwrap();
+    let added: String = src.lines().map(|l| format!("+{l}\n")).collect();
+    std::fs::write(
+        fx.work.path().join("pr.diff"),
+        format!("--- /dev/null\n+++ b/lib.rs\n@@ -0,0 +1,5 @@\n{added}"),
+    )
+    .unwrap();
+    fx.rt.block_on(async {
+        mount_reads(&fx.server, serde_json::json!([])).await;
+        Mock::given(method("POST"))
+            .and(path(REVIEWS))
+            .and(has_inline_comments)
+            .respond_with(rate_limited())
+            .with_priority(1)
+            .mount(&fx.server)
+            .await;
+        mount_post_ok(&fx.server).await;
+    });
+    let review = |extra: &[&str]| {
+        let out = quorum_at(fx.home.path(), &fx.server.uri())
+            .current_dir(fx.work.path())
+            .args(["review", "lib.rs", "--diff-file", "pr.diff"])
+            .args(extra)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (alone, err) = review(&[]);
+    assert_eq!(alone, Some(1), "the review alone: {err}");
+    let (posted, err) = review(&["--github-pr", "7", "--github-repo", "acme/widget"]);
+    assert_eq!(posted, Some(1), "{err}");
+    let posts = fx.rt.block_on(posts(&fx.server));
+    assert_eq!(posts.len(), 3, "{err}");
+    assert!(posts[2]["comments"].as_array().unwrap().is_empty());
+    assert!(
+        err.contains("posting the review without inline comments"),
+        "{err}"
+    );
+}
+
+/// Rate-limited, then refused for another reason (the head moved during
+/// the wait, say): that is not the inline comments' doing, so the review is
+/// not downgraded to body-only. Exit 3 with GitHub's reason.
+#[test]
+fn a_retry_refused_for_another_reason_is_exit_3_not_a_body_only_review() {
+    let fx = fixture();
+    fx.rt.block_on(async {
+        mount_reads(&fx.server, serde_json::json!([])).await;
+        Mock::given(method("POST"))
+            .and(path(REVIEWS))
+            .respond_with(rate_limited())
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&fx.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path(REVIEWS))
+            .respond_with(
+                ResponseTemplate::new(422)
+                    .set_body_json(serde_json::json!({ "message": "Unprocessable Entity" })),
+            )
+            .mount(&fx.server)
+            .await;
+    });
+
+    let (code, err) = fx.report(&mediums(2), &[]);
+    assert_eq!(code, Some(3), "{err}");
+    assert_eq!(fx.rt.block_on(posts(&fx.server)).len(), 2, "{err}");
+    assert!(err.contains("GitHub API error (422)"), "{err}");
+    assert!(!err.contains("without inline comments"), "{err}");
 }
