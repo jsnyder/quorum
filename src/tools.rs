@@ -613,6 +613,17 @@ impl ToolRegistry {
         args: &serde_json::Value,
         max_output_bytes: usize,
     ) -> anyhow::Result<String> {
+        self.grep_noting_kept(args, max_output_bytes, true)
+    }
+
+    /// `grep`; `note_kept` false leaves out its kept-from-model note, for a
+    /// caller that gives its own count (`find_definition`'s fallback).
+    fn grep_noting_kept(
+        &self,
+        args: &serde_json::Value,
+        max_output_bytes: usize,
+        note_kept: bool,
+    ) -> anyhow::Result<String> {
         let pattern = args["pattern"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("pattern required"))?;
@@ -657,7 +668,7 @@ impl ToolRegistry {
         // The model should know the search was partial, so a note's room
         // is taken from the matches. Only a budget too small for a note
         // drops it (it is never cut).
-        let notes = grep_notes(kept, cut_at_cap.then_some(max));
+        let notes = grep_notes(if note_kept { kept } else { 0 }, cut_at_cap.then_some(max));
         Ok(with_notes(&found, &notes, max_output_bytes))
     }
 
@@ -810,8 +821,9 @@ impl ToolRegistry {
                 found.total
             ));
         }
-        // The literal fallback below says this itself, as `grep` does.
-        if !found.skipped.is_empty() && !found.definitions.is_empty() {
+        // Given here also for the literal fallback, whose grep may stop
+        // before it reaches these files (its own note is left out).
+        if !found.skipped.is_empty() {
             notes.push(format!(
                 "\n[{} file(s) {KEPT_FROM_MODEL} were not searched]",
                 found.skipped.len()
@@ -870,7 +882,7 @@ impl ToolRegistry {
             let room = max_output_bytes.saturating_sub(head.len());
             // A failed walk does not lose the notice and notes (PR #929).
             let grep = self
-                .exec_grep(&grep_args, room)
+                .grep_noting_kept(&grep_args, room, false)
                 .unwrap_or_else(|e| format!("[the literal search stopped: {e}]"));
             return Ok(with_notes(&(head + &grep), &notes, max_output_bytes));
         }
@@ -2739,6 +2751,25 @@ mod tests {
             out.ends_with("[cut at 20 of 25 definitions; pass path to narrow the search]"),
             "{out}"
         );
+    }
+
+    /// PR #929 (quorum): the fallback carries the index's kept-from-model
+    /// count itself. grep can stop (here: no room at all) before it reaches
+    /// those files, and then neither note was given.
+    #[test]
+    fn the_fallback_says_what_was_kept_even_when_grep_stops_early() {
+        let dir = setup_repo();
+        let (reg, _) = registry_keeping_src(&dir);
+        let reg = reg.with_find_definition(true);
+        let args = serde_json::json!({"name": "absent_name"});
+        let full = find(&reg, args.clone(), 50_000);
+        let note =
+            "[2 file(s) kept from the model by the repository's review config were not searched]";
+        assert_eq!(full.matches(note).count(), 1, "{full}");
+        // A budget with no room for grep once the notice is written.
+        let head = full.find("not definitions:\n").unwrap() + "not definitions:\n".len();
+        let tight = find(&reg, args, head);
+        assert_eq!(tight.matches(note).count(), 1, "{tight}");
     }
 
     #[test]
