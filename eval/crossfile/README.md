@@ -107,7 +107,7 @@ Main drop reasons, first pass: not a defect (planned follow-up, refactor, docs, 
 
 ## Running it
 
-The runner is `eval/real/run_cases.py`, unchanged: it takes the cases path as its first argument and ignores the extra fields. **It spends money** (one live review per case), and no run has been made on this set yet.
+The runner is `eval/real/run_cases.py`, unchanged: it takes the cases path as its first argument and ignores the extra fields. **It spends money** (one live review per case); first results are below.
 
 ```bash
 python3 eval/crossfile/verify.py                       # free: local git only
@@ -116,6 +116,21 @@ python3 eval/real/run_cases.py eval/crossfile/cases.json --model M --quorum-arg 
 ```
 
 The comparison this set is for: the same model with and without access to code outside the diff. Position hits (`run_cases.py`) are not recall; judge each hit against `bug`, and for a miss check whether the review read the `needs` file.
+
+## Results
+
+`results/2026-12-20-judged.tsv`: main at 925bdb3, `--deep`, gpt-6.1-terra, reasoning effort none, one run per arm. "One call" is the tool-call limit set to 1 (that call was the forced `list_files`, so in effect no tools); "ten calls" is the default. A case counts when a finding describes the same bug as `bug`, judged by one reader (Claude) from the finding titles; partly-right findings are not counted. Discussion: #923.
+
+| | one call | ten calls |
+|---|---:|---:|
+| same bug | 7 / 25 | 11 / 25 |
+| position-matched (`run_cases.py`) | 20 / 25 | 21 / 25 |
+| findings | 98 | 102 |
+| input tokens per file | 53,793 | 90,771 |
+
+Position matching does not work on this set (the anchor is a changed line, and most findings about the change land within three lines of it): report judged counts.
+
+**The seven found with one call stay in the set.** One run is not enough to relabel them, and some may have been inferred from naming rather than seen. Report both all 25 and the 18 not found with one call, so a change that only finds the easy seven is visible as such.
 
 ## Caveats
 
