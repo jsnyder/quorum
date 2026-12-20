@@ -3797,6 +3797,41 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         quorum::storage::in_memory_handle()
     });
     let feedback_path = qhome.join("feedback.jsonl");
+    // The `--deep` settings, checked before anything slow or remote: the
+    // feedback index (which can wait on an embedding-model download) and the
+    // PR description fetch (quorum on #924). Their view of the environment: a value that is not
+    // Unicode is read lossily, so it is invalid (exit 3) rather than
+    // looking unset.
+    let env_lossy = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    // How `--deep` ends its loop (#882): candidates and verify turns unless
+    // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
+    // value other than 0 or 1 is exit 3.
+    let deep_candidates = if opts.deep {
+        match agent::deep_candidates(opts.deep_single_pass, env_lossy) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        false
+    };
+    // How many tool calls `--deep` runs per file: --deep-tool-calls, else
+    // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
+    // is exit 3 before any file is reviewed.
+    let deep_tool_calls = if opts.deep {
+        match agent::deep_tool_calls(opts.deep_tool_calls, env_lossy) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        agent::DEFAULT_TOOL_CALLS
+    };
+
     let feedback_store = feedback::FeedbackStore::new(feedback_path.clone());
     let feedback_entries = feedback_store.load_all().unwrap_or_default();
     if !feedback_entries.is_empty() {
@@ -4105,41 +4140,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         eprintln!("error: {e}");
         return 3;
     }
-    // The `--deep` settings, checked before anything is fetched (quorum on
-    // #924: with --github-pr a failed fetch used to be reported first, and
-    // the invalid setting never named). Their view of the environment: A value that is not
-    // Unicode is read lossily, so it is invalid (exit 3) rather than
-    // looking unset.
-    let env_lossy = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-    // How `--deep` ends its loop (#882): candidates and verify turns unless
-    // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
-    // value other than 0 or 1 is exit 3.
-    let deep_candidates = if opts.deep {
-        match agent::deep_candidates(opts.deep_single_pass, env_lossy) {
-            Ok(on) => on,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return 3;
-            }
-        }
-    } else {
-        false
-    };
-    // How many tool calls `--deep` runs per file: --deep-tool-calls, else
-    // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
-    // is exit 3 before any file is reviewed.
-    let deep_tool_calls = if opts.deep {
-        match agent::deep_tool_calls(opts.deep_tool_calls, env_lossy) {
-            Ok(n) => n,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return 3;
-            }
-        }
-    } else {
-        agent::DEFAULT_TOOL_CALLS
-    };
-
     // #815: the PR's title and description, configured input like the
     // diff: an unreadable or empty file, or a failed fetch, is exit 3.
     let pr_description = match pr_description_for_run(&opts, llm_client.is_some()).await {
