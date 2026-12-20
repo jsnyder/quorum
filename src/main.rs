@@ -1110,23 +1110,28 @@ fn deep_tools(
 /// for byte, so the provider can cache it with the run's diff before it.
 #[derive(Default)]
 struct DeepListings {
-    by_root: std::sync::Mutex<
-        std::collections::HashMap<std::path::PathBuf, Result<agent::ProjectListing, String>>,
-    >,
+    by_root: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, DeepListingCell>>,
 }
+
+/// One root's listing, or why it could not be built.
+type DeepListingCell = std::sync::Arc<std::sync::OnceLock<Result<agent::ProjectListing, String>>>;
 
 impl DeepListings {
     /// The listing for `tools`' root. An error (a root or directory that
     /// cannot be read) is the file's failure, remembered so every file of
     /// that root fails the same way without walking it again.
+    ///
+    /// The map's lock is held only to find the root's cell: files of one
+    /// root wait for its walk, files of another root do not.
     fn for_tools(&self, tools: &tools::ToolRegistry) -> anyhow::Result<agent::ProjectListing> {
-        let mut by_root = self
+        let cell = self
             .by_root
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        by_root
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .entry(tools.root().to_path_buf())
-            .or_insert_with(|| agent::project_listing_section(tools).map_err(|e| format!("{e:#}")))
+            .or_default()
+            .clone();
+        cell.get_or_init(|| agent::project_listing_section(tools).map_err(|e| format!("{e:#}")))
             .clone()
             .map_err(anyhow::Error::msg)
     }
@@ -4803,7 +4808,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let tool_reg = deep_tools(&file_path, &deep_exclusions);
                     let project_listing = match deep_listings.for_tools(&tool_reg) {
                         Ok(listing) => listing,
-                        Err(e) => return (idx, Err(e)),
+                        // Redacted here, as on the sequential path: the
+                        // collector prints a task's error as it is.
+                        Err(e) => {
+                            let e = quorum::redact::for_log(&e.to_string(), 300);
+                            return (idx, Err(anyhow::Error::msg(e)));
+                        }
                     };
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),

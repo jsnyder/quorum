@@ -146,7 +146,9 @@ fn a_large_project_gets_a_shared_summary_and_is_sent_to_list_files() {
 #[test]
 fn single_pass_carries_the_listing_too() {
     let repo = project();
-    let (_out, sent) = review(repo.path(), &["--deep-single-pass"]);
+    let (out, sent) = review(repo.path(), &["--deep-single-pass"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
     let a = first_system_message(&sent, "src/a.rs");
     assert!(a.contains("<file_listing>\nCargo.toml\n"), "{a}");
     assert!(!a.contains("First, call list_files"), "{a}");

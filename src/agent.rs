@@ -114,12 +114,15 @@ pub struct ProjectListing {
 /// An unreadable root or directory is an error: the caller fails the
 /// review rather than send a prompt that points at a listing it lacks.
 pub fn project_listing_section(tools: &ToolRegistry) -> anyhow::Result<ProjectListing> {
-    let listing = tools.root_listing(PROJECT_LISTING_MAX_BYTES).map_err(|e| {
-        anyhow::anyhow!(
-            "could not list the project files under {} for --deep: {e}",
-            tools.root().display()
-        )
-    })?;
+    let escaped_len = |line: &str| escape_for_xml_wrap(line).len();
+    let listing = tools
+        .root_listing(PROJECT_LISTING_MAX_BYTES, &escaped_len)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "could not list the project files under {} for --deep: {e}",
+                tools.root().display()
+            )
+        })?;
     let (heading, note, body, summary) = match listing {
         crate::tools::RootListing::Files(files) => (
             "## Project files",
@@ -4756,6 +4759,30 @@ mod tests {
             label.contains("entries after the last line are left out"),
             "{label}"
         );
+    }
+
+    /// The byte cap is on the block as sent: `&` is five bytes escaped, so
+    /// names that fit the cap raw and not escaped are summarised, and the
+    /// summary is cut to the cap as escaped too.
+    #[test]
+    fn the_byte_cap_holds_after_escaping() {
+        let dir = TempDir::new().unwrap();
+        let amps = "&".repeat(100);
+        for i in 0..30 {
+            std::fs::write(dir.path().join(format!("{amps}{i:02}")), "").unwrap();
+        }
+        let listing = project_listing_section(&ToolRegistry::new(dir.path())).unwrap();
+        let (label, block) = listing.section.split_once("<file_listing>\n").unwrap();
+        let body = block.strip_suffix("\n</file_listing>").unwrap();
+        assert!(body.len() <= PROJECT_LISTING_MAX_BYTES, "{}", body.len());
+        assert!(listing.summary);
+        assert!(
+            label.contains("entries after the last line are left out"),
+            "{label}"
+        );
+        // Whole lines: each is 100 escaped ampersands and its number.
+        assert!(body.lines().all(|l| l.len() == 502), "{body}");
+        assert_eq!(body.lines().count(), 15);
     }
 
     #[cfg(unix)]
