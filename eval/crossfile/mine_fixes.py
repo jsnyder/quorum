@@ -16,6 +16,7 @@ so a re-run prints the same candidates in the same order.
 usage: mine_fixes.py OWNER/REPO --head SHA [--since YYYY-MM-DD] [--max-files N] > candidates.jsonl
 """
 import importlib.util, json, re, subprocess, sys
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +58,10 @@ def main():
         REPOS.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout",
                         f"https://github.com/{name}.git", str(repo)], check=True)
+    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{head}^{{commit}}"],
+                      capture_output=True).returncode:
+        # A clone made before the pinned head was published lacks it.
+        subprocess.run(["git", "-C", str(repo), "fetch", "-q", "--filter=blob:none", "origin", head], check=True)
     log = git(repo, "log", "--first-parent", f"--since={since}T00:00:00Z", head,
               "--format=%H%x1f%cI%x1f%s%x1f%b%x1e")
     commits = [c.strip("\n").split("\x1f") for c in log.split("\x1e") if c.strip()]
@@ -78,7 +83,8 @@ def main():
                 continue
             seen.add(pr)
             intro_sha, intro_date, intro_subject = by_pr[pr]
-            if intro_date >= date or intro_subject.lower().startswith(("revert", "reapply", "reland")):
+            # %cI carries each commit's own UTC offset: compare instants, not strings.
+            if datetime.fromisoformat(intro_date) >= datetime.fromisoformat(date) or intro_subject.lower().startswith(("revert", "reapply", "reland")):
                 continue
             intro_files, fix_files = files(repo, intro_sha), files(repo, sha)
             intro_code = [f for f in intro_files if is_code(f)]

@@ -80,9 +80,12 @@ def check(case):
             if p.returncode:
                 errs.append(f'{where}: needs {need["path"]} does not exist at the reviewed commit')
                 continue
-            ident = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", need["symbol"])
-            if ident and not any(i in p.stdout for i in ident):
-                errs.append(f'{where}: none of {ident} occurs in {need["path"]} at the reviewed commit')
+            # The symbol is a name, then optional prose ("Item::reload (default
+            # body)", "WM_NCHITTEST handling"): check the last identifier of the
+            # name (`ToConds` in `FindRunnerOptions.ToConds`) as a whole word.
+            ident = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", need["symbol"].split()[0] if need["symbol"].split() else "")
+            if ident and not re.search(rf"\b{re.escape(ident[-1])}\b", p.stdout):
+                errs.append(f'{where}: {ident[-1]} does not occur in {need["path"]} at the reviewed commit')
     return errs, len(changed)
 
 
