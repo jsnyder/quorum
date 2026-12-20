@@ -17,6 +17,12 @@ notes = [
 paths = ["eval/corpus/**", "eval/axes/corpus/**", "rules/**/tests/**", "tests/fixtures/**"]
 axes = []
 
+# Mined corpus data (defect descriptions and code excerpts from other
+# repositories), not quorum code. The scripts beside it are still reviewed.
+[[scope]]
+paths = ["eval/crossfile/*.json", "eval/crossfile/*.jsonl"]
+axes = []
+
 # ...and their planted positives are not findings either: without these, a PR
 # that touches a rule fixture got an inline comment on every `# ruleid:` line
 # (#727). Suppressed findings are still counted in the summary.
