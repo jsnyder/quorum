@@ -15,8 +15,10 @@ const PROMPT: u64 = 412;
 const CACHED: u64 = 300;
 
 /// Review one file off `cassette`, then return the `stats --json` report of
-/// the same state dir and the `tokens_cache_read` the review logged.
-fn review_then_stats(cassette: &str, extra: &[&str]) -> (serde_json::Value, u64) {
+/// the same state dir, the `tokens_cache_read` the review logged, and how
+/// many requests the binary sent (each was answered with the cassette's
+/// usage, so the totals are that many times its numbers).
+fn review_then_stats(cassette: &str, extra: &[&str]) -> (serde_json::Value, u64, u64) {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("a.rs");
     std::fs::write(
@@ -25,7 +27,7 @@ fn review_then_stats(cassette: &str, extra: &[&str]) -> (serde_json::Value, u64)
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
-    let (out, _sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
+    let (out, sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
         cmd.args(["review", "--json", "--skip-context7"])
             .args(extra)
             .arg(&file)
@@ -53,13 +55,14 @@ fn review_then_stats(cassette: &str, extra: &[&str]) -> (serde_json::Value, u64)
         String::from_utf8_lossy(&out.stderr)
     );
     let report = serde_json::from_slice(&out.stdout).expect("stats --json emits JSON");
-    (report, logged as u64)
+    (report, logged as u64, sent.len() as u64)
 }
 
 #[test]
 fn stats_json_reports_cached_input_tokens_of_a_deep_review() {
-    let (report, logged) = review_then_stats("deep_unwrap_candidates", &["--deep"]);
+    let (report, logged, calls) = review_then_stats("deep_unwrap_candidates", &["--deep"]);
     // Three turns for the file: the loop, candidates, verify.
+    assert_eq!(calls, 3, "requests sent");
     assert_eq!(logged, 3 * CACHED, "what the review logged");
     assert_eq!(report["tokens_in_7d"], 3 * PROMPT, "{report}");
     assert_eq!(report["tokens_cache_read_7d"], 3 * CACHED, "{report}");
@@ -67,10 +70,10 @@ fn stats_json_reports_cached_input_tokens_of_a_deep_review() {
 
 #[test]
 fn stats_json_reports_cached_input_tokens_of_a_standard_review() {
-    let (report, logged) = review_then_stats("rust_unwrap_finding", &[]);
+    let (report, logged, calls) = review_then_stats("rust_unwrap_finding", &[]);
     // One call per axis that ran on the file; each replays the cassette.
-    let calls = report["tokens_in_7d"].as_u64().unwrap() / PROMPT;
     assert!(calls >= 1, "the review made no model call: {report}");
+    assert_eq!(report["tokens_in_7d"], calls * PROMPT, "{report}");
     assert_eq!(logged, calls * CACHED, "what the review logged");
     assert_eq!(report["tokens_cache_read_7d"], calls * CACHED, "{report}");
 }
