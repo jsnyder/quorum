@@ -1105,6 +1105,37 @@ fn deep_tools(
     tools::ToolRegistry::new(&deep_tool_root(file_path)).with_exclusions(exclusions.clone())
 }
 
+/// The project listing every `--deep` conversation of a run starts with,
+/// built once per tool root: files of one package share the section byte
+/// for byte, so the provider can cache it with the run's diff before it.
+#[derive(Default)]
+struct DeepListings {
+    by_root: std::sync::Mutex<
+        std::collections::HashMap<std::path::PathBuf, Result<std::sync::Arc<str>, String>>,
+    >,
+}
+
+impl DeepListings {
+    /// The listing for `tools`' root. An error (a root or directory that
+    /// cannot be read) is the file's failure, remembered so every file of
+    /// that root fails the same way without walking it again.
+    fn for_tools(&self, tools: &tools::ToolRegistry) -> anyhow::Result<std::sync::Arc<str>> {
+        let mut by_root = self
+            .by_root
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        by_root
+            .entry(tools.root().to_path_buf())
+            .or_insert_with(|| {
+                agent::project_listing_section(tools)
+                    .map(std::sync::Arc::from)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+}
+
 /// The stderr note for what the deep tools withheld in a run (#891), or
 /// `None` when they withheld nothing. An exclusion is announced, not hidden.
 fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
@@ -4271,6 +4302,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         false
     };
 
+    let deep_listings = std::sync::Arc::new(DeepListings::default());
+
     if opts.parallel == 1 || opts.files.len() <= 1 {
         // === SEQUENTIAL PATH ===
         // The semaphore stays (#849): a file's Context7 searches run in
@@ -4322,10 +4355,22 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let tool_reg = deep_tools(file_path, &deep_exclusions);
+                let project_listing = match deep_listings.for_tools(&tool_reg) {
+                    Ok(listing) => listing,
+                    Err(e) => {
+                        progress.clear_line();
+                        let e = quorum::redact::for_log(&e.to_string(), 300);
+                        eprintln!("Error: {file_display}: {e}");
+                        had_errors = true;
+                        failed_files.push(format!("{file_display}: {e}"));
+                        continue;
+                    }
+                };
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
                     project_notes: repo_scopes.with_notes(file_path, None),
+                    project_listing: Some(project_listing),
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4720,6 +4765,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let failed_deep_usage = failed_deep_usage.clone();
             let repo_scopes = repo_scopes.clone();
             let deep_exclusions = deep_exclusions.clone();
+            let deep_listings = deep_listings.clone();
             let cache_warmup = cache_warmup.clone();
 
             let handle = rt.spawn_blocking(move || {
@@ -4759,10 +4805,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let tool_reg = deep_tools(&file_path, &deep_exclusions);
+                    let project_listing = match deep_listings.for_tools(&tool_reg) {
+                        Ok(listing) => listing,
+                        Err(e) => return (idx, Err(e)),
+                    };
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
                         project_notes: repo_scopes.with_notes(&file_path, None),
+                        project_listing: Some(project_listing),
                         ..agent::AgentConfig::default()
                     };
                     let model = deep_model(&pipeline_cfg.models);

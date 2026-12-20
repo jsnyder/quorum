@@ -121,6 +121,38 @@ fn deep_review_sends_no_secret() {
     assert_no_canary("--deep", &bodies);
 }
 
+/// `--deep` puts the project's file listing in the system message, so a
+/// file *name* is one more thing that reaches the endpoint: a credential
+/// in a path beside the reviewed file is redacted like one in its source.
+#[test]
+fn deep_project_listing_sends_no_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let subject = write_leaky_source(tmp.path());
+    std::fs::write(tmp.path().join(format!("{CANARY}.pem")), "").unwrap();
+    std::fs::write(tmp.path().join("neighbour.rs"), "").unwrap();
+    // The marker that makes this directory the project the tools list.
+    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+
+    let (_out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+        cmd.args(["review", "--no-cache", "--deep"])
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+
+    // The premise: the listing was sent, and it is where the name would be.
+    let system = sent[0]["messages"][0]["content"].as_str().unwrap();
+    let listing = system
+        .split_once("<file_listing>")
+        .and_then(|(_, rest)| rest.split_once("</file_listing>"))
+        .map(|(listing, _)| listing)
+        .unwrap_or_else(|| panic!("no project listing in the system message: {system}"));
+    assert!(listing.contains("neighbour.rs"), "{listing}");
+    assert!(listing.contains(".pem"), "{listing}");
+    assert_no_canary("--deep project listing", &bodies);
+}
+
 /// The Responses API is a wholly different body shape -- `instructions` and
 /// `input` rather than `messages` -- reached only by codex models. A
 /// key-based redactor that only knew about `messages` would leak here.

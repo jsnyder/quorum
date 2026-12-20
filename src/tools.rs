@@ -679,6 +679,22 @@ impl ToolRegistry {
         args: &serde_json::Value,
         max_output_bytes: usize,
     ) -> anyhow::Result<String> {
+        let (files, _more) = self.list_entries(args, max_output_bytes)?;
+        if files.is_empty() {
+            Ok("No files found.".into())
+        } else {
+            Ok(truncate(&files.join("\n"), max_output_bytes))
+        }
+    }
+
+    /// The walk behind `list_files`: the paths it found, and whether it
+    /// stopped at a cap (200 files, or `max_output_bytes`) with at least
+    /// one more file to list.
+    fn list_entries(
+        &self,
+        args: &serde_json::Value,
+        max_output_bytes: usize,
+    ) -> anyhow::Result<(Vec<String>, bool)> {
         let subdir = args["path"].as_str().unwrap_or("");
         let pattern = args["pattern"].as_str();
         let dir = if subdir.is_empty() {
@@ -703,26 +719,53 @@ impl ToolRegistry {
             files_in_glob: 0,
         };
         self.list_recursive(&dir, pattern, &mut acc)?;
-
-        if files.is_empty() {
-            Ok("No files found.".into())
-        } else {
-            Ok(truncate(&files.join("\n"), max_output_bytes))
-        }
+        let more = acc.more_matches;
+        Ok((files, more))
     }
 
+    /// What `list_files` returns for the project root, for the `--deep`
+    /// prompt to carry before the model's first turn: the same walk, caps
+    /// and exclusions, as whole lines within `max_bytes`. `cut` says the
+    /// project has files the listing does not name.
+    pub fn root_listing(&self, max_bytes: usize) -> anyhow::Result<RootListing> {
+        let (entries, more) = self.list_entries(&serde_json::json!({}), max_bytes)?;
+        let mut files = String::new();
+        let mut shown = 0usize;
+        for entry in &entries {
+            let sep = usize::from(shown > 0);
+            if files.len() + sep + entry.len() > max_bytes {
+                break;
+            }
+            if shown > 0 {
+                files.push('\n');
+            }
+            files.push_str(entry);
+            shown += 1;
+        }
+        Ok(RootListing {
+            files,
+            shown,
+            cut: more || shown < entries.len(),
+        })
+    }
+
+    /// Files under `dir`, depth first, each directory's entries in name
+    /// order: `read_dir` order is the filesystem's, and which 200 files a
+    /// capped listing names must not depend on it. At a cap the walk goes
+    /// on to the next file it would have listed, to set `more_matches`.
     fn list_recursive(
         &self,
         dir: &Path,
         glob: Option<&str>,
         acc: &mut AccumulatorState<'_>,
     ) -> anyhow::Result<()> {
-        if acc.is_full() {
+        if acc.more_matches {
             return Ok(());
         }
-        let entries = std::fs::read_dir(dir)?;
-        for entry in entries.flatten() {
-            if acc.is_full() {
+        let mut entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.flatten().collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            if acc.more_matches {
                 break;
             }
             let path = entry.path();
@@ -758,11 +801,24 @@ impl ToolRegistry {
                         continue;
                     }
                 }
+                if acc.is_full() {
+                    acc.more_matches = true;
+                    break;
+                }
                 acc.push(rel.display().to_string());
             }
         }
         Ok(())
     }
+}
+
+/// [`ToolRegistry::root_listing`]: the root's files, one path a line.
+pub struct RootListing {
+    pub files: String,
+    /// How many files `files` names.
+    pub shown: usize,
+    /// The walk stopped at a cap with more files to list.
+    pub cut: bool,
 }
 
 /// Whether the scan limit, not the end of the file, stopped the reader: the
@@ -1048,6 +1104,88 @@ mod tests {
             .unwrap();
         assert!(result.contains("auth.py"));
         assert!(result.contains("db.py"));
+    }
+
+    // -- the root listing the --deep prompt carries --
+
+    /// A project of `n` files, `f000.txt` up, created in reverse order.
+    fn project_of(n: usize) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        for i in (0..n).rev() {
+            std::fs::write(dir.path().join(format!("f{i:03}.txt")), "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn list_files_is_in_name_order_depth_first() {
+        let dir = TempDir::new().unwrap();
+        for path in ["zeta.rs", "src/b.rs", "alpha.rs", "src/a.rs", "lib/z.rs"] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let listed = ToolRegistry::new(dir.path())
+            .execute("list_files", &serde_json::json!({}), usize::MAX)
+            .unwrap();
+        assert_eq!(listed, "alpha.rs\nlib/z.rs\nsrc/a.rs\nsrc/b.rs\nzeta.rs");
+    }
+
+    #[test]
+    fn the_root_listing_is_what_list_files_returns_for_the_root() {
+        let dir = setup_repo();
+        std::fs::create_dir_all(dir.path().join("node_modules/x")).unwrap();
+        std::fs::write(dir.path().join("node_modules/x/index.js"), "").unwrap();
+        std::fs::write(dir.path().join(".hidden"), "").unwrap();
+        let reg = ToolRegistry::new(dir.path());
+        let tool = reg
+            .execute("list_files", &serde_json::json!({}), usize::MAX)
+            .unwrap();
+        let listing = reg.root_listing(8_000).unwrap();
+        assert_eq!(listing.files, tool);
+        assert_eq!(listing.shown, tool.lines().count());
+        assert!(!listing.cut);
+        assert!(!listing.files.contains("node_modules") && !listing.files.contains(".hidden"));
+    }
+
+    #[test]
+    fn the_root_listing_says_it_was_cut_only_when_files_are_left_out() {
+        // Exactly the file cap: everything is listed, nothing is cut.
+        let at_cap = project_of(200);
+        let listing = ToolRegistry::new(at_cap.path())
+            .root_listing(100_000)
+            .unwrap();
+        assert_eq!((listing.shown, listing.cut), (200, false));
+
+        let over = project_of(201);
+        let listing = ToolRegistry::new(over.path())
+            .root_listing(100_000)
+            .unwrap();
+        assert_eq!((listing.shown, listing.cut), (200, true));
+        // The first 200 by name, whatever order the directory gives them in.
+        assert!(listing.files.starts_with("f000.txt\nf001.txt\n"));
+        assert!(listing.files.ends_with("\nf199.txt"));
+    }
+
+    #[test]
+    fn the_root_listing_keeps_whole_lines_within_its_byte_cap() {
+        let dir = project_of(10);
+        // "f000.txt" is 8 bytes; three lines and two newlines are 26.
+        for (cap, shown) in [(26, 3), (25, 2), (34, 3), (7, 0)] {
+            let listing = ToolRegistry::new(dir.path()).root_listing(cap).unwrap();
+            assert_eq!(listing.shown, shown, "cap {cap}");
+            assert!(listing.cut, "cap {cap}");
+            assert!(listing.files.len() <= cap, "cap {cap}");
+            assert_eq!(listing.files.lines().count(), shown, "cap {cap}");
+            assert!(listing.files.lines().all(|l| l.len() == 8), "cap {cap}");
+        }
+    }
+
+    #[test]
+    fn the_root_listing_fails_when_the_root_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let reg = ToolRegistry::new(&dir.path().join("missing"));
+        assert!(reg.root_listing(8_000).is_err());
     }
 
     #[test]
