@@ -256,3 +256,41 @@ fn the_flag_without_deep_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("--deep"), "{stderr}");
 }
+
+/// The deep settings are checked before anything is fetched: with
+/// `--github-pr`, an invalid value is reported before the PR's description
+/// is asked for (quorum on #924: a failed or stalled fetch used to come
+/// first, and the run ended without naming the setting). The GitHub mock
+/// here answers 404 to everything and must see no request.
+#[test]
+fn an_invalid_deep_setting_is_reported_before_the_pr_is_fetched() {
+    for (var, bad) in [
+        ("QUORUM_DEEP_TOOL_CALLS", "ten"),
+        ("QUORUM_DEEP_CANDIDATES", "yes"),
+    ] {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let github = rt.block_on(wiremock::MockServer::start());
+        let tmp = tempfile::tempdir().unwrap();
+        let file = subject(tmp.path());
+        let home = tempfile::tempdir().unwrap();
+        let (out, sent) = support::with_cassette(home.path(), "judge_empty_verdicts", |mut cmd| {
+            cmd.env("GITHUB_TOKEN", "ghp-not-a-real-token")
+                .env("QUORUM_GITHUB_API_BASE", github.uri())
+                .env(var, bad)
+                .args(["review", "--json", "--skip-context7", "--deep"])
+                .args(["--github-pr", "7", "--github-repo", "acme/widget"])
+                .arg(&file)
+                .output()
+                .unwrap()
+        });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{var}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{var}={bad:?}")),
+            "{var}: {stderr}"
+        );
+        let fetched = rt.block_on(github.received_requests()).unwrap();
+        assert!(fetched.is_empty(), "{var}: GitHub was asked: {fetched:?}");
+        assert!(sent.is_empty(), "{var}: no model call: {sent:?}");
+    }
+}
