@@ -1867,6 +1867,9 @@ pub async fn post_review(
             eprintln!(
                 "\nThe review post failed in transit ({e}); no review from this run is on the PR, so retrying once."
             );
+            // The failed request can have hung for the whole HTTP timeout:
+            // same head check as after a rate-limit wait, with no wait.
+            wait_out_rate_limit(client, req, std::time::Duration::ZERO).await?;
             create_review(client, req, &url, &create_req, &marker)
                 .await?
                 .created()?

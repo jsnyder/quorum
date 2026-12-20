@@ -545,6 +545,8 @@ enum AfterDrop {
     NotCreated,
     /// The listing answers 500, so nobody can tell.
     Unreadable,
+    /// It did not, and a push moved the PR's head in the meantime.
+    HeadMoved,
 }
 
 type Posts = std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
@@ -587,7 +589,9 @@ fn github_dropping_the_first_post(after: AfterDrop) -> (String, Posts) {
 
             let (status, answer) = match (verb, route) {
                 ("GET", "/repos/acme/widget/pulls/7") => {
-                    (200, serde_json::json!({"head": {"sha": "a".repeat(40)}}))
+                    let moved = after == AfterDrop::HeadMoved && !seen.lock().unwrap().is_empty();
+                    let sha = if moved { "b" } else { "a" }.repeat(40);
+                    (200, serde_json::json!({"head": {"sha": sha}}))
                 }
                 ("GET", "/user") => (200, serde_json::json!({"login": BOT})),
                 ("GET", "/repos/acme/widget/pulls/7/comments") => (200, serde_json::json!([])),
@@ -660,6 +664,17 @@ fn a_post_lost_in_transit_that_created_nothing_is_retried_once() {
         "{err}"
     );
     assert!(err.contains("done (2 inline"), "{err}");
+}
+
+/// The connection died, nothing was created, and a push moved the head
+/// while the request hung: the retry would put the old commit's findings on
+/// the new head, so nothing more is posted.
+#[test]
+fn a_post_lost_in_transit_is_not_retried_after_the_head_moved() {
+    let (code, err, sent) = report_after_a_dropped_post(AfterDrop::HeadMoved);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(sent, 1, "retried on a moved head: {err}");
+    assert!(err.contains(&"b".repeat(40)), "{err}");
 }
 
 /// The connection died and the PR's reviews cannot be read: no retry, since
