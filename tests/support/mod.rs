@@ -97,6 +97,9 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     // #882: `0` makes `--deep` single-pass, which changes every deep test's
     // request and token counts.
     "QUORUM_DEEP_CANDIDATES",
+    // Sets how many tool calls `--deep` runs, which changes the requests of
+    // every deep test whose cassette calls tools.
+    "QUORUM_DEEP_TOOL_CALLS",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.
