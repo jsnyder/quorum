@@ -817,6 +817,25 @@ impl ToolRegistry {
                 found.skipped.len()
             ));
         }
+        if !found.unreadable.is_empty() {
+            let named: Vec<String> = found
+                .unreadable
+                .iter()
+                .take(DEF_UNOUTLINED_SHOWN)
+                .map(|p| shown(p))
+                .collect();
+            let more = found.unreadable.len() - named.len();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            notes.push(format!(
+                "\n[{} file(s) or directories could not be read: {}{more}]",
+                found.unreadable.len(),
+                named.join(", ")
+            ));
+        }
         if !found.too_large.is_empty() {
             notes.push(format!(
                 "\n[{} file(s) over {DEF_MAX_FILE_BYTES} bytes were not searched]",
@@ -832,19 +851,21 @@ impl ToolRegistry {
                 "No definition of '{name}' found by syntax in Rust, TypeScript, TSX, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), not definitions:\n"
             );
             let mut grep_args = serde_json::json!({ "pattern": name });
-            if let Some(p) = path_arg {
-                let rel = shown(Path::new(""));
-                let glob = if search.is_file() {
-                    format!(
-                        "{}/{}",
-                        rel,
-                        search.file_name().unwrap_or_default().to_string_lossy()
-                    )
-                } else {
-                    format!("{rel}/")
-                };
-                let glob = glob.trim_start_matches('/');
-                grep_args["path_glob"] = serde_json::json!(if glob.is_empty() { p } else { glob });
+            // The fallback searches what `path` named (PR #929): nothing
+            // narrower for the root, the one file for a file. The glob is
+            // matched from a name of the root, so a top-level file is not
+            // matched by name in every directory.
+            let rel = search.strip_prefix(&canon_root).unwrap_or(Path::new(""));
+            if !rel.as_os_str().is_empty() {
+                let mut glob = format!(
+                    "{}/{}",
+                    glob::Pattern::escape(&slashed(&canon_root)),
+                    glob::Pattern::escape(&slashed(rel))
+                );
+                if search.is_dir() {
+                    glob.push_str("/**");
+                }
+                grep_args["path_glob"] = serde_json::json!(glob);
             }
             let room = max_output_bytes.saturating_sub(head.len());
             let grep = self.exec_grep(&grep_args, room)?;
@@ -2597,6 +2618,58 @@ mod tests {
         );
         assert!(out.contains("literal matches"), "{out}");
         assert!(out.contains("scripts/settle.sh:2: echo hi"), "{out}");
+    }
+
+    /// PR #929 (CodeRabbit): the literal fallback searches what `path`
+    /// names: `.` is everything, a top-level file is that file only.
+    #[test]
+    fn the_literal_fallback_keeps_the_path_it_was_given() {
+        let dir = def_repo();
+        std::fs::write(dir.path().join("run.sh"), "echo top\n").unwrap();
+        let reg = def_registry(&dir);
+        let everywhere = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "."}),
+            50_000,
+        );
+        assert!(
+            everywhere.contains("scripts/settle.sh:2: echo hi"),
+            "{everywhere}"
+        );
+        assert!(everywhere.contains("run.sh:1: echo top"), "{everywhere}");
+        let one = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "run.sh"}),
+            50_000,
+        );
+        assert!(one.contains("run.sh:1: echo top"), "{one}");
+        assert!(!one.contains("scripts/"), "{one}");
+        let sub = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "scripts"}),
+            50_000,
+        );
+        assert!(sub.contains("scripts/settle.sh:2: echo hi"), "{sub}");
+        assert!(!sub.contains("run.sh:1"), "{sub}");
+    }
+
+    #[test]
+    fn find_definition_says_when_a_file_could_not_be_read() {
+        let dir = def_repo();
+        std::fs::write(
+            dir.path().join("src/latin1.rs"),
+            b"fn settle() {} // caf\xe9\n",
+        )
+        .unwrap();
+        let out = find(
+            &def_registry(&dir),
+            serde_json::json!({"name": "settle"}),
+            50_000,
+        );
+        assert!(
+            out.contains("[1 file(s) or directories could not be read: src/latin1.rs]"),
+            "{out}"
+        );
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub struct Found {
     pub without_outline: Vec<PathBuf>,
     pub too_large: Vec<PathBuf>,
     pub skipped: Vec<PathBuf>,
+    /// Files and directories that could not be read (permissions, not
+    /// UTF-8): not searched, and said so rather than dropped.
+    pub unreadable: Vec<PathBuf>,
 }
 
 /// The languages quorum compiles a grammar for that have outline rules.
@@ -125,6 +128,17 @@ fn extractors() -> &'static Extractors {
 /// The definitions in one file, imports and re-exports left out. `None`
 /// when the file's language has no outline rules here.
 pub fn outline_file(path: &Path, source: &str) -> Option<Vec<Definition>> {
+    outline_named(path, source, |_| true)
+}
+
+/// [`outline_file`], keeping only the definitions whose name `keep`
+/// accepts. A body is copied only for those (PR #929: a long one-line file
+/// copied the whole file once per symbol).
+fn outline_named(
+    path: &Path,
+    source: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Option<Vec<Definition>> {
     let lang = language_of(path)?;
     let (_, combined) = extractors().iter().find(|(l, _)| *l == lang)?;
     let tree = lang.ast_grep(source);
@@ -133,10 +147,18 @@ pub fn outline_file(path: &Path, source: &str) -> Option<Vec<Definition>> {
         if item.is_import {
             continue;
         }
-        let parent = item.entry.name.to_string();
-        out.push(definition(path, source, &item.entry, None));
+        if keep(&item.entry.name) {
+            out.push(definition(path, source, &item.entry, None));
+        }
         for member in &item.members {
-            out.push(definition(path, source, &member.entry, Some(&parent)));
+            if keep(&member.entry.name) {
+                out.push(definition(
+                    path,
+                    source,
+                    &member.entry,
+                    Some(&item.entry.name),
+                ));
+            }
         }
     }
     Some(out)
@@ -184,12 +206,14 @@ fn whole_lines(source: &str, range: std::ops::Range<usize>) -> &str {
 pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
     let mut found = Found::default();
     let mut all = Vec::new();
-    walk(root, root, &mut |abs, rel| {
+    let mut unreadable_dirs = Vec::new();
+    walk(root, root, &mut unreadable_dirs, &mut |abs, rel| {
         if (lookup.skip)(abs) {
             found.skipped.push(rel.to_path_buf());
             return;
         }
         let Ok(meta) = std::fs::metadata(abs) else {
+            found.unreadable.push(rel.to_path_buf());
             return;
         };
         if meta.len() > lookup.max_file_bytes {
@@ -197,22 +221,33 @@ pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
             return;
         }
         let Ok(source) = std::fs::read_to_string(abs) else {
+            found.unreadable.push(rel.to_path_buf());
             return;
         };
         if !source.contains(name) {
             return;
         }
-        match outline_file(rel, &source) {
-            Some(defs) => all.extend(defs.into_iter().filter(|d| d.name == name)),
+        match outline_named(rel, &source, |n| n == name) {
+            Some(defs) => all.extend(defs),
             None => found.without_outline.push(rel.to_path_buf()),
         }
     });
-    let reviewing = lookup.reviewing.and_then(|r| relative_to(root, r));
+    found.unreadable.extend(unreadable_dirs);
+    // Distances on whole paths, so a search narrowed to a subtree the
+    // reviewed file is not in still ranks from it.
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let base = canonical(root);
+    let base = if base.is_file() {
+        base.parent().map(Path::to_path_buf).unwrap_or(base)
+    } else {
+        base
+    };
+    let reviewing = lookup.reviewing.map(canonical);
     all.sort_by(|a, b| {
         let near = |d: &Definition| {
             reviewing
                 .as_deref()
-                .map_or(0, |r| tree_distance(r, &d.path))
+                .map_or(0, |r| tree_distance(r, &base.join(&d.path)))
         };
         near(a)
             .cmp(&near(b))
@@ -223,16 +258,6 @@ pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
     all.truncate(lookup.max_results);
     found.definitions = all;
     found
-}
-
-/// `path` from `root`, comparing canonical forms when they resolve.
-fn relative_to(root: &Path, path: &Path) -> Option<PathBuf> {
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canonical(path)
-        .strip_prefix(canonical(root))
-        .ok()
-        .or_else(|| path.strip_prefix(root).ok())
-        .map(Path::to_path_buf)
 }
 
 /// Steps through the tree from file `a` to file `b`: up out of the
@@ -246,7 +271,12 @@ fn tree_distance(a: &Path, b: &Path) -> usize {
 /// Every regular file under `dir`, with its path from `root`, skipping what
 /// the deep agent's `grep` skips: names starting with `.`, symlinks, and
 /// the dependency and build directories in [`skipped_name`].
-fn walk(root: &Path, dir: &Path, visit: &mut dyn FnMut(&Path, &Path)) {
+fn walk(
+    root: &Path,
+    dir: &Path,
+    unreadable: &mut Vec<PathBuf>,
+    visit: &mut dyn FnMut(&Path, &Path),
+) {
     if dir == root && dir.is_file() {
         // A file as the root: that file alone, by its name.
         if let Some(name) = dir.file_name() {
@@ -254,24 +284,32 @@ fn walk(root: &Path, dir: &Path, visit: &mut dyn FnMut(&Path, &Path)) {
         }
         return;
     }
+    let rel = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_path_buf();
     let Ok(entries) = std::fs::read_dir(dir) else {
+        unreadable.push(rel(dir));
         return;
     };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    let mut kept = Vec::new();
     for entry in entries {
+        match entry {
+            Ok(entry) => kept.push(entry),
+            Err(_) => unreadable.push(rel(dir)),
+        }
+    }
+    kept.sort_by_key(|e| e.file_name());
+    for entry in kept {
         if skipped_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
+        let path = entry.path();
         let Ok(kind) = entry.file_type() else {
+            unreadable.push(rel(&path));
             continue;
         };
-        let path = entry.path();
         if kind.is_dir() {
-            walk(root, &path, visit);
+            walk(root, &path, unreadable, visit);
         } else if kind.is_file() {
-            let rel = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
-            visit(&path, &rel);
+            visit(&path, &rel(&path));
         }
     }
 }
@@ -403,6 +441,66 @@ mod tests {
         assert_eq!(paths, [PathBuf::from("ok.rs")]);
         assert_eq!(found.too_large, [PathBuf::from("big.rs")]);
         assert_eq!(found.skipped, [PathBuf::from("secret/keys.rs")]);
+    }
+
+    /// PR #929 (CodeRabbit): a file or directory that cannot be read is
+    /// reported, not dropped without a word.
+    #[test]
+    fn a_file_or_directory_that_cannot_be_read_is_reported() {
+        let dir = TempDir::new().unwrap();
+        write(dir.path(), "ok.rs", "fn lost() {}\n");
+        std::fs::write(dir.path().join("latin1.rs"), b"fn lost() {} // caf\xe9\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write(dir.path(), "locked/x.rs", "fn lost() {}\n");
+            std::fs::set_permissions(
+                dir.path().join("locked"),
+                std::fs::Permissions::from_mode(0o000),
+            )
+            .unwrap();
+        }
+        let found = find_definitions(dir.path(), "lost", &lookup());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                dir.path().join("locked"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let paths: Vec<_> = found.definitions.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("ok.rs")]);
+        let mut unreadable = found.unreadable.clone();
+        unreadable.sort();
+        #[cfg(unix)]
+        assert_eq!(
+            unreadable,
+            [PathBuf::from("latin1.rs"), PathBuf::from("locked")]
+        );
+    }
+
+    /// PR #929 (CodeRabbit): a search narrowed to a subtree the reviewed
+    /// file is not in still ranks by distance from it.
+    #[test]
+    fn a_narrowed_search_still_ranks_from_the_reviewed_file() {
+        let dir = TempDir::new().unwrap();
+        let f = "pub fn render() -> u32 {\n    1\n}\n";
+        write(dir.path(), "src/core/a/deep/render.rs", f);
+        write(dir.path(), "src/core/z.rs", f);
+        write(dir.path(), "src/page.rs", "fn page() {}\n");
+        let reviewing = dir.path().join("src/page.rs");
+        let found = find_definitions(
+            &dir.path().join("src/core"),
+            "render",
+            &Lookup {
+                reviewing: Some(&reviewing),
+                ..lookup()
+            },
+        );
+        let order: Vec<_> = found.definitions.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(order, ["z.rs", "a/deep/render.rs"].map(PathBuf::from));
     }
 
     #[test]
