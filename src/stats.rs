@@ -155,10 +155,14 @@ pub struct StatsReport {
     pub suppression_rate: f64,
     pub tokens_in_7d: u64,
     pub tokens_out_7d: u64,
-    /// Input tokens the provider served from its prompt cache, a subset of
-    /// `tokens_in_7d`. Summed from the review log (`reviews.tokens_cache_read`),
-    /// the only place the count is stored: the telemetry rows the other two
-    /// totals come from have no such column. `cost_7d` does not use it.
+    /// Input tokens the provider served from its prompt cache: part of what
+    /// `tokens_in_7d` counts. Summed from the review log
+    /// (`reviews.tokens_cache_read`), the only place the count is stored: the
+    /// telemetry rows the other two totals come from have no such column.
+    /// A review writes both rows, each best-effort and each with its own
+    /// timestamp, so after a failed write (or for a review exactly at the
+    /// 7-day edge) this can cover a review the other totals do not, or the
+    /// reverse; nothing clamps it to `tokens_in_7d`. `cost_7d` does not use it.
     pub tokens_cache_read_7d: u64,
     pub cost_7d: f64,
     pub tokens_per_finding: f64,
@@ -774,7 +778,10 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
 
     out.push_str(&format_counter_blocks(&report.counters, style));
 
-    if report.tokens_in_7d > 0 || report.tokens_out_7d > 0 {
+    // Cached tokens come from the review log, the other two from telemetry:
+    // a cached count with no telemetry behind it is still printed, beside
+    // the zeros, rather than dropped.
+    if report.tokens_in_7d > 0 || report.tokens_out_7d > 0 || report.tokens_cache_read_7d > 0 {
         out.push_str(&format!(
             "\n{bold}Spend (last 7 days){reset}\n",
             bold = style.bold,
@@ -1022,13 +1029,14 @@ pub fn format_compact(report: &StatsReport) -> String {
             "tokens_out:{}",
             formatting::format_count(report.tokens_out_7d)
         ));
-        if report.tokens_cache_read_7d > 0 {
-            parts.push(format!(
-                "tokens_cached:{}",
-                formatting::format_count(report.tokens_cache_read_7d)
-            ));
-        }
         parts.push(format!("cost:{}", formatting::format_cost(report.cost_7d)));
+    }
+    // From the review log, not telemetry, so not gated on `tokens_in_7d`.
+    if report.tokens_cache_read_7d > 0 {
+        parts.push(format!(
+            "tokens_cached:{}",
+            formatting::format_count(report.tokens_cache_read_7d)
+        ));
     }
 
     parts.push(format!(
@@ -2506,6 +2514,29 @@ mod tests {
         );
         let compact = format_compact(&report);
         assert!(compact.contains("tokens_cached:30.0k"), "{compact}");
+    }
+
+    /// The cached count comes from the review log and the other totals from
+    /// telemetry. When the telemetry totals are zero (its write failed) the
+    /// cached count is still printed.
+    #[test]
+    fn cached_tokens_are_shown_when_the_telemetry_totals_are_zero() {
+        let dir = TempDir::new().unwrap();
+        let fb = FeedbackStore::new(dir.path().join("fb.jsonl"));
+        let tl = TelemetryStore::new(dir.path().join("tl.jsonl"));
+        let mut logged = rec("r", "tty", 1);
+        logged.tokens_cache_read = 300;
+        let rl = make_review_log(&dir, &[logged]);
+        let report = compute_report(&fb, &tl, &rl).unwrap();
+        assert_eq!((report.tokens_in_7d, report.tokens_cache_read_7d), (0, 300));
+
+        let human = format_human(&report, &Style::plain());
+        assert!(
+            human.contains("Tokens: 0 in (300 cached) / 0 out"),
+            "{human}"
+        );
+        let compact = format_compact(&report);
+        assert!(compact.contains("tokens_cached:300"), "{compact}");
     }
 
     #[test]

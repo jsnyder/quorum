@@ -13,7 +13,7 @@
 
 ### Added
 
-- **`stats --json` reports `tokens_cache_read_7d`**: the input tokens of the last 7 days that the provider served from its prompt cache, a subset of `tokens_in_7d`. Every review already logged the count (`reviews.tokens_cache_read`; `--deep` since #870), but the Activity totals come from the telemetry rows, which do not carry it. Human output shows it as `Tokens: 50.0k in (30.0k cached) / 20.0k out` and compact output as `tokens_cached:30.0k`, both only when it is not zero. The CI `quorum-cost` line gains `tokens_cached=`. `cost_7d` is unchanged and still prices cached input at the full input rate: the price table has no cached rate per model.
+- **`stats --json` reports `tokens_cache_read_7d`**: the input tokens of the last 7 days that the provider served from its prompt cache: part of what `tokens_in_7d` counts, read from a different table, so the two can disagree after a failed write. Every review already logged the count (`reviews.tokens_cache_read`; `--deep` since #870), but the Activity totals come from the telemetry rows, which do not carry it. Human output shows it as `Tokens: 50.0k in (30.0k cached) / 20.0k out` and compact output as `tokens_cached:30.0k`, both only when it is not zero. The CI `quorum-cost` line gains `tokens_cached=`. `cost_7d` is unchanged and still prices cached input at the full input rate: the price table has no cached rate per model.
 
 ## [0.39.0] - 2026-12-18
 
