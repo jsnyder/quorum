@@ -50,6 +50,7 @@ cargo run -- feedback --pull owner/repo#42     # record verdicts from replies to
 cargo run -- report findings.json --pr 42     # post findings to GitHub PR
 cargo run -- review src/*.rs --github-pr 42   # review + post to PR in one step
 cargo run -- report findings.json --pr 42 --head-sha <sha>  # also on review --github-pr: post nothing when the PR's head is no longer <sha> (#910; exit 0, review: its own code)
+cargo run -- report findings.json --pr 42 --max-inline 5  # also on review --github-pr: at most N inline comments per review (default 5, 0 = no limit), highest severity first, then emitted order; the rest are listed in the review body (#916). A rate-limited post is retried once, then posted without inline comments
 cargo run -- serve                           # MCP server (stdio)
 cargo run -- daemon --watch-dir .            # persistent daemon
 ```

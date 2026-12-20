@@ -410,6 +410,12 @@ pub struct ReportOpts {
     /// newer head's own review run is the one that should post
     #[arg(long, value_parser = parse_commit_sha)]
     pub head_sha: Option<String>,
+
+    /// The most findings posted as inline comments in one review, highest
+    /// severity first and otherwise in the order given; the rest are listed
+    /// in the review body. 0 = no limit
+    #[arg(long, default_value_t = crate::github_report::DEFAULT_MAX_INLINE)]
+    pub max_inline: usize,
 }
 
 /// A full commit SHA, lowercased as GitHub reports them. `--head-sha` is
@@ -781,6 +787,12 @@ pub struct ReviewOpts {
     /// the review's own
     #[arg(long, requires = "github_pr", value_parser = parse_commit_sha)]
     pub head_sha: Option<String>,
+
+    /// With --github-pr: the most findings posted as inline comments in one
+    /// review, highest severity first and otherwise in the order found; the
+    /// rest are listed in the review body. 0 = no limit
+    #[arg(long, requires = "github_pr", default_value_t = crate::github_report::DEFAULT_MAX_INLINE)]
+    pub max_inline: usize,
 }
 
 /// CLI surface for `--fp-kind` (#123 Layer 1). Variants map onto

@@ -553,8 +553,34 @@ tags, escapes backtick runs of 3+, and truncates at 60,000 chars.
 ### Re-run behavior
 
 Each review includes a `quorum-review-marker` HTML comment. On re-run,
-previous quorum reviews are dismissed (best-effort) before the new review
-is posted.
+previous quorum reviews are dismissed (best-effort) after the new review
+is posted (#572), so a post that fails leaves the old review in place.
+
+### How many inline comments
+
+`--max-inline <N>` (`report`, `review --github-pr`; default 5, `0` = no
+limit) caps the inline comments of one review. Findings already on the PR
+from an earlier push take no slot. Of the rest, the N of highest severity
+get an inline comment; within a severity, the order the reviewer emitted
+them in decides, and nothing else re-ranks them. The others are listed in
+the review body in a collapsed block that says how many there are, each
+with its `path:line`, and compete again on the next push.
+
+### A post GitHub refuses or loses
+
+- **Rate limit** (429, or 403 with `Retry-After`, an exhausted
+  `X-RateLimit-Remaining` or a message that says so): wait for
+  `Retry-After`, at most 60 s (60 s when the header is absent), and retry
+  once. If the retry is refused too, the review is posted without inline
+  comments, with every finding in its body. Exit 3 only if that fails too.
+- **Lost in transit** (a reset or a timeout, so the outcome is unknown):
+  the PR's reviews are searched for this run's marker. Found, the review
+  counts as posted. Not found, the post is retried once. If the listing
+  cannot be read, nothing is retried and the run is exit 3, since a retry
+  could post the review twice.
+- Any other refusal (a 403 for permissions, a 422) is exit 3 as before.
+
+Each of these steps is one line on stderr.
 
 ### A review for a commit that is no longer the head
 

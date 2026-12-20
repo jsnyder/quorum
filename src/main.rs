@@ -1341,6 +1341,7 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         commit_sha,
         api_base_url: api_base,
         bot_login: ctx.bot_login,
+        max_inline: opts.max_inline,
     };
 
     eprint!(
@@ -2718,6 +2719,7 @@ mod post_to_pr_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
+            max_inline: github_report::DEFAULT_MAX_INLINE,
         }
     }
 
@@ -5748,6 +5750,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
             api_base_url: api_base,
             bot_login: ctx.bot_login,
+            max_inline: opts.max_inline,
         };
 
         return post_to_pr(&client, &req, review_exit).await;
@@ -5930,6 +5933,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         github_token,
         github_repo,
         head_sha,
+        max_inline,
     } = opts;
 
     let mode_flag = match mode {
@@ -5961,6 +5965,10 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         (github_token.is_some(), "--github-token"),
         (github_repo.is_some(), "--github-repo"),
         (head_sha.is_some(), "--head-sha"),
+        (
+            *max_inline != github_report::DEFAULT_MAX_INLINE,
+            "--max-inline",
+        ),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
