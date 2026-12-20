@@ -100,6 +100,8 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     // Sets how many tool calls `--deep` runs, which changes the requests of
     // every deep test whose cassette calls tools.
     "QUORUM_DEEP_TOOL_CALLS",
+    // #917: `1` adds find_definition to every deep request's tool list.
+    "QUORUM_DEEP_FIND_DEFINITION",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.

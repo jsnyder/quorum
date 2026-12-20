@@ -111,6 +111,22 @@ pub fn deep_candidates(
     Ok(from_env && !single_pass)
 }
 
+/// The environment switch for the `find_definition` tool (#917): off
+/// unless `1`, until a measured run says otherwise.
+pub const ENV_FIND_DEFINITION: &str = "QUORUM_DEEP_FIND_DEFINITION";
+
+/// Whether `--deep` offers `find_definition`: `1` is on; unset, empty or
+/// `0` is off; any other value is an error naming the variable.
+pub fn deep_find_definition(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
+    match lookup(ENV_FIND_DEFINITION).as_deref() {
+        None | Some("" | "0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{ENV_FIND_DEFINITION}={other:?}: expected 0 or 1 (1 offers --deep the find_definition tool)"
+        )),
+    }
+}
+
 /// The environment variable for [`AgentConfig::max_tool_calls`], which
 /// `--deep-tool-calls` outranks.
 pub const ENV_TOOL_CALLS: &str = "QUORUM_DEEP_TOOL_CALLS";
@@ -3050,6 +3066,27 @@ mod tests {
             })
             .collect();
         assert_eq!(serde_json::Value::Array(ran), golden);
+    }
+
+    #[test]
+    fn find_definition_is_off_unless_the_variable_is_1() {
+        let env = |v: Option<&'static str>| {
+            move |k: &str| {
+                assert_eq!(k, ENV_FIND_DEFINITION);
+                v.map(str::to_string)
+            }
+        };
+        assert_eq!(deep_find_definition(env(None)), Ok(false));
+        assert_eq!(deep_find_definition(env(Some(""))), Ok(false));
+        assert_eq!(deep_find_definition(env(Some("0"))), Ok(false));
+        assert_eq!(deep_find_definition(env(Some("1"))), Ok(true));
+        for bad in ["yes", " 1", "true"] {
+            let err = deep_find_definition(env(Some(bad))).unwrap_err();
+            assert!(
+                err.contains(ENV_FIND_DEFINITION) && err.contains(bad),
+                "{err}"
+            );
+        }
     }
 
     #[test]

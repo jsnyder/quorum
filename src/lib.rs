@@ -67,6 +67,9 @@ pub mod analysis;
 // ast-grep rule scanning.
 pub mod ast_grep;
 
+// Definitions by name, from ast-grep outlines (#917).
+pub mod symbol_index;
+
 // Code hydration: turning raw findings into rich, navigable findings.
 pub mod diff;
 pub mod focus;

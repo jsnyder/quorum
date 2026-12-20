@@ -239,6 +239,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ast-grep-outline"
+version = "0.51.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e31c4e5fbfc8796403306631dd5821852863ee862ac5e1e52218f11e7dc6950"
+dependencies = [
+ "ast-grep-config",
+ "ast-grep-core",
+ "regex",
+ "serde",
+ "serde-saphyr",
+ "thiserror",
+]
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3016,6 +3030,7 @@ dependencies = [
  "ast-grep-config",
  "ast-grep-core",
  "ast-grep-language",
+ "ast-grep-outline",
  "async-trait",
  "axum",
  "bm25",
