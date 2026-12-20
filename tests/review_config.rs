@@ -616,8 +616,18 @@ fn deep_does_not_send_a_file_a_scope_excludes() {
     assert_eq!(sent.len(), 2, "only src/lib.rs is sent:\n{stderr}");
     for req in &sent {
         let system = system_message(req);
-        assert!(system.contains("src/lib.rs"), "{system}");
-        assert!(!system.contains("planted.rs"), "{system}");
+        assert!(system.contains("src/lib.rs`"), "{system}");
+        // The project listing names the excluded file, as `list_files`
+        // does (#891: the tools keep its content from the model, not its
+        // name). Nothing else in the request may: it is not under review.
+        let (before, rest) = system
+            .split_once("<file_listing>")
+            .unwrap_or_else(|| panic!("no project listing: {system}"));
+        let (listing, after) = rest.split_once("</file_listing>").unwrap();
+        assert!(listing.contains("fixtures/planted.rs"), "{listing}");
+        assert!(!before.contains("planted.rs"), "{before}");
+        assert!(!after.contains("planted.rs"), "{after}");
+        assert!(!req["messages"][1].to_string().contains("planted"), "{req}");
     }
     let excluded = scope_excluded(&out);
     assert_eq!(excluded.len(), 1, "{stderr}");

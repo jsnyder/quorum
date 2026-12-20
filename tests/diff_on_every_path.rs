@@ -230,14 +230,16 @@ fn deep_parallel_prompts_carry_each_files_diff() {
     // #800: both requests carry the whole diff, which names both files and
     // holds both files' hunks; what is asked here is the per-file part.
     let prompts: Vec<String> = prompts.iter().map(|p| without_whole_diff(p)).collect();
+    // The file a request reviews is the one its prompt names in backticks:
+    // the project listing names both files in every request.
     let subject_prompt = prompts
         .iter()
-        .find(|p| p.contains("subject.rs"))
+        .find(|p| p.contains("subject.rs`"))
         .expect("subject.rs was reviewed");
     assert_diff_shown("--deep --parallel", subject_prompt);
     let second_prompt = prompts
         .iter()
-        .find(|p| p.contains("second.rs"))
+        .find(|p| p.contains("second.rs`"))
         .expect("second.rs was reviewed");
     assert!(
         second_prompt.contains(DIFF_HEADER) && second_prompt.contains("-    v.unwrap_or(0)"),

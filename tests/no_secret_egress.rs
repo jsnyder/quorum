@@ -127,7 +127,9 @@ fn deep_review_sends_no_secret() {
 #[test]
 fn deep_project_listing_sends_no_secret() {
     let tmp = tempfile::tempdir().unwrap();
-    let subject = write_leaky_source(tmp.path());
+    // The source is clean: the only canary in the project is a file name.
+    let subject = tmp.path().join("clean.rs");
+    std::fs::write(&subject, "fn main() {}\n").unwrap();
     std::fs::write(tmp.path().join(format!("{CANARY}.pem")), "").unwrap();
     std::fs::write(tmp.path().join("neighbour.rs"), "").unwrap();
     // The marker that makes this directory the project the tools list.
