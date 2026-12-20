@@ -868,7 +868,10 @@ impl ToolRegistry {
                 grep_args["path_glob"] = serde_json::json!(glob);
             }
             let room = max_output_bytes.saturating_sub(head.len());
-            let grep = self.exec_grep(&grep_args, room)?;
+            // A failed walk does not lose the notice and notes (PR #929).
+            let grep = self
+                .exec_grep(&grep_args, room)
+                .unwrap_or_else(|e| format!("[the literal search stopped: {e}]"));
             return Ok(with_notes(&(head + &grep), &notes, max_output_bytes));
         }
 
@@ -2651,6 +2654,35 @@ mod tests {
         );
         assert!(sub.contains("scripts/settle.sh:2: echo hi"), "{sub}");
         assert!(!sub.contains("run.sh:1"), "{sub}");
+    }
+
+    /// PR #929 (quorum): an unreadable directory that stops the literal
+    /// fallback does not lose the notice and the notes already made.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_literal_fallback_keeps_the_notice_and_notes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = def_repo();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let out = def_registry(&dir).execute(
+            "find_definition",
+            &serde_json::json!({"name": "absent_name"}),
+            50_000,
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let out = out.expect("a tool answer, not an error");
+        assert!(
+            out.starts_with("No definition of 'absent_name' found by syntax"),
+            "{out}"
+        );
+        assert!(out.contains("[the literal search stopped:"), "{out}");
+        assert!(out.contains("could not be read: locked"), "{out}");
     }
 
     #[test]

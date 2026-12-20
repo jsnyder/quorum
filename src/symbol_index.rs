@@ -204,8 +204,34 @@ fn whole_lines(source: &str, range: std::ops::Range<usize>) -> &str {
 /// them; [`Found::total`] counts them all. Only files that contain `name`
 /// are parsed.
 pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
+    // Distances on whole paths, so a search narrowed to a subtree the
+    // reviewed file is not in still ranks from it.
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let base = canonical(root);
+    let base = if base.is_file() {
+        base.parent().map(Path::to_path_buf).unwrap_or(base)
+    } else {
+        base
+    };
+    let reviewing = lookup.reviewing.map(canonical);
+    let rank = |all: &mut Vec<Definition>| {
+        all.sort_by(|a, b| {
+            let near = |d: &Definition| {
+                reviewing
+                    .as_deref()
+                    .map_or(0, |r| tree_distance(r, &base.join(&d.path)))
+            };
+            near(a)
+                .cmp(&near(b))
+                .then_with(|| a.path.cmp(&b.path))
+                .then(a.start_line.cmp(&b.start_line))
+        });
+    };
     let mut found = Found::default();
     let mut all = Vec::new();
+    // Definitions ranked out while the walk ran (PR #929): only the best
+    // `max_results` keep their bodies past each prune.
+    let mut dropped = 0;
     let mut unreadable_dirs = Vec::new();
     walk(root, root, &mut unreadable_dirs, &mut |abs, rel| {
         if (lookup.skip)(abs) {
@@ -228,33 +254,20 @@ pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
             return;
         }
         match outline_named(rel, &source, |n| n == name) {
-            Some(defs) => all.extend(defs),
+            Some(defs) => {
+                all.extend(defs);
+                if all.len() > 2 * lookup.max_results.max(1) {
+                    rank(&mut all);
+                    dropped += all.len() - lookup.max_results;
+                    all.truncate(lookup.max_results);
+                }
+            }
             None => found.without_outline.push(rel.to_path_buf()),
         }
     });
     found.unreadable.extend(unreadable_dirs);
-    // Distances on whole paths, so a search narrowed to a subtree the
-    // reviewed file is not in still ranks from it.
-    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let base = canonical(root);
-    let base = if base.is_file() {
-        base.parent().map(Path::to_path_buf).unwrap_or(base)
-    } else {
-        base
-    };
-    let reviewing = lookup.reviewing.map(canonical);
-    all.sort_by(|a, b| {
-        let near = |d: &Definition| {
-            reviewing
-                .as_deref()
-                .map_or(0, |r| tree_distance(r, &base.join(&d.path)))
-        };
-        near(a)
-            .cmp(&near(b))
-            .then_with(|| a.path.cmp(&b.path))
-            .then(a.start_line.cmp(&b.start_line))
-    });
-    found.total = all.len();
+    rank(&mut all);
+    found.total = dropped + all.len();
     all.truncate(lookup.max_results);
     found.definitions = all;
     found
@@ -460,6 +473,8 @@ mod tests {
             )
             .unwrap();
         }
+        // A privileged process (root in a container) reads mode 000 anyway.
+        let locked_is_readable = std::fs::read_dir(dir.path().join("locked")).is_ok();
         let found = find_definitions(dir.path(), "lost", &lookup());
         #[cfg(unix)]
         {
@@ -471,14 +486,45 @@ mod tests {
             .unwrap();
         }
         let paths: Vec<_> = found.definitions.iter().map(|d| d.path.clone()).collect();
-        assert_eq!(paths, [PathBuf::from("ok.rs")]);
         let mut unreadable = found.unreadable.clone();
         unreadable.sort();
-        #[cfg(unix)]
-        assert_eq!(
-            unreadable,
-            [PathBuf::from("latin1.rs"), PathBuf::from("locked")]
+        if locked_is_readable {
+            assert_eq!(paths, ["locked/x.rs", "ok.rs"].map(PathBuf::from));
+            assert_eq!(unreadable, [PathBuf::from("latin1.rs")]);
+        } else {
+            assert_eq!(paths, [PathBuf::from("ok.rs")]);
+            #[cfg(unix)]
+            assert_eq!(
+                unreadable,
+                [PathBuf::from("latin1.rs"), PathBuf::from("locked")]
+            );
+        }
+    }
+
+    /// PR #929 (quorum): bodies are kept only for the best results while
+    /// the walk runs; the nearest is kept wherever the walk finds it.
+    #[test]
+    fn the_nearest_definition_survives_the_cap_when_found_mid_walk() {
+        let dir = TempDir::new().unwrap();
+        // Walk order: a0, a1, m (the nearest), then z0..z4.
+        for d in ["a0", "a1", "z0", "z1", "z2", "z3", "z4"] {
+            write(dir.path(), &format!("{d}/far.py"), "def run():\n    pass\n");
+        }
+        write(dir.path(), "m/near.py", "def run():\n    pass\n");
+        write(dir.path(), "m/page.py", "run()\n");
+        let reviewing = dir.path().join("m/page.py");
+        let found = find_definitions(
+            dir.path(),
+            "run",
+            &Lookup {
+                reviewing: Some(&reviewing),
+                max_results: 1,
+                ..lookup()
+            },
         );
+        let paths: Vec<_> = found.definitions.iter().map(|d| d.path.clone()).collect();
+        assert_eq!(paths, [PathBuf::from("m/near.py")]);
+        assert_eq!(found.total, 8);
     }
 
     /// PR #929 (CodeRabbit): a search narrowed to a subtree the reviewed
