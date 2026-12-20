@@ -69,18 +69,32 @@ pub enum RuleFileError {
 ///
 /// # Errors
 ///
-/// [`RuleFileError::Rule`] when the file is not YAML, holds no rule document
-/// (empty or only comments), or a document is not a rule document (the whole
-/// file is rejected, as `from_yaml_string` does),
-/// then, document by document, [`RuleFileError::Rule`] for a rule that does
-/// not compile and [`RuleFileError::Metadata`] for an invalid metadata block.
+/// When the file does not parse as rule documents (it is not YAML, or a
+/// document is not a rule document; the whole file is rejected, as
+/// `from_yaml_string` does): [`RuleFileError::Metadata`] if any document
+/// that can still be read has an invalid metadata block, else
+/// [`RuleFileError::Rule`]. [`RuleFileError::Rule`] for a file with no rule
+/// document (empty or only comments). Then, document by document,
+/// [`RuleFileError::Rule`] for a rule that does not compile and
+/// [`RuleFileError::Metadata`] for an invalid metadata block.
 pub fn parse_rule_documents(
     yaml: &str,
     globals: &GlobalRules,
 ) -> Result<Vec<(RuleConfig<SupportLang>, RuleMetadata)>, RuleFileError> {
     let rule_err = |e: &dyn std::fmt::Display| RuleFileError::Rule(e.to_string());
-    let documents = ast_grep_config::from_multiple::<SerializableRuleConfig<SupportLang>>(yaml)
-        .map_err(|e| rule_err(&e))?;
+    let documents =
+        match ast_grep_config::from_multiple::<SerializableRuleConfig<SupportLang>>(yaml) {
+            Ok(documents) => documents,
+            // One error for the whole stream, so no document's metadata was
+            // read. An invalid metadata block anywhere in the file must still
+            // be the metadata error (#820).
+            Err(e) => {
+                return Err(match invalid_metadata_in_unparsed(yaml) {
+                    Some(invalid) => RuleFileError::Metadata(invalid),
+                    None => rule_err(&e),
+                });
+            }
+        };
     // `from_multiple` skips empty documents, so an empty or comment-only file
     // is no documents and no error. Before 0.51 it did not parse.
     if documents.is_empty() {
@@ -108,6 +122,24 @@ fn rule_metadata(block: &ast_grep_config::Metadata) -> Result<RuleMetadata, Stri
         other => other,
     };
     value.deserialize_into().map_err(|e| e.to_string())
+}
+
+/// The first invalid `metadata` block in a file that did not parse as rule
+/// documents, if its YAML can be read at all: every document is read again
+/// for its `metadata` key alone. `None` when there is none, or when the text
+/// is not a stream of YAML mappings (then only the rule error is known).
+fn invalid_metadata_in_unparsed(yaml: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct MetadataOnly {
+        #[serde(default)]
+        metadata: Option<serde_value::Value>,
+    }
+    ast_grep_config::from_multiple::<MetadataOnly>(yaml)
+        .ok()?
+        .into_iter()
+        .filter_map(|document| document.metadata)
+        .find_map(|block| block.deserialize_into::<RuleMetadata>().err())
+        .map(|e| e.to_string())
 }
 
 /// Maximum size for a single ast-grep YAML rule file. Files exceeding this
@@ -1369,6 +1401,37 @@ rule:
             let e = rule_error(yaml);
             assert!(e.contains("no rule"), "{yaml:?}: {e}");
         }
+    }
+
+    /// #820 holds across the engine bump: an invalid metadata value is a
+    /// metadata error (fatal in every root) even when another document of the
+    /// file is not a rule at all. `from_multiple` fails the whole stream on
+    /// that document, so the metadata is read in a second, untyped pass.
+    #[test]
+    fn invalid_metadata_is_a_metadata_error_even_beside_a_document_that_is_not_a_rule() {
+        let bad_metadata = ts_rule_document("r", "metadata:\n  precision: odd\n");
+        for yaml in [
+            format!("{bad_metadata}---\njust: text\n"),
+            format!("just: text\n---\n{bad_metadata}"),
+        ] {
+            match parse_rule_documents(&yaml, &GlobalRules::default()) {
+                Err(RuleFileError::Metadata(e)) => assert!(e.contains("odd"), "{e}"),
+                other => panic!(
+                    "expected a metadata error, got {:?}",
+                    other.map(|v| v.len())
+                ),
+            }
+        }
+        // A block that is not a mapping is invalid metadata, not a bad rule.
+        let not_a_mapping = ts_rule_document("r", "metadata: text\n");
+        assert!(matches!(
+            parse_rule_documents(&not_a_mapping, &GlobalRules::default()),
+            Err(RuleFileError::Metadata(_))
+        ));
+        // With valid metadata the same file is a rule error, as before.
+        let fine = ts_rule_document("r", "metadata:\n  precision: high\n");
+        let e = rule_error(&format!("{fine}---\njust: text\n"));
+        assert!(e.contains("missing field `language`"), "{e}");
     }
 
     /// Codex on #779: with the same (language, id) twice in one file, the
