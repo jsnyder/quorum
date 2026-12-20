@@ -88,8 +88,11 @@ jobs:
           QUORUM_REVIEW_MODE: ${{ vars.QUORUM_REVIEW_MODE }}
       # One line per run, in the log and the run summary, so the trial's cost
       # can be added up with `gh run view --log | grep quorum-cost`. The runner
-      # starts with no state, so the 7-day totals are this run's. usd is an
-      # estimate from quorum's price table and counts cached input at full price.
+      # starts with no state, so the 7-day totals are this run's. tokens_cached
+      # is the part of tokens_in the provider served from its prompt cache
+      # (`// 0`: a quorum release without the field prints 0, not null). usd is
+      # an estimate from quorum's price table and still counts cached input at
+      # full price, so the real bill is lower when tokens_cached is not 0.
       - name: Review cost
         if: always()
         # Bookkeeping: a failure here must not fail the job the report waits on.
@@ -98,7 +101,7 @@ jobs:
           quorum stats --json | jq -r --arg mode "${QUORUM_COST_MODE:-none}" \
             --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
-            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d)"' \
+            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d)"' \
             | tee -a "$GITHUB_STEP_SUMMARY"
       # #496: record the PR number here, where it is known.
       #
