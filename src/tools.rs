@@ -226,7 +226,7 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "grep".into(),
                 description:
-                    "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers."
+                    "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers. Skipped: any file or directory whose name starts with '.', symlinks, and the directories node_modules, target, __pycache__ and venv."
                         .into(),
                 parameters: serde_json::json!({
                     "type": "object",
@@ -877,6 +877,32 @@ mod tests {
         dir
     }
 
+    /// The grep description says what the search is and what it leaves out
+    /// (quorum on #924: a model told "the files under the tool root" reads
+    /// no match in `.github` as proof there is none).
+    #[test]
+    fn the_grep_description_says_what_is_searched_and_what_is_skipped() {
+        let dir = TempDir::new().unwrap();
+        let defs = ToolRegistry::new(dir.path()).tool_definitions();
+        let grep = defs.iter().find(|t| t.name == "grep").unwrap();
+        for said in [
+            "literal text",
+            "case-sensitive",
+            "within one line",
+            "starts with '.'",
+            "symlinks",
+            "node_modules",
+            "target",
+            "__pycache__",
+            "venv",
+        ] {
+            assert!(
+                grep.description.contains(said),
+                "{said:?}: {}",
+                grep.description
+            );
+        }
+    }
     #[test]
     fn registry_lists_tools() {
         let dir = setup_repo();
