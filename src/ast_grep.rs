@@ -125,20 +125,22 @@ fn rule_metadata(block: &ast_grep_config::Metadata) -> Result<RuleMetadata, Stri
 }
 
 /// The first invalid `metadata` block in a file that did not parse as rule
-/// documents, if its YAML can be read at all: every document is read again
-/// for its `metadata` key alone. `None` when there is none, or when the text
-/// is not a stream of YAML mappings (then only the rule error is known).
+/// documents: every document is read again as plain YAML, and each mapping's
+/// `metadata` key is checked. A document that is not a mapping has none.
+///
+/// `None` when no block is invalid, and when the text is not YAML at all:
+/// the parser gives one error for the whole stream, so a syntax error in one
+/// document leaves the others unread and only the rule error is known.
 fn invalid_metadata_in_unparsed(yaml: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct MetadataOnly {
-        #[serde(default)]
-        metadata: Option<serde_value::Value>,
-    }
-    ast_grep_config::from_multiple::<MetadataOnly>(yaml)
+    use serde_value::Value;
+    ast_grep_config::from_multiple::<Value>(yaml)
         .ok()?
         .into_iter()
-        .filter_map(|document| document.metadata)
-        .find_map(|block| block.deserialize_into::<RuleMetadata>().err())
+        .filter_map(|document| match document {
+            Value::Map(mut keys) => keys.remove(&Value::String("metadata".into())),
+            _ => None,
+        })
+        .find_map(|block| block.deserialize_into::<Option<RuleMetadata>>().err())
         .map(|e| e.to_string())
 }
 
@@ -1413,6 +1415,9 @@ rule:
         for yaml in [
             format!("{bad_metadata}---\njust: text\n"),
             format!("just: text\n---\n{bad_metadata}"),
+            // CodeRabbit on #925: a sibling that is not even a mapping.
+            format!("{bad_metadata}---\n42\n"),
+            format!("- a\n- b\n---\n{bad_metadata}"),
         ] {
             match parse_rule_documents(&yaml, &GlobalRules::default()) {
                 Err(RuleFileError::Metadata(e)) => assert!(e.contains("odd"), "{e}"),
@@ -1432,6 +1437,9 @@ rule:
         let fine = ts_rule_document("r", "metadata:\n  precision: high\n");
         let e = rule_error(&format!("{fine}---\njust: text\n"));
         assert!(e.contains("missing field `language`"), "{e}");
+        // So is one with an empty metadata block, which is the default.
+        let empty = ts_rule_document("r", "metadata:\n");
+        rule_error(&format!("{empty}---\n42\n"));
     }
 
     /// Codex on #779: with the same (language, id) twice in one file, the
