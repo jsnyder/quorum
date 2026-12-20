@@ -516,15 +516,19 @@ pub fn render_body_finding(review_finding: &ReviewFinding, version: &str) -> Str
 /// included both, so any finding posted inline disappeared from the breakdown:
 /// two inline criticals and one body info rendered as "3 findings (1 info)".
 /// Taking both slices makes the omission impossible rather than merely fixed.
-fn format_summary_counts(inline_findings: &[Finding], body_findings: &[ReviewFinding]) -> String {
-    let total = inline_findings.len() + body_findings.len();
+fn format_summary_counts(
+    inline_findings: &[Finding],
+    body_findings: &[ReviewFinding],
+    held: &[ReviewFinding],
+) -> String {
+    let total = inline_findings.len() + body_findings.len() + held.len();
 
     let mut crits = 0u32;
     let mut warns = 0u32;
     let mut infos = 0u32;
     for f in inline_findings
         .iter()
-        .chain(body_findings.iter().map(|rf| &rf.finding))
+        .chain(body_findings.iter().chain(held).map(|rf| &rf.finding))
     {
         match f.severity {
             Severity::Critical | Severity::High => crits += 1,
@@ -550,13 +554,14 @@ fn format_summary_counts(inline_findings: &[Finding], body_findings: &[ReviewFin
         format!(" ({})", parts.join(", "))
     };
 
-    let location = if body_findings.is_empty() {
+    let in_summary = body_findings.len() + held.len();
+    let location = if in_summary == 0 {
         String::new()
     } else {
         format!(
             " | {} inline, {} in summary",
             inline_findings.len(),
-            body_findings.len()
+            in_summary
         )
     };
 
@@ -589,6 +594,7 @@ fn write_capped_list(out: &mut String, items: impl ExactSizeIterator<Item = Stri
     writeln!(out).unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_review_body(
     marker: &str,
     inline_findings: &[Finding],
@@ -597,12 +603,14 @@ pub fn render_review_body(
     incomplete: Option<&crate::finding::ReviewIncomplete>,
     carried: usize,
     unverified: &[ReviewFinding],
+    not_inline: Option<&NotInline>,
 ) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(4096);
     writeln!(out, "{}\n", marker).unwrap();
 
-    let total = inline_findings.len() + body_findings.len();
+    let held = not_inline.map_or(&[][..], |n| n.findings.as_slice());
+    let total = inline_findings.len() + body_findings.len() + held.len();
     writeln!(out, "## Quorum Review\n").unwrap();
 
     if let Some(i) = incomplete.filter(|i| i.axes_failed > 0) {
@@ -711,31 +719,81 @@ pub fn render_review_body(
         return out;
     }
 
-    let summary = format_summary_counts(inline_findings, body_findings);
+    let summary = format_summary_counts(inline_findings, body_findings, held);
     writeln!(out, "{}\n", summary).unwrap();
     carried_line(&mut out);
 
-    if body_findings.is_empty() {
-        write_unverified_section(&mut out, unverified);
-        return out;
-    }
-
-    writeln!(out, "### Findings outside changed lines\n").unwrap();
     // #896: the unverified section's heading, "and N more" line and closing
-    // tag are written whatever is left, so this list leaves them room.
+    // tag are written whatever is left, so the lists before it leave them
+    // room.
     let unverified_reserve = if unverified.is_empty() {
         0
     } else {
         UNVERIFIED_SECTION_OVERHEAD
     };
 
-    for (rendered_count, f) in body_findings.iter().enumerate() {
+    // #916: findings on changed lines that got no inline comment come
+    // first: they are about this change, and the ones outside it are not.
+    if let Some(not_inline) = not_inline.filter(|n| !n.findings.is_empty()) {
+        let plural = if held.len() == 1 { "" } else { "s" };
+        let (open, summary) = match not_inline.reason {
+            NotInlineReason::OverCap(max) => (
+                "",
+                format!(
+                    "{} more finding{plural} on changed lines, not posted inline (--max-inline {max})",
+                    held.len(),
+                ),
+            ),
+            NotInlineReason::RateLimited => (
+                " open",
+                format!(
+                    "{} finding{plural} on changed lines, not posted inline: GitHub rate-limited the inline comments",
+                    held.len(),
+                ),
+            ),
+        };
+        writeln!(out, "<details{open}>\n<summary>{summary}</summary>\n").unwrap();
+        let reserve = unverified_reserve
+            + if body_findings.is_empty() {
+                0
+            } else {
+                OUTSIDE_SECTION_OVERHEAD
+            };
+        const CLOSE: &str = "</details>\n";
+        write_body_findings(&mut out, held, version, reserve + CLOSE.len() + 1);
+        writeln!(out, "{CLOSE}").unwrap();
+    }
+
+    if !body_findings.is_empty() {
+        writeln!(out, "### Findings outside changed lines\n").unwrap();
+        write_body_findings(&mut out, body_findings, version, unverified_reserve);
+    }
+
+    write_unverified_section(&mut out, unverified);
+    out
+}
+
+/// Room the "Findings outside changed lines" heading and its "omitted"
+/// line need when the list before them has used the budget.
+const OUTSIDE_SECTION_OVERHEAD: usize = 300;
+
+/// Write `findings` as body entries while they fit [`REVIEW_BODY_LIMIT`]
+/// less `reserve` (what the sections after this one always write), then
+/// say how many did not fit.
+fn write_body_findings(
+    out: &mut String,
+    findings: &[ReviewFinding],
+    version: &str,
+    reserve: usize,
+) {
+    use std::fmt::Write;
+    for (rendered_count, f) in findings.iter().enumerate() {
         let entry = render_body_finding(f, version);
-        if out.len() + entry.len() + 100 + unverified_reserve > REVIEW_BODY_LIMIT {
-            let remaining = body_findings.len() - rendered_count;
+        if out.len() + entry.len() + 100 + reserve > REVIEW_BODY_LIMIT {
+            let remaining = findings.len() - rendered_count;
             writeln!(
                 out,
-                "\n... {} additional findings omitted from review body. See CI artifact for full results.",
+                "\n... {} additional findings omitted from review body. See CI artifact for full results.\n",
                 remaining
             )
             .unwrap();
@@ -743,9 +801,22 @@ pub fn render_review_body(
         }
         writeln!(out, "{}\n", entry).unwrap();
     }
+}
 
-    write_unverified_section(&mut out, unverified);
-    out
+/// #916: findings on changed lines that this review does not post inline,
+/// listed in its body instead, and why.
+#[derive(Debug, Clone)]
+pub struct NotInline {
+    pub findings: Vec<ReviewFinding>,
+    pub reason: NotInlineReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotInlineReason {
+    /// More candidates than `--max-inline`, whose value this carries.
+    OverCap(usize),
+    /// GitHub rate-limited the post that had inline comments, twice.
+    RateLimited,
 }
 
 /// More than [`write_unverified_section`] writes besides its entries.
@@ -1027,6 +1098,18 @@ pub enum GitHubReportError {
     /// #769: the diff's hunk bodies disagree with their headers, so no
     /// comment position read from it can be trusted.
     MalformedDiff(crate::diff::MalformedDiff),
+    /// #916: the create-review request failed in transit and the PR's
+    /// reviews could not be read to see whether it was created.
+    PostOutcomeUnknown {
+        post: String,
+        check: String,
+    },
+    /// #916: the PR's head changed while the post waited on a rate limit,
+    /// so nothing (more) was posted. Not a failure: as with a stale
+    /// `--head-sha`, the new head's own run posts its review.
+    HeadMoved {
+        now: String,
+    },
 }
 
 impl std::fmt::Display for GitHubReportError {
@@ -1044,6 +1127,14 @@ impl std::fmt::Display for GitHubReportError {
                 "GitHub token contains characters that cannot appear in an HTTP header"
             ),
             Self::MalformedDiff(e) => write!(f, "{}", e),
+            Self::HeadMoved { now } => write!(
+                f,
+                "the PR's head moved to {now} while waiting on GitHub's rate limit"
+            ),
+            Self::PostOutcomeUnknown { post, check } => write!(
+                f,
+                "the review post failed in transit ({post}) and whether GitHub created it could not be checked ({check}); not retried, since a retry could post the review twice. Look at the PR before re-running"
+            ),
         }
     }
 }
@@ -1091,7 +1182,13 @@ pub struct PostReviewRequest {
     /// The login `token` acts as when `GET /user` cannot say (#640). Inside
     /// GitHub Actions that is `github-actions[bot]`; see `actions_bot_login`.
     pub bot_login: Option<String>,
+    /// #916: the most findings posted inline in this review; `0` is no
+    /// limit. The rest are listed in the review body.
+    pub max_inline: usize,
 }
+
+/// `--max-inline` when the flag is not given.
+pub const DEFAULT_MAX_INLINE: usize = 5;
 
 pub struct PostReviewResult {
     pub review_id: u64,
@@ -1103,6 +1200,10 @@ pub struct PostReviewResult {
     /// #896: unverified `--deep` findings, listed in the review body's
     /// collapsed section and never posted inline.
     pub unverified_count: usize,
+    /// #916: findings on changed lines listed in the body instead of
+    /// posted inline, and why. Not part of `body_count`.
+    pub not_inline_count: usize,
+    pub not_inline_reason: Option<NotInlineReason>,
     pub dismissed_previous: Option<u64>,
 }
 
@@ -1110,9 +1211,23 @@ impl PostReviewResult {
     /// The counts for the stderr "done" line. Unverified findings are
     /// named only when there are any, which is only after `--deep`.
     pub fn counts(&self) -> String {
+        let held = match self.not_inline_reason {
+            Some(NotInlineReason::OverCap(max)) => format!(
+                " ({} of them over --max-inline {})",
+                self.not_inline_count, max
+            ),
+            Some(NotInlineReason::RateLimited) => format!(
+                " ({} of them refused inline by GitHub's rate limit)",
+                self.not_inline_count
+            ),
+            None => String::new(),
+        };
         let mut s = format!(
-            "{} inline, {} in summary, {} already posted",
-            self.inline_count, self.body_count, self.carried_count
+            "{} inline, {} in summary{}, {} already posted",
+            self.inline_count,
+            self.body_count + self.not_inline_count,
+            held,
+            self.carried_count
         );
         if self.unverified_count > 0 {
             s.push_str(&format!(", {} unverified", self.unverified_count));
@@ -1639,10 +1754,6 @@ pub async fn post_review(
     // active quorum review at all. A stale review is better than none.
 
     // Classify findings
-    let mut inline_comments = Vec::new();
-    // #572: kept so the severity breakdown can count them; the comments alone
-    // carry rendered text, not severities.
-    let mut inline_findings = Vec::new();
     let mut body_findings = Vec::new();
     let mut inline_candidates = Vec::new();
     // #896: what `--deep` could not confirm is listed in the body, in or
@@ -1677,65 +1788,135 @@ pub async fn post_review(
     // #775: an earlier comment for the same finding stands for it.
     let (to_post, carried) = partition_carried(inline_candidates, &prior);
     let carried = carried.len();
+    // #916: the cap applies to what is left, so a finding already on the PR
+    // takes no slot and a held-back one competes again on the next push.
+    let (kept, over_cap) = cap_inline(&to_post, req.max_inline);
 
-    for (file_path, finding) in to_post {
-        // #572: keyed on `line_start < anchor`, not on `line_start !=
-        // line_end`. The comment's end is `anchor_line()`, which is
-        // `cited_lines.start` when set and `line_start` otherwise -- so a
-        // finding with `line_start != line_end` but no cited lines produced
-        // `start_line == line`, which GitHub rejects. Since the comment
-        // travels inside the create-review POST, that failed the entire
-        // review.
-        let multiline = finding.line_start < finding.anchor_line();
-        inline_comments.push(ReviewComment {
-            path: file_path.to_string(),
-            body: render_inline_comment(finding, &req.version),
-            line: finding.anchor_line(),
-            side: "RIGHT".into(),
-            start_line: multiline.then_some(finding.line_start),
-            start_side: multiline.then(|| "RIGHT".into()),
-        });
-        inline_findings.push(finding.clone());
-    }
-
-    let review_body = render_review_body(
-        &marker,
-        &inline_findings,
-        &body_findings,
-        &req.version,
-        req.incomplete.as_ref(),
-        carried,
-        &unverified,
-    );
-
-    let create_req = CreateReviewRequest {
-        commit_id: req.commit_sha.clone(),
-        event: "COMMENT".into(),
-        body: review_body,
-        comments: inline_comments,
+    let build = |inline: &[InlineCandidate<'_>], not_inline: Option<NotInline>| {
+        let mut comments = Vec::new();
+        // #572: kept so the severity breakdown can count them; the comments
+        // alone carry rendered text, not severities.
+        let mut inline_findings = Vec::new();
+        for (file_path, finding) in inline {
+            // #572: keyed on `line_start < anchor`, not on `line_start !=
+            // line_end`. The comment's end is `anchor_line()`, which is
+            // `cited_lines.start` when set and `line_start` otherwise -- so a
+            // finding with `line_start != line_end` but no cited lines produced
+            // `start_line == line`, which GitHub rejects. Since the comment
+            // travels inside the create-review POST, that failed the entire
+            // review.
+            let multiline = finding.line_start < finding.anchor_line();
+            comments.push(ReviewComment {
+                path: file_path.to_string(),
+                body: render_inline_comment(finding, &req.version),
+                line: finding.anchor_line(),
+                side: "RIGHT".into(),
+                start_line: multiline.then_some(finding.line_start),
+                start_side: multiline.then(|| "RIGHT".into()),
+            });
+            inline_findings.push((*finding).clone());
+        }
+        CreateReviewRequest {
+            commit_id: req.commit_sha.clone(),
+            event: "COMMENT".into(),
+            body: render_review_body(
+                &marker,
+                &inline_findings,
+                &body_findings,
+                &req.version,
+                req.incomplete.as_ref(),
+                carried,
+                &unverified,
+                not_inline.as_ref(),
+            ),
+            comments,
+        }
+    };
+    let as_review_findings = |candidates: &[InlineCandidate<'_>]| -> Vec<ReviewFinding> {
+        candidates
+            .iter()
+            .map(|(path, finding)| ReviewFinding {
+                file_path: path.to_string(),
+                finding: (*finding).clone(),
+            })
+            .collect()
     };
 
-    let base = api_base(req);
+    let mut not_inline = (!over_cap.is_empty()).then(|| NotInline {
+        findings: as_review_findings(&over_cap),
+        reason: NotInlineReason::OverCap(req.max_inline),
+    });
+    let mut create_req = build(&kept, not_inline.clone());
+
     let url = format!(
         "{}/repos/{}/{}/pulls/{}/reviews",
         base, req.owner, req.repo, req.pr_number
     );
-    let headers = github_client_headers(&req.token)?;
-    let resp = client
-        .post(&url)
-        .headers(headers)
-        .json(&create_req)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        return Err(GitHubReportError::Api {
-            status: resp.status().as_u16(),
-            message: resp.text().await.unwrap_or_default(),
-        });
-    }
-
-    let review: ReviewResponse = resp.json().await?;
+    // #916: one retry, and only where it cannot post the review twice. A
+    // rate-limit answer created nothing; a request that failed in transit
+    // is retried only after `create_review` found no review with this
+    // run's marker on the PR.
+    let review_id = match create_review(client, req, &url, &create_req, &marker).await? {
+        Attempt::Created(id) => id,
+        Attempt::Refused {
+            status,
+            message,
+            rate_limit_wait: None,
+        } => return Err(GitHubReportError::Api { status, message }),
+        Attempt::NotCreated(e) => {
+            eprintln!(
+                "\nThe review post failed in transit ({e}); no review from this run is on the PR, so retrying once."
+            );
+            // The failed request can have hung for the whole HTTP timeout:
+            // same head check as after a rate-limit wait, with no wait.
+            wait_out_rate_limit(client, req, std::time::Duration::ZERO).await?;
+            create_review(client, req, &url, &create_req, &marker)
+                .await?
+                .created()?
+        }
+        Attempt::Refused {
+            status,
+            rate_limit_wait: Some(wait),
+            ..
+        } => {
+            eprintln!(
+                "\nGitHub rate-limited the review post ({status}); waiting {}s, then retrying once.",
+                wait.as_secs()
+            );
+            wait_out_rate_limit(client, req, wait).await?;
+            match create_review(client, req, &url, &create_req, &marker).await? {
+                // Rate-limited again, with inline comments to drop: they
+                // are what GitHub is refusing (107 of them on
+                // home_assistant PR 218), so the review goes up without
+                // them rather than not at all. Any other refusal, or one
+                // with nothing to drop, is the error it always was.
+                Attempt::Refused {
+                    status,
+                    rate_limit_wait: Some(wait),
+                    ..
+                } if !create_req.comments.is_empty() => {
+                    // Highest severity first, as the cap ranks them.
+                    let all = rank_by_severity(&to_post);
+                    eprintln!(
+                        "GitHub refused the retry ({status}); waiting {}s, then posting the review without inline comments: all {} finding{} are listed in the review body.",
+                        wait.as_secs(),
+                        all.len(),
+                        if all.len() == 1 { "" } else { "s" }
+                    );
+                    wait_out_rate_limit(client, req, wait).await?;
+                    not_inline = Some(NotInline {
+                        findings: as_review_findings(&all),
+                        reason: NotInlineReason::RateLimited,
+                    });
+                    create_req = build(&[], not_inline.clone());
+                    create_review(client, req, &url, &create_req, &marker)
+                        .await?
+                        .created()?
+                }
+                second => second.created()?,
+            }
+        }
+    };
 
     // The replacement is live, so the old one can go. Best-effort by design:
     // a failure here leaves two reviews visible, which is strictly better than
@@ -1746,18 +1927,225 @@ pub async fn post_review(
     };
     // #572: fail closed. No identity, no dismissals.
     let dismissed_previous = match &me {
-        Some(me) => dismiss_previous_reviews(client, req, me, review.id).await,
+        Some(me) => dismiss_previous_reviews(client, req, me, review_id).await,
         None => None,
     };
 
     Ok(PostReviewResult {
-        review_id: review.id,
+        review_id,
         inline_count: create_req.comments.len(),
         body_count: body_findings.len(),
         carried_count: carried,
         unverified_count: unverified.len(),
+        not_inline_count: not_inline.as_ref().map_or(0, |n| n.findings.len()),
+        not_inline_reason: not_inline.map(|n| n.reason),
         dismissed_previous,
     })
+}
+
+/// Sit out a rate limit, then make sure the PR's head is still the commit
+/// this review is for. The wait can be a minute, and a push during it
+/// would otherwise put this commit's findings on the new head and dismiss
+/// the new head's own review (#910 closed that window before the post;
+/// the wait reopens it).
+async fn wait_out_rate_limit(
+    client: &reqwest::Client,
+    req: &PostReviewRequest,
+    wait: std::time::Duration,
+) -> Result<(), GitHubReportError> {
+    tokio::time::sleep(wait).await;
+    let now = fetch_pr_head_sha(
+        client,
+        &req.owner,
+        &req.repo,
+        req.pr_number,
+        &req.token,
+        req.api_base_url.as_deref(),
+    )
+    .await?;
+    if now == req.commit_sha {
+        Ok(())
+    } else {
+        Err(GitHubReportError::HeadMoved { now })
+    }
+}
+
+/// The inline candidates, highest severity first; within a severity, in
+/// the order the reviewer emitted them. #916: two replays on labelled deep
+/// findings found no re-ranking that beat emitted order, so nothing else is
+/// weighed.
+fn rank_by_severity<'a>(candidates: &[InlineCandidate<'a>]) -> Vec<InlineCandidate<'a>> {
+    let mut ranked = candidates.to_vec();
+    // Stable, so emitted order survives within a severity.
+    ranked.sort_by(|a, b| b.1.severity.cmp(&a.1.severity));
+    ranked
+}
+
+/// Split the candidates into `(inline, held back)` under `--max-inline`
+/// (#916). `0` is no limit. At or under the cap nothing is reordered.
+fn cap_inline<'a>(
+    candidates: &[InlineCandidate<'a>],
+    max_inline: usize,
+) -> (Vec<InlineCandidate<'a>>, Vec<InlineCandidate<'a>>) {
+    if max_inline == 0 || candidates.len() <= max_inline {
+        return (candidates.to_vec(), Vec::new());
+    }
+    let mut kept = rank_by_severity(candidates);
+    let held = kept.split_off(max_inline);
+    (kept, held)
+}
+
+/// The longest the post waits on a rate limit, and the wait when GitHub
+/// names none: its guidance for a secondary limit without `Retry-After` is
+/// at least a minute.
+const RATE_LIMIT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long to wait before the retry when this answer is a rate limit;
+/// `None` when it is not one. GitHub answers 429, or 403 with a
+/// `Retry-After` header, an exhausted `X-RateLimit-Remaining`, or a message
+/// that says so. A 403 with none of those is a permission problem, which a
+/// retry does not fix.
+fn rate_limit_wait(
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+    body: &str,
+) -> Option<std::time::Duration> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let retry_after = header("retry-after");
+    let limited = status == 429
+        || (status == 403
+            && (retry_after.is_some()
+                || header("x-ratelimit-remaining").map(str::trim) == Some("0")
+                || body.to_ascii_lowercase().contains("rate limit")));
+    limited.then(|| {
+        retry_after
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(RATE_LIMIT_WAIT_MAX, |secs| {
+                std::time::Duration::from_secs(secs).min(RATE_LIMIT_WAIT_MAX)
+            })
+    })
+}
+
+/// What one create-review request came to.
+enum Attempt {
+    /// The review exists, with this id.
+    Created(u64),
+    /// GitHub answered with an error status, so nothing was created.
+    Refused {
+        status: u16,
+        message: String,
+        /// `Some` when the answer is a rate limit: how long to wait.
+        rate_limit_wait: Option<std::time::Duration>,
+    },
+    /// The request failed in transit, and the PR has no review with this
+    /// run's marker: safe to send again.
+    NotCreated(reqwest::Error),
+}
+
+impl Attempt {
+    /// The review's id, or the error this attempt is when nothing more is
+    /// to be tried.
+    fn created(self) -> Result<u64, GitHubReportError> {
+        match self {
+            Self::Created(id) => Ok(id),
+            Self::Refused {
+                status, message, ..
+            } => Err(GitHubReportError::Api { status, message }),
+            Self::NotCreated(e) => Err(GitHubReportError::Http(e)),
+        }
+    }
+}
+
+/// Send one create-review request. A request that fails in transit (a
+/// reset, a timeout) may still have created the review, so its outcome is
+/// read back from the PR before anyone retries (#916): found, it counts as
+/// created; not found, the caller may retry; unreadable, it is an error,
+/// since a blind retry could post the review twice.
+async fn create_review(
+    client: &reqwest::Client,
+    req: &PostReviewRequest,
+    url: &str,
+    body: &CreateReviewRequest,
+    marker: &str,
+) -> Result<Attempt, GitHubReportError> {
+    let headers = github_client_headers(&req.token)?;
+    let resp = match client
+        .post(url)
+        .headers(headers.clone())
+        .json(body)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(post) => {
+            return match review_with_marker(client, url, headers, marker).await {
+                Ok(Some(id)) => {
+                    eprintln!(
+                        "\nThe review post failed in transit ({post}), but review {id} from this run is on the PR; not posting it again."
+                    );
+                    Ok(Attempt::Created(id))
+                }
+                Ok(None) => Ok(Attempt::NotCreated(post)),
+                Err(check) => Err(GitHubReportError::PostOutcomeUnknown {
+                    post: post.to_string(),
+                    check,
+                }),
+            };
+        }
+    };
+    let status = resp.status();
+    if status.is_success() {
+        let review: ReviewResponse = resp.json().await?;
+        return Ok(Attempt::Created(review.id));
+    }
+    let resp_headers = resp.headers().clone();
+    let message = resp.text().await.unwrap_or_default();
+    Ok(Attempt::Refused {
+        status: status.as_u16(),
+        rate_limit_wait: rate_limit_wait(status.as_u16(), &resp_headers, &message),
+        message,
+    })
+}
+
+/// The id of the review on the PR whose body carries `marker` (which holds
+/// this run's id, so it is ours and from this run), if there is one.
+/// `Err` when the listing cannot be read to the end.
+async fn review_with_marker(
+    client: &reqwest::Client,
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    marker: &str,
+) -> Result<Option<u64>, String> {
+    const MAX_PAGES: u32 = 20;
+    for page in 1..=MAX_PAGES {
+        let resp = client
+            .get(url)
+            .headers(headers.clone())
+            .query(&[("per_page", "100"), ("page", &page.to_string())])
+            .send()
+            .await
+            .map_err(|e| format!("listing the PR's reviews failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "listing the PR's reviews returned {}",
+                resp.status()
+            ));
+        }
+        let reviews: Vec<ListReviewEntry> = resp
+            .json()
+            .await
+            .map_err(|e| format!("the PR's review listing did not parse: {e}"))?;
+        if let Some(found) = reviews
+            .iter()
+            .find(|r| r.body.as_deref().is_some_and(|b| b.contains(marker)))
+        {
+            return Ok(Some(found.id));
+        }
+        if reviews.len() < 100 {
+            return Ok(None);
+        }
+    }
+    Err(format!("the PR has more than {} reviews", MAX_PAGES * 100))
 }
 
 #[cfg(test)]
@@ -2120,6 +2508,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         assert!(body.contains("Review incomplete:"), "{body}");
         assert!(body.contains("1 of 2 skill axes failed"), "{body}");
@@ -2151,6 +2540,7 @@ mod tests {
             Some(&inc),
             0,
             &[],
+            None,
         );
         assert!(body.contains("1 judge call(s) failed"), "{body}");
         assert!(
@@ -2179,6 +2569,7 @@ mod tests {
             Some(&inc),
             0,
             &[],
+            None,
         );
         assert!(body.contains("**Review failed:** 1 file(s)"), "{body}");
         assert!(body.contains("src/a.rs"), "{body}");
@@ -2204,6 +2595,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         let notice = body
             .find("**Not sent to the model:** 25 file(s)")
@@ -2240,6 +2632,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         assert!(body.contains("- `packages/@acme/ui/x.ts`\n"), "{body}");
         assert!(
@@ -2264,6 +2657,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         assert!(body.len() < 8192, "body is {} bytes", body.len());
         assert!(
@@ -2290,6 +2684,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         assert_eq!(body.matches("(not_json)").count(), 20, "{body}");
         assert!(body.contains("- and 480 more"), "{body}");
@@ -2322,6 +2717,7 @@ mod tests {
             Some(&incomplete),
             0,
             &[],
+            None,
         );
         let listed = body.matches("(network_error)").count();
         assert!(
@@ -2347,6 +2743,7 @@ mod tests {
             None,
             0,
             &[],
+            None,
         );
         assert!(body.contains("quorum-review-marker"));
         assert!(body.contains("No findings."));
@@ -2378,7 +2775,16 @@ mod tests {
             "Unconfirmed: unwrap() on a fallible parse can panic",
             "text.parse::<i32>().unwrap() panics on bad input.\nReturn a Result instead.",
         )];
-        let body = render_review_body("<!-- m -->", &inline, &[], "0.39.0", None, 0, &unverified);
+        let body = render_review_body(
+            "<!-- m -->",
+            &inline,
+            &[],
+            "0.39.0",
+            None,
+            0,
+            &unverified,
+            None,
+        );
         assert_eq!(
             body,
             "<!-- m -->\n\n## Quorum Review\n\n1 findings (1 critical)\n\n\
@@ -2394,7 +2800,7 @@ mod tests {
     #[test]
     fn render_review_body_with_only_unverified_findings_does_not_say_no_findings() {
         let unverified = [unverified_at("src/a.rs", 2, "Unconfirmed: Race", "d")];
-        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &unverified);
+        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &unverified, None);
         assert!(body.contains("No verified findings.\n"), "{body}");
         assert!(!body.contains("No findings."), "{body}");
         assert!(
@@ -2446,11 +2852,20 @@ mod tests {
                 incomplete,
                 carried,
                 &unverified,
+                None,
             );
             assert!(body.contains(expected), "{expected}: {body}");
             // Without unverified findings the wording is what it was.
-            let plain =
-                render_review_body("<!-- m -->", &[], &[], "0.39.0", incomplete, carried, &[]);
+            let plain = render_review_body(
+                "<!-- m -->",
+                &[],
+                &[],
+                "0.39.0",
+                incomplete,
+                carried,
+                &[],
+                None,
+            );
             assert!(
                 plain.contains(&expected.replace("verified ", "")),
                 "{plain}"
@@ -2478,7 +2893,16 @@ mod tests {
             .into_iter()
             .map(|f| in_file("src/a.rs", f))
             .collect();
-        let body = render_review_body("<!-- m -->", &[], &outside, "0.39.0", None, 0, &unverified);
+        let body = render_review_body(
+            "<!-- m -->",
+            &[],
+            &outside,
+            "0.39.0",
+            None,
+            0,
+            &unverified,
+            None,
+        );
         assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
         assert!(
             body.contains("additional findings omitted"),
@@ -2503,7 +2927,7 @@ mod tests {
                 )
             })
             .collect();
-        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &many);
+        let body = render_review_body("<!-- m -->", &[], &[], "0.39.0", None, 0, &many, None);
         assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
         assert!(body.contains("<summary>Unverified findings (2000)</summary>"));
         assert!(body.ends_with("\n</details>\n\n"), "the section is closed");
@@ -2581,6 +3005,7 @@ mod tests {
             None,
             0,
             &[],
+            None,
         );
         assert!(body.contains("## Quorum Review"));
         assert!(body.contains("3 findings"));
@@ -2639,6 +3064,7 @@ mod tests {
             None,
             0,
             &[],
+            None,
         );
         assert!(body.len() <= 60_000);
         assert!(body.contains("additional findings omitted"));
@@ -3052,6 +3478,7 @@ mod integration_tests {
             commit_sha: "abc123".into(),
             api_base_url: Some(base_url),
             bot_login: None,
+            max_inline: DEFAULT_MAX_INLINE,
         };
 
         let result = post_review(&client, &req).await.unwrap();
@@ -3265,6 +3692,7 @@ mod integration_tests {
                 file_path: "a.rs".into(),
                 finding: info,
             }],
+            &[],
         );
         assert!(summary.contains("3 finding"), "total is wrong: {summary}");
         assert!(
@@ -3366,6 +3794,7 @@ mod integration_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
+            max_inline: DEFAULT_MAX_INLINE,
         }
     }
 
@@ -4074,7 +4503,7 @@ mod integration_tests {
     #[test]
     fn carried_findings_are_reported_after_the_counts_and_when_nothing_is_new() {
         let marker = "<!-- quorum-review-marker:v1 -->";
-        let none_new = render_review_body(marker, &[], &[], "0.31.0", None, 2, &[]);
+        let none_new = render_review_body(marker, &[], &[], "0.31.0", None, 2, &[], None);
         assert!(none_new.contains("No new findings."), "{none_new}");
         assert!(!none_new.contains("No findings."), "{none_new}");
         assert!(
@@ -4095,6 +4524,7 @@ mod integration_tests {
             None,
             1,
             &[],
+            None,
         );
         let counts = some_new
             .find("1 findings (")
@@ -4106,5 +4536,120 @@ mod integration_tests {
             counts < carried,
             "carried line precedes the counts:\n{some_new}"
         );
+    }
+
+    // --- #916 ---
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, reqwest::header::HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    /// `Retry-After` is honoured up to a minute; without it the wait is the
+    /// minute GitHub asks for on a secondary limit.
+    #[test]
+    fn the_rate_limit_wait_is_retry_after_capped_at_a_minute_and_a_minute_without_it() {
+        let secs = |status, h: &[(&'static str, &'static str)], body| {
+            rate_limit_wait(status, &headers(h), body).map(|d| d.as_secs())
+        };
+        assert_eq!(secs(403, &[("retry-after", "7")], ""), Some(7));
+        assert_eq!(secs(429, &[("retry-after", "0")], ""), Some(0));
+        assert_eq!(secs(403, &[("retry-after", "3600")], ""), Some(60));
+        assert_eq!(secs(429, &[], ""), Some(60));
+        assert_eq!(
+            secs(
+                403,
+                &[],
+                r#"{"message":"You have exceeded a secondary rate limit"}"#
+            ),
+            Some(60)
+        );
+        assert_eq!(secs(403, &[("x-ratelimit-remaining", "0")], ""), Some(60));
+        // An HTTP-date is not a number of seconds: the default, not zero.
+        assert_eq!(
+            secs(429, &[("retry-after", "Wed, 21 Oct 2026 07:28:00 GMT")], ""),
+            Some(60)
+        );
+    }
+
+    /// Not a rate limit, so not retried: a 403 for permissions, and any
+    /// other status whatever its body says.
+    #[test]
+    fn a_refusal_that_is_not_a_rate_limit_has_no_wait() {
+        let none = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            rate_limit_wait(
+                403,
+                &none,
+                r#"{"message":"Resource not accessible by integration"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            rate_limit_wait(403, &headers(&[("x-ratelimit-remaining", "41")]), ""),
+            None
+        );
+        assert_eq!(rate_limit_wait(422, &none, "rate limit"), None);
+        assert_eq!(
+            rate_limit_wait(500, &headers(&[("retry-after", "1")]), ""),
+            None
+        );
+    }
+
+    /// The held-back list is under the same size limit as the rest of the
+    /// body: what does not fit is counted, the block is closed, and the
+    /// sections after it are still written.
+    #[test]
+    fn the_held_back_list_stops_at_the_body_limit_and_says_how_many_it_left_out() {
+        let big = |title: &str, in_diff: bool| {
+            let mut f = FindingBuilder::new()
+                .title(title)
+                .description(&"x".repeat(4000))
+                .category(crate::category::Category::Correctness)
+                .severity(Severity::Medium)
+                .lines(3, 3)
+                .build();
+            f.in_diff = Some(in_diff);
+            ReviewFinding {
+                file_path: "src/lib.rs".into(),
+                finding: f,
+            }
+        };
+        let held: Vec<_> = (0..40).map(|i| big(&format!("Held {i}"), true)).collect();
+        let outside = vec![big("Outside", false)];
+        let not_inline = NotInline {
+            findings: held,
+            reason: NotInlineReason::OverCap(5),
+        };
+        let body = render_review_body(
+            "<!-- m -->",
+            &[],
+            &outside,
+            "1.0",
+            None,
+            0,
+            &[],
+            Some(&not_inline),
+        );
+        assert!(body.len() <= REVIEW_BODY_LIMIT, "{}", body.len());
+        assert!(body.contains("Held 0 "), "the first entries are listed");
+        let listed = body.matches("**~** Held ").count();
+        assert!((1..40).contains(&listed), "{listed}");
+        assert!(
+            body.contains(&format!(
+                "... {} additional findings omitted from review body.",
+                40 - listed
+            )),
+            "{}",
+            &body[body.len() - 600..]
+        );
+        let close = body.find("</details>").expect("the block is closed");
+        let outside_at = body
+            .find("### Findings outside changed lines")
+            .expect("the next section is still written");
+        assert!(close < outside_at);
     }
 }

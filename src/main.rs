@@ -1341,6 +1341,7 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
         commit_sha,
         api_base_url: api_base,
         bot_login: ctx.bot_login,
+        max_inline: opts.max_inline,
     };
 
     eprint!(
@@ -1355,6 +1356,10 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
                 eprint!(" dismissed review {}...", dismissed);
             }
             eprintln!(" done ({})", result.counts());
+            0
+        }
+        Err(github_report::GitHubReportError::HeadMoved { now }) => {
+            eprintln!("{}", head_moved_notice(&req, &now));
             0
         }
         Err(e) => {
@@ -2718,6 +2723,7 @@ mod post_to_pr_tests {
             commit_sha: "deadbeef".into(),
             api_base_url: Some(base.to_string()),
             bot_login: None,
+            max_inline: github_report::DEFAULT_MAX_INLINE,
         }
     }
 
@@ -5748,6 +5754,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             incomplete: Some(review_incomplete.clone()).filter(|i| i.reportable()),
             api_base_url: api_base,
             bot_login: ctx.bot_login,
+            max_inline: opts.max_inline,
         };
 
         return post_to_pr(&client, &req, review_exit).await;
@@ -5765,6 +5772,15 @@ fn stale_head_notice(pr_number: u64, analysed: Option<&str>, current: &str) -> O
     Some(format!(
         "Not posting: PR #{pr_number}'s head is now {current}, and these findings are for {analysed}. A review of the new head has to come from its own run."
     ))
+}
+
+/// #916: the same skip as [`stale_head_notice`], for a head that moved
+/// while the post waited on a rate limit.
+fn head_moved_notice(req: &github_report::PostReviewRequest, now: &str) -> String {
+    format!(
+        "Not posting: PR #{}'s head moved to {now} while waiting on GitHub's rate limit, and these findings are for {}. A review of the new head has to come from its own run.",
+        req.pr_number, req.commit_sha
+    )
 }
 
 /// Post the review to the PR and return the run's exit code. A PR diff that
@@ -5787,6 +5803,11 @@ async fn post_to_pr(
                 eprint!(" dismissed review {}...", dismissed);
             }
             eprintln!(" done ({})", result.counts());
+            review_exit
+        }
+        // #910: skipped on purpose, so the review's own code stands.
+        Err(github_report::GitHubReportError::HeadMoved { now }) => {
+            eprintln!("{}", head_moved_notice(req, &now));
             review_exit
         }
         Err(github_report::GitHubReportError::MalformedDiff(e)) => {
@@ -5930,6 +5951,7 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         github_token,
         github_repo,
         head_sha,
+        max_inline,
     } = opts;
 
     let mode_flag = match mode {
@@ -5961,6 +5983,10 @@ fn daemon_ignored_flags(opts: &cli::ReviewOpts) -> Vec<&'static str> {
         (github_token.is_some(), "--github-token"),
         (github_repo.is_some(), "--github-repo"),
         (head_sha.is_some(), "--head-sha"),
+        (
+            *max_inline != github_report::DEFAULT_MAX_INLINE,
+            "--max-inline",
+        ),
     ]
     .into_iter()
     .filter_map(|(set, flag)| set.then_some(flag))
