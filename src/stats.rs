@@ -155,6 +155,11 @@ pub struct StatsReport {
     pub suppression_rate: f64,
     pub tokens_in_7d: u64,
     pub tokens_out_7d: u64,
+    /// Input tokens the provider served from its prompt cache, a subset of
+    /// `tokens_in_7d`. Summed from the review log (`reviews.tokens_cache_read`),
+    /// the only place the count is stored: the telemetry rows the other two
+    /// totals come from have no such column. `cost_7d` does not use it.
+    pub tokens_cache_read_7d: u64,
     pub cost_7d: f64,
     pub tokens_per_finding: f64,
     pub model: String,
@@ -202,6 +207,18 @@ fn take_top(mut slices: Vec<DimensionSlice>, n: usize) -> Vec<DimensionSlice> {
     slices.sort_by_key(|s| std::cmp::Reverse(s.n_reviews));
     slices.truncate(n);
     slices
+}
+
+/// Cached input tokens of the reviews logged at or after `since`.
+fn cache_read_since(
+    records: &[crate::review_log::ReviewRecord],
+    since: chrono::DateTime<chrono::Utc>,
+) -> u64 {
+    records
+        .iter()
+        .filter(|r| r.timestamp >= since)
+        .map(|r| r.tokens_cache_read)
+        .sum()
 }
 
 pub fn compute_report(
@@ -292,6 +309,7 @@ pub fn compute_report(
         tracing::warn!("Failed to load review log: {e}");
         Vec::new()
     });
+    let tokens_cache_read_7d = cache_read_since(&review_records, since_7d);
     let top_repos = take_top(dimensions::group_by_repo(&review_records), HIGHLIGHT_TOP_N);
     let top_callers = take_top(
         dimensions::group_by_caller(&review_records),
@@ -379,6 +397,7 @@ pub fn compute_report(
         suppression_rate,
         tokens_in_7d,
         tokens_out_7d,
+        tokens_cache_read_7d,
         cost_7d,
         tokens_per_finding,
         model,
@@ -761,8 +780,17 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
             bold = style.bold,
             reset = style.reset
         ));
+        // The cached share is shown only when the provider reported one.
+        let cached = if report.tokens_cache_read_7d > 0 {
+            format!(
+                " ({} cached)",
+                formatting::format_count(report.tokens_cache_read_7d)
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  Tokens: {} in / {} out  Cost: {}  Tokens/finding: {}\n",
+            "  Tokens: {} in{cached} / {} out  Cost: {}  Tokens/finding: {}\n",
             formatting::format_count(report.tokens_in_7d),
             formatting::format_count(report.tokens_out_7d),
             formatting::format_cost(report.cost_7d),
@@ -994,6 +1022,12 @@ pub fn format_compact(report: &StatsReport) -> String {
             "tokens_out:{}",
             formatting::format_count(report.tokens_out_7d)
         ));
+        if report.tokens_cache_read_7d > 0 {
+            parts.push(format!(
+                "tokens_cached:{}",
+                formatting::format_count(report.tokens_cache_read_7d)
+            ));
+        }
         parts.push(format!("cost:{}", formatting::format_cost(report.cost_7d)));
     }
 
@@ -1218,6 +1252,7 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
         "suppression_rate": report.suppression_rate,
         "tokens_in_7d": report.tokens_in_7d,
         "tokens_out_7d": report.tokens_out_7d,
+        "tokens_cache_read_7d": report.tokens_cache_read_7d,
         "cost_7d": report.cost_7d,
         "tokens_per_finding": report.tokens_per_finding,
         "model": report.model,
@@ -2207,6 +2242,7 @@ mod tests {
             suppression_rate: 0.0,
             tokens_in_7d: 0,
             tokens_out_7d: 0,
+            tokens_cache_read_7d: 0,
             cost_7d: 0.0,
             tokens_per_finding: 0.0,
             model: String::new(),
@@ -2424,6 +2460,54 @@ mod tests {
         assert_eq!(report.top_callers[1].key, "tty");
     }
 
+    /// The cached total covers the same 7 days as `tokens_in_7d`: a review
+    /// logged before the window is left out.
+    #[test]
+    fn compute_report_sums_cached_tokens_of_the_last_seven_days_only() {
+        let dir = TempDir::new().unwrap();
+        let fb = FeedbackStore::new(dir.path().join("fb.jsonl"));
+        let tl = TelemetryStore::new(dir.path().join("tl.jsonl"));
+        let mut inside = rec("r", "tty", 1);
+        inside.tokens_cache_read = 300;
+        let mut also_inside = rec("r", "tty", 1);
+        also_inside.timestamp = chrono::Utc::now() - chrono::Duration::days(6);
+        also_inside.tokens_cache_read = 40;
+        let mut outside = rec("r", "tty", 1);
+        outside.timestamp = chrono::Utc::now() - chrono::Duration::days(8);
+        outside.tokens_cache_read = 5_000;
+        let rl = make_review_log(&dir, &[outside, also_inside, inside]);
+        let report = compute_report(&fb, &tl, &rl).unwrap();
+        assert_eq!(report.tokens_cache_read_7d, 340);
+    }
+
+    /// Human and compact output name the cached share only when the provider
+    /// reported one, like the other "emit only when non-zero" blocks.
+    #[test]
+    fn cached_tokens_are_shown_only_when_non_zero() {
+        let dir = TempDir::new().unwrap();
+        let fb = FeedbackStore::new(dir.path().join("fb.jsonl"));
+        let tl = TelemetryStore::new(dir.path().join("tl.jsonl"));
+        let rl = make_review_log(&dir, &[]);
+        let mut report = compute_report(&fb, &tl, &rl).unwrap();
+        report.tokens_in_7d = 50_000;
+        report.tokens_out_7d = 20_000;
+
+        let human = format_human(&report, &Style::plain());
+        assert!(human.contains("Tokens: 50.0k in / 20.0k out"), "{human}");
+        assert!(!human.contains("cached"), "{human}");
+        let compact = format_compact(&report);
+        assert!(!compact.contains("tokens_cached"), "{compact}");
+
+        report.tokens_cache_read_7d = 30_000;
+        let human = format_human(&report, &Style::plain());
+        assert!(
+            human.contains("Tokens: 50.0k in (30.0k cached) / 20.0k out"),
+            "{human}"
+        );
+        let compact = format_compact(&report);
+        assert!(compact.contains("tokens_cached:30.0k"), "{compact}");
+    }
+
     #[test]
     fn compute_report_populates_rolling_windows() {
         let dir = TempDir::new().unwrap();
@@ -2519,6 +2603,7 @@ mod tests {
             suppression_rate: 0.1,
             tokens_in_7d: 0,
             tokens_out_7d: 0,
+            tokens_cache_read_7d: 0,
             cost_7d: 0.0,
             tokens_per_finding: 0.0,
             model: String::new(),
@@ -2564,6 +2649,7 @@ mod tests {
             suppression_rate: 0.1,
             tokens_in_7d: 0,
             tokens_out_7d: 0,
+            tokens_cache_read_7d: 0,
             cost_7d: 0.0,
             tokens_per_finding: 0.0,
             model: String::new(),
@@ -2610,6 +2696,7 @@ mod tests {
             suppression_rate: 0.15,
             tokens_in_7d: 50000,
             tokens_out_7d: 20000,
+            tokens_cache_read_7d: 0,
             cost_7d: 1.5,
             tokens_per_finding: 1500.0,
             model: "gpt-5.4".into(),
@@ -2772,6 +2859,7 @@ mod tests {
             suppression_rate: 0.0,
             tokens_in_7d: 0,
             tokens_out_7d: 0,
+            tokens_cache_read_7d: 0,
             cost_7d: 0.0,
             tokens_per_finding: 0.0,
             model: String::new(),
