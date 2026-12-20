@@ -41,8 +41,13 @@ pub enum RuleFileError {
     /// A document's `metadata` block is invalid (unknown precision or judge
     /// value, wrong type). Always an error, whatever the root (#820).
     /// What the YAML parser itself rejects inside the block (a duplicate
-    /// key) never gets this far: it is a [`RuleFileError::Rule`].
+    /// key) never gets this far: it is a [`RuleFileError::Yaml`].
     Metadata(String),
+    /// The file is not valid YAML (a syntax error, a duplicate key).
+    /// Always an error, whatever the root (#925): ast-grep 0.51 reports one
+    /// error for the whole file, so a broken metadata block could otherwise
+    /// pass for "not a rule" and be skipped.
+    Yaml(String),
 }
 
 /// Every rule in an ast-grep YAML rule file, each paired with its own
@@ -89,6 +94,9 @@ pub fn parse_rule_documents(
             // read. An invalid metadata block anywhere in the file must still
             // be the metadata error (#820).
             Err(e) => {
+                if let Err(syntax) = ast_grep_config::from_multiple::<serde_value::Value>(yaml) {
+                    return Err(RuleFileError::Yaml(syntax.to_string()));
+                }
                 return Err(match invalid_metadata_in_unparsed(yaml) {
                     Some(invalid) => RuleFileError::Metadata(invalid),
                     None => rule_err(&e),
@@ -354,6 +362,9 @@ impl RuleAccumulator {
             }
             Err(RuleFileError::Metadata(e)) => {
                 return Err(refuse(&format!("its metadata block is invalid: {e}")));
+            }
+            Err(RuleFileError::Yaml(e)) => {
+                return Err(refuse(&format!("it is not valid YAML: {e}")));
             }
             Err(RuleFileError::Rule(e)) if is_user_root => {
                 return Err(refuse(&format!("the rule does not parse: {e}")));
@@ -1122,7 +1133,14 @@ rule:
         let project = tempfile::tempdir().unwrap();
         let rules_dir = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&rules_dir).unwrap();
-        std::fs::write(rules_dir.join("bad.yml"), "not: valid: yaml: rule:").unwrap();
+        // Valid YAML that is not an ast-grep rule (a semgrep rule file has
+        // this shape): skipped, so a repository's unrelated `rules/` folder
+        // does not stop its review.
+        std::fs::write(
+            rules_dir.join("bad.yml"),
+            "rules:\n  - id: semgrep-shaped\n    pattern: foo($X)\n",
+        )
+        .unwrap();
         let good_yaml = r#"id: good-rule
 language: TypeScript
 severity: warning
@@ -1150,6 +1168,42 @@ rule:
 
         let err = user_rules_error(project.path(), &home.path().join("rules"));
         assert!(err.contains("bad.yml"), "got: {err}");
+    }
+
+    /// A project rule file that is not valid YAML fails the load in every
+    /// root (#925). ast-grep 0.51's parser returns one error for the whole
+    /// file, so a duplicate key inside `metadata`, or invalid metadata beside
+    /// a syntax error in another document, could no longer be told apart
+    /// from "not a rule" and was skipped with a stderr line.
+    #[test]
+    fn load_rules_refuses_project_rule_file_that_is_not_yaml() {
+        for (file, yaml) in [
+            ("syntax.yml", "not: valid: yaml: rule:".to_string()),
+            (
+                "dup-meta.yml",
+                ts_rule(
+                    "dup-meta",
+                    "metadata:\n  precision: speculative\n  precision: high\n",
+                ),
+            ),
+            (
+                "meta-and-syntax.yml",
+                format!(
+                    "{}---\nid: b\nrule: {{ pattern: [unclosed\n",
+                    ts_rule("meta-a", "metadata:\n  precision: sometimes\n")
+                ),
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let project_ts = project.path().join("rules").join("typescript");
+            std::fs::create_dir_all(&project_ts).unwrap();
+            std::fs::write(project_ts.join(file), yaml).unwrap();
+            let Err(e) = load_rules(project.path(), None) else {
+                panic!("{file}: a rule file that is not valid YAML must fail the load");
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(file), "must name the file: {msg}");
+        }
     }
 
     fn ts_rule(id: &str, metadata: &str) -> String {
@@ -1349,6 +1403,7 @@ rule:
         match parse_rule_documents(yaml, &GlobalRules::default()) {
             Err(RuleFileError::Rule(e)) => e,
             Err(RuleFileError::Metadata(e)) => panic!("expected a rule error, got metadata: {e}"),
+            Err(RuleFileError::Yaml(e)) => panic!("expected a rule error, got not-YAML: {e}"),
             Ok(rules) => panic!("expected a rule error, got {} rule(s)", rules.len()),
         }
     }
@@ -1368,9 +1423,16 @@ rule:
         // A null where a string is required: 0.45 read `~` as the text "~".
         let e = rule_error(&ts_rule_document("~", ""));
         assert!(e.contains("cannot deserialize null into string"), "{e}");
-        // A YAML tag ast-grep does not know: 0.45 dropped the tag.
-        let e = rule_error(&ts_rule_document("r", "note: !secret x\n"));
-        assert!(e.contains("unsupported tag `!secret`"), "{e}");
+        // A YAML tag ast-grep does not know: 0.45 dropped the tag. The
+        // parser rejects it, so it is the not-YAML error, fatal in every
+        // root (#925).
+        match parse_rule_documents(
+            &ts_rule_document("r", "note: !secret x\n"),
+            &GlobalRules::default(),
+        ) {
+            Err(RuleFileError::Yaml(e)) => assert!(e.contains("unsupported tag `!secret`"), "{e}"),
+            other => panic!("expected the not-YAML error, got {:?}", other.err()),
+        }
     }
 
     /// Part of #922: what 0.51 reads that 0.45 refused. An empty document
