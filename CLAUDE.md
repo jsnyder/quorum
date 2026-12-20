@@ -96,8 +96,9 @@ QUORUM_MODEL_INIT_TIMEOUT=120  # seconds to wait for model init before degrading
 QUORUM_DEEP_CANDIDATES=0       # end --deep with one findings turn (as --deep-single-pass); unset, empty or 1 runs
                                # the candidates and verify turns (the default); any other value is exit 3
 QUORUM_DEEP_TOOL_CALLS=4       # tool calls --deep may make per file (as --deep-tool-calls, which outranks it): 1 to 50,
-                               # default 10. Unset or empty is the default; anything else (0, 51, "ten") is exit 3.
-                               # After call N the next request is the candidates turn; calls past N are not run.
+                               # default 10. Unset or empty is the default; with --deep anything else (0, 51, "ten")
+                               # is exit 3 (not read without --deep). After call N the next request is the turn that
+                               # ends the investigation; calls past N are not run.
 
 # HTTP timeouts (#117, v0.18.0+)
 QUORUM_HTTP_TIMEOUT=300        # total request timeout, seconds (default 300)

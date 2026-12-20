@@ -4259,14 +4259,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         return 3;
     }
 
+    // The `--deep` settings' view of the environment. A value that is not
+    // Unicode is read lossily, so it is invalid (exit 3) rather than
+    // looking unset.
+    let env_lossy = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
     // How `--deep` ends its loop (#882): candidates and verify turns unless
     // --deep-single-pass or QUORUM_DEEP_CANDIDATES=0. Read once per run; a
     // value other than 0 or 1 is exit 3.
     let deep_candidates = if opts.deep {
-        // A value that is not Unicode is read lossily, so it is invalid (exit
-        // 3) rather than looking unset.
-        let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-        match agent::deep_candidates(opts.deep_single_pass, lookup) {
+        match agent::deep_candidates(opts.deep_single_pass, env_lossy) {
             Ok(on) => on,
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -4280,8 +4281,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
     // is exit 3 before any file is reviewed.
     let deep_tool_calls = if opts.deep {
-        let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-        match agent::deep_tool_calls(opts.deep_tool_calls, lookup) {
+        match agent::deep_tool_calls(opts.deep_tool_calls, env_lossy) {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("Error: {e}");

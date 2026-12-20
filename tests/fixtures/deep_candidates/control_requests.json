@@ -48,7 +48,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {
@@ -168,7 +168,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {
@@ -307,7 +307,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {
@@ -492,7 +492,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {
@@ -639,7 +639,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {
@@ -746,7 +746,7 @@
           },
           {
             "function": {
-              "description": "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
+              "description": "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers.",
               "name": "grep",
               "parameters": {
                 "properties": {

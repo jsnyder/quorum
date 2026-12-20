@@ -226,7 +226,7 @@ impl ToolRegistry {
             ToolDefinition {
                 name: "grep".into(),
                 description:
-                    "Find the lines that contain a piece of literal text, in every file under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers."
+                    "Find the lines that contain a piece of literal text, across the files under the tool root. The text is matched exactly as written, case-sensitive and within one line; it is not a regular expression. Returns matching lines with file paths and line numbers."
                         .into(),
                 parameters: serde_json::json!({
                     "type": "object",
