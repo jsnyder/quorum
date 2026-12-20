@@ -1104,6 +1104,12 @@ pub enum GitHubReportError {
         post: String,
         check: String,
     },
+    /// #916: the PR's head changed while the post waited on a rate limit,
+    /// so nothing (more) was posted. Not a failure: as with a stale
+    /// `--head-sha`, the new head's own run posts its review.
+    HeadMoved {
+        now: String,
+    },
 }
 
 impl std::fmt::Display for GitHubReportError {
@@ -1121,6 +1127,10 @@ impl std::fmt::Display for GitHubReportError {
                 "GitHub token contains characters that cannot appear in an HTTP header"
             ),
             Self::MalformedDiff(e) => write!(f, "{}", e),
+            Self::HeadMoved { now } => write!(
+                f,
+                "the PR's head moved to {now} while waiting on GitHub's rate limit"
+            ),
             Self::PostOutcomeUnknown { post, check } => write!(
                 f,
                 "the review post failed in transit ({post}) and whether GitHub created it could not be checked ({check}); not retried, since a retry could post the review twice. Look at the PR before re-running"
@@ -1870,7 +1880,7 @@ pub async fn post_review(
                 "\nGitHub rate-limited the review post ({status}); waiting {}s, then retrying once.",
                 wait.as_secs()
             );
-            tokio::time::sleep(wait).await;
+            wait_out_rate_limit(client, req, wait).await?;
             match create_review(client, req, &url, &create_req, &marker).await? {
                 // Rate-limited again, with inline comments to drop: they
                 // are what GitHub is refusing (107 of them on
@@ -1890,7 +1900,7 @@ pub async fn post_review(
                         all.len(),
                         if all.len() == 1 { "" } else { "s" }
                     );
-                    tokio::time::sleep(wait).await;
+                    wait_out_rate_limit(client, req, wait).await?;
                     not_inline = Some(NotInline {
                         findings: as_review_findings(&all),
                         reason: NotInlineReason::RateLimited,
@@ -1928,6 +1938,33 @@ pub async fn post_review(
         not_inline_reason: not_inline.map(|n| n.reason),
         dismissed_previous,
     })
+}
+
+/// Sit out a rate limit, then make sure the PR's head is still the commit
+/// this review is for. The wait can be a minute, and a push during it
+/// would otherwise put this commit's findings on the new head and dismiss
+/// the new head's own review (#910 closed that window before the post;
+/// the wait reopens it).
+async fn wait_out_rate_limit(
+    client: &reqwest::Client,
+    req: &PostReviewRequest,
+    wait: std::time::Duration,
+) -> Result<(), GitHubReportError> {
+    tokio::time::sleep(wait).await;
+    let now = fetch_pr_head_sha(
+        client,
+        &req.owner,
+        &req.repo,
+        req.pr_number,
+        &req.token,
+        req.api_base_url.as_deref(),
+    )
+    .await?;
+    if now == req.commit_sha {
+        Ok(())
+    } else {
+        Err(GitHubReportError::HeadMoved { now })
+    }
 }
 
 /// The inline candidates, highest severity first; within a severity, in

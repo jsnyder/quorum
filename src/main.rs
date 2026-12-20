@@ -1358,6 +1358,10 @@ async fn run_report(opts: cli::ReportOpts) -> i32 {
             eprintln!(" done ({})", result.counts());
             0
         }
+        Err(github_report::GitHubReportError::HeadMoved { now }) => {
+            eprintln!("{}", head_moved_notice(&req, &now));
+            0
+        }
         Err(e) => {
             eprintln!("\nError: GitHub post failed: {}", e);
             3
@@ -5770,6 +5774,15 @@ fn stale_head_notice(pr_number: u64, analysed: Option<&str>, current: &str) -> O
     ))
 }
 
+/// #916: the same skip as [`stale_head_notice`], for a head that moved
+/// while the post waited on a rate limit.
+fn head_moved_notice(req: &github_report::PostReviewRequest, now: &str) -> String {
+    format!(
+        "Not posting: PR #{}'s head moved to {now} while waiting on GitHub's rate limit, and these findings are for {}. A review of the new head has to come from its own run.",
+        req.pr_number, req.commit_sha
+    )
+}
+
 /// Post the review to the PR and return the run's exit code. A PR diff that
 /// does not parse (#769) posts nothing and is exit 3, floored like a failed
 /// file (#753/#761): no comment position read from it could be trusted.
@@ -5790,6 +5803,11 @@ async fn post_to_pr(
                 eprint!(" dismissed review {}...", dismissed);
             }
             eprintln!(" done ({})", result.counts());
+            review_exit
+        }
+        // #910: skipped on purpose, so the review's own code stands.
+        Err(github_report::GitHubReportError::HeadMoved { now }) => {
+            eprintln!("{}", head_moved_notice(req, &now));
             review_exit
         }
         Err(github_report::GitHubReportError::MalformedDiff(e)) => {

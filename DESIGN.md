@@ -575,6 +575,8 @@ with its `path:line`, and compete again on the next push.
   same kind of wait) without inline comments, with every finding in its
   body. Exit 3 only if that fails too, or if the retry is refused for
   another reason.
+  After each wait the PR's head is read again: if it moved, nothing more
+  is posted and the exit code is as for a stale `--head-sha`.
 - **Lost in transit** (a reset or a timeout, so the outcome is unknown):
   the PR's reviews are searched for this run's marker. Found, the review
   counts as posted. Not found, the post is retried once. If the listing

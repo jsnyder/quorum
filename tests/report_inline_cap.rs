@@ -380,13 +380,12 @@ fn review_github_pr_takes_max_inline() {
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code(), Some(3), "{err}");
+    // The review's own code: 1, for the medium finding.
+    assert_eq!(out.status.code(), Some(1), "{err}");
     let review = fx.rt.block_on(the_post(&fx.server));
-    assert_eq!(
-        review["comments"].as_array().unwrap().len(),
-        1,
-        "{review:#}"
-    );
+    let inline = inline_titles(&review);
+    assert_eq!(inline.len(), 1, "{review:#}");
+    assert!(inline[0].contains("unwrap-on-duration-since"), "{inline:?}");
     let body = review["body"].as_str().unwrap();
     assert!(
         body.contains("<summary>2 more findings on changed lines, not posted inline (--max-inline 1)</summary>"),
@@ -757,4 +756,50 @@ fn a_retry_refused_for_another_reason_is_exit_3_not_a_body_only_review() {
     assert_eq!(fx.rt.block_on(posts(&fx.server)).len(), 2, "{err}");
     assert!(err.contains("GitHub API error (422)"), "{err}");
     assert!(!err.contains("without inline comments"), "{err}");
+}
+
+/// A push lands while the post waits on the rate limit: the retry would put
+/// the old commit's findings on the new head and dismiss its review, so
+/// nothing more is posted. As with a stale `--head-sha`, that is exit 0.
+#[test]
+fn a_push_during_the_rate_limit_wait_stops_the_retry() {
+    let fx = fixture();
+    let head = |sha: &str| ok(serde_json::json!({"head": {"sha": sha.repeat(40)}}));
+    fx.rt.block_on(async {
+        // The head is `aaaa...` when the run starts and `bbbb...` after.
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widget/pulls/7"))
+            .respond_with(head("a"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&fx.server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widget/pulls/7"))
+            .respond_with(head("b"))
+            .with_priority(2)
+            .mount(&fx.server)
+            .await;
+        mount_reads(&fx.server, serde_json::json!([])).await;
+        Mock::given(method("POST"))
+            .and(path(REVIEWS))
+            .respond_with(rate_limited())
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&fx.server)
+            .await;
+        mount_post_ok(&fx.server).await;
+    });
+
+    let (code, err) = fx.report(&mediums(2), &[]);
+    assert_eq!(code, Some(0), "{err}");
+    assert_eq!(fx.rt.block_on(posts(&fx.server)).len(), 1, "{err}");
+    assert!(
+        err.contains(&format!(
+            "Not posting: PR #7's head moved to {} while waiting on GitHub's rate limit, and these findings are for {}.",
+            "b".repeat(40),
+            "a".repeat(40)
+        )),
+        "{err}"
+    );
 }
