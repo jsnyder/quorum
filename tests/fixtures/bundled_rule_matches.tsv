@@ -1,285 +1,285 @@
-rule	fixture	line_start	line_end	matched_bytes
+rule	fixture	line_start	line_end	matched_text
 ast-grep:bash/predictable-tmp	(no fixture matches this rule)	-	-	-
-ast-grep:bash/toctou-lock-touch	rules/bash/tests/toctou-lock-touch.sh	6	9	58
-ast-grep:bash/unsafe-grep-variable	rules/bash/tests/unsafe-grep-variable.sh	10	10	29
-ast-grep:bash/unsafe-grep-variable	rules/bash/tests/unsafe-grep-variable.sh	7	7	33
-ast-grep:go/bare-error-format	rules/go/tests/bare-error-format.go	7	7	29
-ast-grep:go/bare-error-format	rules/go/tests/error-sprintf.go	15	15	28
-ast-grep:go/bind-all-interfaces	rules/go/tests/bind-all-interfaces.go	7	7	33
-ast-grep:go/defer-in-loop	rules/go/tests/defer-in-loop.go	9	9	15
-ast-grep:go/empty-error-check	rules/go/tests/empty-error-check.go	6	8	34
-ast-grep:go/empty-error-check	rules/go/tests/http-body-not-closed.go	17	19	27
-ast-grep:go/empty-error-check	rules/go/tests/http-body-not-closed.go	8	10	27
-ast-grep:go/empty-error-check	rules/go/tests/ignored-error-return.go	13	15	27
-ast-grep:go/error-sprintf	rules/go/tests/error-sprintf.go	10	10	41
-ast-grep:go/errors-new-fmt	rules/go/tests/errors-new-fmt.go	10	10	36
-ast-grep:go/exec-command-variable	rules/go/tests/exec-command-variable.go	7	7	25
-ast-grep:go/http-body-not-closed	rules/go/tests/http-body-not-closed.go	7	7	44
-ast-grep:go/ignored-error-return	rules/go/tests/ignored-error-return.go	16	16	13
-ast-grep:go/ignored-error-return	rules/go/tests/ignored-error-return.go	7	7	26
-ast-grep:go/init-side-effects	rules/go/tests/init-side-effects.go	10	10	29
-ast-grep:go/init-side-effects	rules/go/tests/init-side-effects.go	11	11	22
-ast-grep:go/mutex-copy	rules/go/tests/mutex-copy.go	6	6	12
-ast-grep:go/nil-map-assign	rules/go/tests/nil-map-assign.go	5	5	20
-ast-grep:go/range-loop-variable-capture	rules/go/tests/range-loop-variable-capture.go	18	20	38
-ast-grep:go/range-loop-variable-capture	rules/go/tests/range-loop-variable-capture.go	8	10	38
-ast-grep:go/sql-string-concat	rules/go/tests/sql-string-concat.go	7	7	59
-ast-grep:go/string-byte-slice-in-loop	rules/go/tests/string-byte-slice-in-loop.go	6	6	9
-ast-grep:go/sync-pool-non-pointer	rules/go/tests/sync-pool-non-pointer.go	13	18	77
-ast-grep:go/sync-pool-non-pointer	rules/go/tests/sync-pool-non-pointer.go	6	10	71
-ast-grep:go/tls-insecure-skip	rules/go/tests/tls-insecure-skip.go	7	7	24
-ast-grep:go/waitgroup-add-in-goroutine	rules/go/tests/waitgroup-add-in-goroutine.go	8	8	9
-ast-grep:hcl/iam-wildcard-action	rules/hcl/tests/iam-wildcard-action.tf	6	6	17
-ast-grep:hcl/iam-wildcard-resource	rules/hcl/tests/iam-wildcard-action.tf	7	7	17
-ast-grep:hcl/iam-wildcard-resource	rules/hcl/tests/iam-wildcard-resource.tf	7	7	17
-ast-grep:javascript/bind-all-interfaces	rules/javascript/tests/bind-all-interfaces.js	6	6	30
-ast-grep:javascript/bind-all-interfaces	rules/javascript/tests/bind-all-interfaces.js	9	9	15
-ast-grep:javascript/bind-in-event-listener	rules/javascript/tests/bind-in-event-listener.js	4	4	58
-ast-grep:javascript/bind-in-event-listener	rules/javascript/tests/bind-in-event-listener.js	7	7	61
-ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	2	2	20
-ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	3	3	25
-ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	4	4	13
-ast-grep:python/assert-in-prod-code	rules/python/tests/assert-in-prod-code.py	2	2	12
-ast-grep:python/assert-in-prod-code	rules/python/tests/assert-in-prod-code.py	4	4	45
-ast-grep:python/bare-except-pass	rules/python/tests/bare-except-pass.py	11	12	45
-ast-grep:python/bare-except-pass	rules/python/tests/bare-except-pass.py	6	7	44
-ast-grep:python/bare-except-pass	rules/python/tests/bare-except-with-logic.py	23	24	46
-ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-pass.py	55	57	58
-ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	11	13	77
-ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	17	18	51
-ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	6	7	60
-ast-grep:python/bind-all-interfaces	rules/python/tests/bind-all-interfaces.py	11	11	39
-ast-grep:python/bind-all-interfaces	rules/python/tests/bind-all-interfaces.py	8	8	34
-ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	10	10	17
-ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	14	14	34
-ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	6	6	13
-ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	11	12	64
-ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	16	17	66
-ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	6	7	59
-ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	6	6	32
-ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	7	7	39
-ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	8	8	45
-ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	11	11	13
-ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	5	5	16
-ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	8	8	18
-ast-grep:python/fastapi-unbounded-pagination	rules/python/tests/fastapi-unbounded-pagination.py	8	8	10
-ast-grep:python/fastapi-unbounded-pagination	rules/python/tests/fastapi-unbounded-pagination.py	8	8	11
-ast-grep:python/flask-debug-true	rules/python/tests/flask-debug-true.py	6	6	19
-ast-grep:python/flask-debug-true	rules/python/tests/flask-debug-true.py	9	9	27
-ast-grep:python/flask-unsafe-form-access	rules/python/tests/flask-unsafe-form-access.py	4	4	24
-ast-grep:python/flask-unsafe-form-access	rules/python/tests/flask-unsafe-form-access.py	5	5	24
-ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	4	4	30
-ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	5	5	25
-ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	6	6	30
-ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	4	4	26
-ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	5	5	13
-ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	6	6	27
-ast-grep:python/mutation-during-iteration	rules/python/tests/mutation-during-iteration.py	11	11	14
-ast-grep:python/mutation-during-iteration	rules/python/tests/mutation-during-iteration.py	7	7	22
-ast-grep:python/naive-url-blacklist	rules/python/tests/naive-url-blacklist.py	11	11	43
-ast-grep:python/naive-url-blacklist	rules/python/tests/naive-url-blacklist.py	5	5	34
-ast-grep:python/non-threadsafe-singleton	rules/python/tests/non-threadsafe-singleton.py	19	20	80
-ast-grep:python/non-threadsafe-singleton	rules/python/tests/non-threadsafe-singleton.py	8	9	59
+ast-grep:bash/toctou-lock-touch	rules/bash/tests/toctou-lock-touch.sh	6	9	"if [ ! -f \"$LOCK\" ]; then\n  touch \"$LOCK\"\n  echo \"work\"\nfi"
+ast-grep:bash/unsafe-grep-variable	rules/bash/tests/unsafe-grep-variable.sh	10	10	"grep $PATTERN /var/log/syslog"
+ast-grep:bash/unsafe-grep-variable	rules/bash/tests/unsafe-grep-variable.sh	7	7	"grep \"$PATTERN\" /var/log/messages"
+ast-grep:go/bare-error-format	rules/go/tests/bare-error-format.go	7	7	"fmt.Errorf(\"failed: %v\", err)"
+ast-grep:go/bare-error-format	rules/go/tests/error-sprintf.go	15	15	"fmt.Errorf(\"failed: %d\", 42)"
+ast-grep:go/bind-all-interfaces	rules/go/tests/bind-all-interfaces.go	7	7	"http.ListenAndServe(\":8080\", nil)"
+ast-grep:go/defer-in-loop	rules/go/tests/defer-in-loop.go	9	9	"defer f.Close()"
+ast-grep:go/empty-error-check	rules/go/tests/empty-error-check.go	6	8	"if err != nil {\n\t\treturn 0, nil\n\t}"
+ast-grep:go/empty-error-check	rules/go/tests/http-body-not-closed.go	17	19	"if err != nil {\n\t\treturn\n\t}"
+ast-grep:go/empty-error-check	rules/go/tests/http-body-not-closed.go	8	10	"if err != nil {\n\t\treturn\n\t}"
+ast-grep:go/empty-error-check	rules/go/tests/ignored-error-return.go	13	15	"if err != nil {\n\t\treturn\n\t}"
+ast-grep:go/error-sprintf	rules/go/tests/error-sprintf.go	10	10	"errors.New(fmt.Sprintf(\"failed: %d\", 42))"
+ast-grep:go/errors-new-fmt	rules/go/tests/errors-new-fmt.go	10	10	"errors.New(\"prefix: \" + err.Error())"
+ast-grep:go/exec-command-variable	rules/go/tests/exec-command-variable.go	7	7	"exec.Command(cmd, \"arg1\")"
+ast-grep:go/http-body-not-closed	rules/go/tests/http-body-not-closed.go	7	7	"resp, err := http.Get(\"https://example.com\")"
+ast-grep:go/ignored-error-return	rules/go/tests/ignored-error-return.go	16	16	"_ = f.Close()"
+ast-grep:go/ignored-error-return	rules/go/tests/ignored-error-return.go	7	7	"_, _ = os.Open(\"file.txt\")"
+ast-grep:go/init-side-effects	rules/go/tests/init-side-effects.go	10	10	"http.HandleFunc(\"/\", handler)"
+ast-grep:go/init-side-effects	rules/go/tests/init-side-effects.go	11	11	"os.Open(\"config.json\")"
+ast-grep:go/mutex-copy	rules/go/tests/mutex-copy.go	6	6	"m sync.Mutex"
+ast-grep:go/nil-map-assign	rules/go/tests/nil-map-assign.go	5	5	"var m map[string]int"
+ast-grep:go/range-loop-variable-capture	rules/go/tests/range-loop-variable-capture.go	18	20	"go func() {\n\t\t\tfmt.Println(item)\n\t\t}()"
+ast-grep:go/range-loop-variable-capture	rules/go/tests/range-loop-variable-capture.go	8	10	"go func() {\n\t\t\tfmt.Println(item)\n\t\t}()"
+ast-grep:go/sql-string-concat	rules/go/tests/sql-string-concat.go	7	7	"db.Query(\"SELECT * FROM users WHERE name = '\" + user + \"'\")"
+ast-grep:go/string-byte-slice-in-loop	rules/go/tests/string-byte-slice-in-loop.go	6	6	"[]byte(s)"
+ast-grep:go/sync-pool-non-pointer	rules/go/tests/sync-pool-non-pointer.go	13	18	"sync.Pool{\n\tNew: func() *[]byte {\n\t\tb := make([]byte, 1024)\n\t\treturn &b\n\t},\n}"
+ast-grep:go/sync-pool-non-pointer	rules/go/tests/sync-pool-non-pointer.go	6	10	"sync.Pool{\n\tNew: func() interface{} {\n\t\treturn make([]byte, 1024)\n\t},\n}"
+ast-grep:go/tls-insecure-skip	rules/go/tests/tls-insecure-skip.go	7	7	"InsecureSkipVerify: true"
+ast-grep:go/waitgroup-add-in-goroutine	rules/go/tests/waitgroup-add-in-goroutine.go	8	8	"wg.Add(1)"
+ast-grep:hcl/iam-wildcard-action	rules/hcl/tests/iam-wildcard-action.tf	6	6	"actions   = [\"*\"]"
+ast-grep:hcl/iam-wildcard-resource	rules/hcl/tests/iam-wildcard-action.tf	7	7	"resources = [\"*\"]"
+ast-grep:hcl/iam-wildcard-resource	rules/hcl/tests/iam-wildcard-resource.tf	7	7	"resources = [\"*\"]"
+ast-grep:javascript/bind-all-interfaces	rules/javascript/tests/bind-all-interfaces.js	6	6	"server.listen(3000, \"0.0.0.0\")"
+ast-grep:javascript/bind-all-interfaces	rules/javascript/tests/bind-all-interfaces.js	9	9	"host: \"0.0.0.0\""
+ast-grep:javascript/bind-in-event-listener	rules/javascript/tests/bind-in-event-listener.js	4	4	"element.addEventListener(\"click\", this.handler.bind(this))"
+ast-grep:javascript/bind-in-event-listener	rules/javascript/tests/bind-in-event-listener.js	7	7	"element.removeEventListener(\"click\", this.handler.bind(this))"
+ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	2	2	"console.log(\"debug\")"
+ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	3	3	"console.log(data, \"info\")"
+ast-grep:javascript/console-log-artifact	rules/javascript/tests/console-log-artifact.js	4	4	"console.log()"
+ast-grep:python/assert-in-prod-code	rules/python/tests/assert-in-prod-code.py	2	2	"assert x > 0"
+ast-grep:python/assert-in-prod-code	rules/python/tests/assert-in-prod-code.py	4	4	"assert isinstance(data, dict), \"must be dict\""
+ast-grep:python/bare-except-pass	rules/python/tests/bare-except-pass.py	11	12	"except :  # ruleid: bare-except-pass\n    pass"
+ast-grep:python/bare-except-pass	rules/python/tests/bare-except-pass.py	6	7	"except:  # ruleid: bare-except-pass\n    pass"
+ast-grep:python/bare-except-pass	rules/python/tests/bare-except-with-logic.py	23	24	"except:  # ok: bare-except-with-logic\n    pass"
+ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-pass.py	55	57	"except:  # ok: bare-except-pass\n    log(\"failed\")\n    pass"
+ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	11	13	"except:  # ruleid: bare-except-with-logic\n    logger.error(\"Failed\")\n    pass"
+ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	17	18	"except:  # ruleid: bare-except-with-logic\n    log()"
+ast-grep:python/bare-except-with-logic	rules/python/tests/bare-except-with-logic.py	6	7	"except:  # ruleid: bare-except-with-logic\n    print(\"Error\")"
+ast-grep:python/bind-all-interfaces	rules/python/tests/bind-all-interfaces.py	11	11	"uvicorn.run(\"main:app\", host=\"0.0.0.0\")"
+ast-grep:python/bind-all-interfaces	rules/python/tests/bind-all-interfaces.py	8	8	"app.run(host=\"0.0.0.0\", port=8080)"
+ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	10	10	"requests.get(url)"
+ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	14	14	"subprocess.run([\"ls\"], check=True)"
+ast-grep:python/blocking-call-in-async	rules/python/tests/blocking-call-in-async.py	6	6	"time.sleep(1)"
+ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	11	12	"except Exception as e:  # ruleid: broad-exception-catch\n    pass"
+ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	16	17	"except Exception:  # ruleid: broad-exception-catch\n    return None"
+ast-grep:python/broad-exception-catch	rules/python/tests/broad-exception-catch.py	6	7	"except Exception:  # ruleid: broad-exception-catch\n    pass"
+ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	6	6	"conn = sqlite3.connect(\"app.db\")"
+ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	7	7	"conn2 = psycopg2.connect(\"dbname=test\")"
+ast-grep:python/db-connection-no-context-manager	rules/python/tests/db-connection-no-context-manager.py	8	8	"conn3 = mysql.connector.connect(user='scott')"
+ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	11	11	"eval(args[0])"
+ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	5	5	"eval(user_input)"
+ast-grep:python/eval-exec-non-literal	rules/python/tests/eval-exec-non-literal.py	8	8	"exec(payload.body)"
+ast-grep:python/fastapi-unbounded-pagination	rules/python/tests/fastapi-unbounded-pagination.py	8	8	"limit: int"
+ast-grep:python/fastapi-unbounded-pagination	rules/python/tests/fastapi-unbounded-pagination.py	8	8	"offset: int"
+ast-grep:python/flask-debug-true	rules/python/tests/flask-debug-true.py	6	6	"app.run(debug=True)"
+ast-grep:python/flask-debug-true	rules/python/tests/flask-debug-true.py	9	9	"Flask(__name__, debug=True)"
+ast-grep:python/flask-unsafe-form-access	rules/python/tests/flask-unsafe-form-access.py	4	4	"request.form['username']"
+ast-grep:python/flask-unsafe-form-access	rules/python/tests/flask-unsafe-form-access.py	5	5	"request.form['password']"
+ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	4	4	"os.chmod(\"/tmp/myfile\", 0o777)"
+ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	5	5	"os.chmod(filepath, 0o777)"
+ast-grep:python/insecure-file-permissions	rules/python/tests/insecure-file-permissions.py	6	6	"os.chmod(\"/tmp/myfile\", 0o666)"
+ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	4	4	"hashlib.md5(data.encode())"
+ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	5	5	"hashlib.md5()"
+ast-grep:python/md5-usage	rules/python/tests/md5-usage.py	6	6	"hashlib.md5(b\"hello world\")"
+ast-grep:python/mutation-during-iteration	rules/python/tests/mutation-during-iteration.py	11	11	"data.remove(x)"
+ast-grep:python/mutation-during-iteration	rules/python/tests/mutation-during-iteration.py	7	7	"items.append(item * 2)"
+ast-grep:python/naive-url-blacklist	rules/python/tests/naive-url-blacklist.py	11	11	"any(entry in hostname for entry in blocked)"
+ast-grep:python/naive-url-blacklist	rules/python/tests/naive-url-blacklist.py	5	5	"any(b in url for b in BLACKLISTED)"
+ast-grep:python/non-threadsafe-singleton	rules/python/tests/non-threadsafe-singleton.py	19	20	"if cls._instance is None:\n            cls._instance = cls(config=default_config)"
+ast-grep:python/non-threadsafe-singleton	rules/python/tests/non-threadsafe-singleton.py	8	9	"if cls._instance is None:\n            cls._instance = cls()"
 ast-grep:python/open-no-encoding	(no fixture matches this rule)	-	-	-
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	10	10	53
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	11	11	60
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	4	4	49
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	5	5	68
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	6	6	64
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	7	7	58
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	8	8	69
-ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	9	9	50
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	10	10	"requests.options(\"https://example.com\", verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	11	11	"requests.request(\"GET\", \"https://example.com\", verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	4	4	"requests.get(\"https://example.com\", verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	5	5	"requests.post(\"https://example.com/api\", data=payload, verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	6	6	"requests.put(\"https://example.com/api\", json=data, verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	7	7	"requests.delete(\"https://example.com/api/1\", verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	8	8	"requests.patch(\"https://example.com/api/1\", json=patch, verify=False)"
+ast-grep:python/requests-verify-false	rules/python/tests/requests-verify-false.py	9	9	"requests.head(\"https://example.com\", verify=False)"
 ast-grep:python/resource-no-context-manager	(no fixture matches this rule)	-	-	-
-ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	10	10	62
-ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	13	13	59
-ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	16	16	58
-ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	4	4	55
-ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	7	7	61
-ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-no-check.py	4	4	29
-ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-no-check.py	5	5	31
-ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	11	11	29
-ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	12	12	32
-ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	5	5	31
-ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-no-check.py	5	5	31
-ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	5	5	31
-ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	6	6	32
-ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	7	7	40
-ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	8	8	33
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	103	103	16
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	103	103	8
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	13	13	10
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	20	20	17
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	28	28	9
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	30	30	17
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	38	38	17
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	45	45	22
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	52	52	18
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	6	6	8
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	60	60	10
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	67	67	10
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	75	75	10
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	75	75	8
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	82	82	19
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	89	89	17
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	96	96	14
-ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	96	96	19
-ast-grep:python/urlopen-no-context-manager	rules/python/tests/urlopen-no-context-manager.py	4	4	30
-ast-grep:python/use-sys-exit	rules/python/tests/use-sys-exit.py	5	5	7
-ast-grep:rust/block-on-in-async	rules/rust/tests/unwrap-or-default-on-fallible.rs	25	25	26
-ast-grep:rust/builder-unwrap-or-default	rules/rust/tests/builder-unwrap-or-default.rs	10	13	125
-ast-grep:rust/builder-unwrap-or-default	rules/rust/tests/builder-unwrap-or-default.rs	18	18	46
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	10	10	19
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	15	15	24
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	19	19	15
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	23	23	12
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	27	27	29
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	32	32	18
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	36	38	81
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	43	43	23
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	49	49	68
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	50	50	77
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	51	51	78
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	52	52	76
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	54	54	102
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	55	55	97
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	56	56	62
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	59	59	71
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	67	67	15
-ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-warn-only.rs	89	89	12
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	15	15	45
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	20	24	182
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	27	29	145
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	36	39	140
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	43	46	109
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	8	11	136
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	83	83	76
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	84	84	110
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	85	85	77
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	86	86	84
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	87	87	70
-ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	92	94	117
-ast-grep:rust/expect-empty-message	rules/rust/tests/expect-empty-message.rs	3	3	14
-ast-grep:rust/expect-empty-message	rules/rust/tests/expect-empty-message.rs	8	8	19
-ast-grep:rust/expect-empty-message	rules/rust/tests/ignored-io-result.rs	12	12	46
-ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	12	14	96
-ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	26	26	51
-ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	27	27	24
-ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	28	28	36
-ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	8	10	111
-ast-grep:rust/handle-block-on-no-flavor-check	rules/rust/tests/handle-block-on-no-flavor-check.rs	11	11	56
-ast-grep:rust/handle-block-on-no-flavor-check	rules/rust/tests/handle-block-on-no-flavor-check.rs	16	16	40
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	12	16	181
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	17	19	82
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	22	24	108
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	26	31	155
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	33	37	164
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	39	43	154
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	7	11	210
-ast-grep:rust/if-let-ok-no-else	rules/rust/tests/unwrap-on-duration-since.rs	14	16	114
-ast-grep:rust/ignored-io-result	rules/rust/tests/ignored-io-result.rs	6	6	31
-ast-grep:rust/ignored-io-result	rules/rust/tests/ignored-io-result.rs	9	9	33
-ast-grep:rust/let-underscore-result	rules/rust/tests/builder-unwrap-or-default.rs	18	18	55
-ast-grep:rust/let-underscore-result	rules/rust/tests/handle-block-on-no-flavor-check.rs	11	11	65
-ast-grep:rust/let-underscore-result	rules/rust/tests/handle-block-on-no-flavor-check.rs	16	16	49
-ast-grep:rust/let-underscore-result	rules/rust/tests/ignored-io-result.rs	15	15	39
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	10	10	31
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	11	11	29
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	12	12	23
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	13	13	49
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	17	17	43
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	20	20	50
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	22	22	26
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	23	23	37
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	42	42	31
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	43	43	33
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	8	8	41
-ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	9	9	40
-ast-grep:rust/let-underscore-result	rules/rust/tests/silent-error-conversion.rs	12	12	72
-ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	19	19	40
-ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	23	23	28
-ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	25	25	21
-ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	45	45	14
-ast-grep:rust/silent-error-conversion	rules/rust/tests/let-underscore-result.rs	32	32	30
-ast-grep:rust/silent-error-conversion	rules/rust/tests/let-underscore-result.rs	33	33	48
-ast-grep:rust/silent-error-conversion	rules/rust/tests/silent-error-conversion.rs	6	6	38
-ast-grep:rust/silent-error-conversion	rules/rust/tests/silent-error-conversion.rs	9	9	54
-ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	44	44	42
-ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	48	48	43
-ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	49	49	51
-ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	50	50	27
-ast-grep:rust/string-byte-slice	rules/rust/tests/string-byte-slice.rs	3	3	8
-ast-grep:rust/string-byte-slice	rules/rust/tests/string-byte-slice.rs	7	7	9
-ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	11	11	28
-ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	5	5	17
-ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	8	8	20
-ast-grep:rust/unwrap-on-duration-since	rules/rust/tests/unwrap-on-duration-since.rs	6	6	39
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	13	13	48
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	14	14	71
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	15	15	69
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	16	16	36
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	17	17	50
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	18	18	57
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	19	19	50
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	24	24	37
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	25	25	46
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	26	26	60
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	30	30	31
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	31	31	39
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	35	35	45
-ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	8	8	48
-ast-grep:typescript/as-any-cast	rules/typescript/tests/as-any-cast.ts	2	2	10
-ast-grep:typescript/as-any-cast	rules/typescript/tests/as-any-cast.ts	4	4	10
-ast-grep:typescript/as-any-cast	rules/typescript/tests/json-parse-as-type.ts	12	12	28
+ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	10	10	"session.execute(text(f\"SELECT * FROM users WHERE id = {uid}\"))"
+ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	13	13	"engine.execute(\"SELECT * FROM users WHERE id = \" + user_id)"
+ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	16	16	"db.execute(\"SELECT * FROM users \" f\"WHERE id = {user_id}\")"
+ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	4	4	"db.execute(f\"SELECT * FROM users WHERE id = {user_id}\")"
+ast-grep:python/sqlalchemy-raw-query	rules/python/tests/sqlalchemy-raw-query.py	7	7	"session.execute(f\"DELETE FROM records WHERE name = '{name}'\")"
+ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-no-check.py	4	4	"subprocess.run([\"ls\", \"-la\"])"
+ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-no-check.py	5	5	"subprocess.run(cmd, shell=True)"
+ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	11	11	"subprocess.run([\"ls\", \"-la\"])"
+ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	12	12	"subprocess.run(cmd, shell=False)"
+ast-grep:python/subprocess-no-check	rules/python/tests/subprocess-shell-true.py	5	5	"subprocess.run(cmd, shell=True)"
+ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-no-check.py	5	5	"subprocess.run(cmd, shell=True)"
+ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	5	5	"subprocess.run(cmd, shell=True)"
+ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	6	6	"subprocess.call(cmd, shell=True)"
+ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	7	7	"subprocess.check_output(cmd, shell=True)"
+ast-grep:python/subprocess-shell-true	rules/python/tests/subprocess-shell-true.py	8	8	"subprocess.Popen(cmd, shell=True)"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	103	103	"IndentationError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	103	103	"TabError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	13	13	"ValueError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	20	20	"FileNotFoundError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	28	28	"TypeError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	30	30	"KeyboardInterrupt"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	38	38	"ZeroDivisionError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	45	45	"ConnectionRefusedError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	52	52	"UnicodeDecodeError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	6	6	"KeyError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	60	60	"ValueError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	67	67	"ValueError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	75	75	"IndexError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	75	75	"KeyError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	82	82	"ModuleNotFoundError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	89	89	"UnboundLocalError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	96	96	"NotImplementedError"
+ast-grep:python/unreachable-except-clause	rules/python/tests/unreachable-except-clause.py	96	96	"RecursionError"
+ast-grep:python/urlopen-no-context-manager	rules/python/tests/urlopen-no-context-manager.py	4	4	"urlopen(\"https://example.com\")"
+ast-grep:python/use-sys-exit	rules/python/tests/use-sys-exit.py	5	5	"exit(1)"
+ast-grep:rust/block-on-in-async	rules/rust/tests/unwrap-or-default-on-fallible.rs	25	25	"self.block_on(resp.text())"
+ast-grep:rust/builder-unwrap-or-default	rules/rust/tests/builder-unwrap-or-default.rs	10	13	"reqwest::Client::builder()\n        .timeout(std::time::Duration::from_secs(10))\n        .build()\n        .unwrap_or_default()"
+ast-grep:rust/builder-unwrap-or-default	rules/rust/tests/builder-unwrap-or-default.rs	18	18	"SomeBuilder::new().build().unwrap_or_default()"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	10	10	"Err(_) => continue,"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	15	15	"Err(_) => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	19	19	"Err(_) => None,"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	23	23	"Err(_) => {}"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	27	27	"Err(_e) => return Vec::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	32	32	"Err(_) => { None }"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	36	38	"Err(_) => { // ruleid: err-arm-swallowed\n            return Vec::new();\n        }"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	43	43	"Err(_) => { continue; }"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	49	49	"Err(e) if e.kind() != std::io::ErrorKind::NotFound => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	50	50	"Err(e) if !matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	51	51	"Err(e) if ! matches!(e.kind(), std::io::ErrorKind::NotFound) => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	52	52	"Err(e) if matches!(e.kind(), ErrorKind::NotFound) == false => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	54	54	"Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::PermissionDenied => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	55	55	"Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::PermissionDenied) => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	56	56	"Err(e) if !(e.kind() == ErrorKind::NotFound) => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	59	59	"Err(e) if e.kind() == ErrorKind::NotFound && optional => String::new(),"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-swallowed.rs	67	67	"Err(_) => None,"
+ast-grep:rust/err-arm-swallowed	rules/rust/tests/err-arm-warn-only.rs	89	89	"Err(_) => {}"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	15	15	"Err(e) => tracing::warn!(\"save failed: {e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	20	24	"Err(e) => { // ruleid: err-arm-warn-only\n                // Skip the bad one.\n                warn!(path = %p.display(), \"parse failed: {e}\");\n                continue;\n            }"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	27	29	"if let Err(e) = store.save(&model) { // ruleid: err-arm-warn-only\n        tracing::warn!(error = %e, \"could not persist calibrator model\");\n    }"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	36	39	"Err(e) => { // ruleid: err-arm-warn-only\n            log::warn!(\"cannot read {}: {e}\", path.display());\n            return vec![];\n        }"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	43	46	"Err(e) => { // ruleid: err-arm-warn-only\n            warn!(\"parse failed: {e}\");\n            vec![]\n        }"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	8	11	"Err(e) => { // ruleid: err-arm-warn-only\n            tracing::warn!(error = %e, \"cannot read model\");\n            return None;\n        }"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	83	83	"Err(e) if e.kind() != std::io::ErrorKind::NotFound => tracing::warn!(\"{e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	84	84	"Err(e) if e.kind() == ErrorKind::NotFound || e.kind() == ErrorKind::PermissionDenied => tracing::warn!(\"{e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	85	85	"Err(e) if ! matches!(e.kind(), ErrorKind::NotFound) => tracing::warn!(\"{e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	86	86	"Err(e) if matches!(e.kind(), ErrorKind::NotFound) == false => tracing::warn!(\"{e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	87	87	"Err(e) if !(e.kind() == ErrorKind::NotFound) => tracing::warn!(\"{e}\"),"
+ast-grep:rust/err-arm-warn-only	rules/rust/tests/err-arm-warn-only.rs	92	94	"if let Err (e) = save(&model) { // ruleid: err-arm-warn-only\n        tracing::warn!(error = %e, \"save failed\");\n    }"
+ast-grep:rust/expect-empty-message	rules/rust/tests/expect-empty-message.rs	3	3	"opt.expect(\"\")"
+ast-grep:rust/expect-empty-message	rules/rust/tests/expect-empty-message.rs	8	8	"res.expect(\"error\")"
+ast-grep:rust/expect-empty-message	rules/rust/tests/ignored-io-result.rs	12	12	"fs::create_dir_all(\"/tmp/ok\").expect(\"create\")"
+ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	12	14	"raw // ruleid: filter-map-ok\n        .into_iter()\n        .filter_map(|r| Row::try_from(r).ok())"
+ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	26	26	"stmt.query_map([], map_row)?.filter_map(Result::ok)"
+ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	27	27	"reader.lines().flatten()"
+ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	28	28	"reader.lines().map_while(Result::ok)"
+ast-grep:rust/filter-map-ok	rules/rust/tests/filter-map-ok.rs	8	10	"values // ruleid: filter-map-ok\n        .iter()\n        .filter_map(|v| serde_json::from_value(v.clone()).ok())"
+ast-grep:rust/handle-block-on-no-flavor-check	rules/rust/tests/handle-block-on-no-flavor-check.rs	11	11	"tokio::runtime::Handle::current().block_on(async { 42 })"
+ast-grep:rust/handle-block-on-no-flavor-check	rules/rust/tests/handle-block-on-no-flavor-check.rs	16	16	"Handle::current().block_on(async { 42 })"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	12	16	"if let Ok(json) = serde_json::from_str::<Value>(body) // ruleid: if-let-ok-no-else\n        && let Some(content) = json[\"content\"].as_str()\n    {\n        out.push_str(content);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	17	19	"if let Ok(event) = res { // ruleid: if-let-ok-no-else\n        handle(event);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	22	24	"if let Ok(c) = fs::read_to_string(\"ruff.toml\") { // ruleid: if-let-ok-no-else\n        linters.push(c);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	26	31	"if let Ok(c) = fs::read_to_string(\"a.toml\") { // ruleid: if-let-ok-no-else\n        if c.is_empty() {\n            return;\n        }\n        use_it(c);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	33	37	"if let Some(dir) = project_dir // ruleid: if-let-ok-no-else\n        && let Ok(text) = fs::read_to_string(dir.join(\"package.json\"))\n    {\n        use_it(text);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	39	43	"if let Ok(dir) = std::env::var(\"CFG_DIR\") // ruleid: if-let-ok-no-else\n        && let Ok(text) = fs::read_to_string(dir)\n    {\n        use_it(text);\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/if-let-ok-no-else.rs	7	11	"if let Ok(content) = fs::read_to_string(project_dir.join(\"pyproject.toml\")) { // ruleid: if-let-ok-no-else\n        if content.contains(\"fastapi\") {\n            frameworks.push(\"fastapi\".into());\n        }\n    }"
+ast-grep:rust/if-let-ok-no-else	rules/rust/tests/unwrap-on-duration-since.rs	14	16	"if let Ok(d) = now.duration_since(UNIX_EPOCH) { // ok: unwrap-on-duration-since\n        println!(\"{:?}\", d);\n    }"
+ast-grep:rust/ignored-io-result	rules/rust/tests/ignored-io-result.rs	6	6	"fs::create_dir_all(\"/tmp/out\");"
+ast-grep:rust/ignored-io-result	rules/rust/tests/ignored-io-result.rs	9	9	"fs::write(\"/tmp/out/log\", b\"hi\");"
+ast-grep:rust/let-underscore-result	rules/rust/tests/builder-unwrap-or-default.rs	18	18	"let _ = SomeBuilder::new().build().unwrap_or_default();"
+ast-grep:rust/let-underscore-result	rules/rust/tests/handle-block-on-no-flavor-check.rs	11	11	"let _ = tokio::runtime::Handle::current().block_on(async { 42 });"
+ast-grep:rust/let-underscore-result	rules/rust/tests/handle-block-on-no-flavor-check.rs	16	16	"let _ = Handle::current().block_on(async { 42 });"
+ast-grep:rust/let-underscore-result	rules/rust/tests/ignored-io-result.rs	15	15	"let _ = fs::create_dir_all(\"/tmp/ack\");"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	10	10	"let _ = fs::rename(&tmp, path);"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	11	11	"let _ = store.save(&entries);"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	12	12	"let _ = writer.flush();"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	13	13	"let _ = serde_json::to_writer(&mut file, &model);"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	17	17	"let _ = tokio::fs::write(path, body).await;"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	20	20	"let _ = client.post(url).json(&body).send().await;"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	22	22	"let _ = socket.send(&buf);"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	23	23	"let _ = udp.send(&packet[..n]).await;"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	42	42	"let _ = child_stdout().flush();"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	43	43	"let _ = self.my_stderr().flush();"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	8	8	"let _ = fs::write(path, model.to_toml());"
+ast-grep:rust/let-underscore-result	rules/rust/tests/let-underscore-result.rs	9	9	"let _ = std::fs::create_dir_all(parent);"
+ast-grep:rust/let-underscore-result	rules/rust/tests/silent-error-conversion.rs	12	12	"let _ = fs::read_to_string(\"config.toml\").map_err(|e| eprintln!(\"{e}\"));"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	19	19	"toml::from_str::<toml::Value>(body).ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	23	23	"serde_json::from_str(l).ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	25	25	"l.parse::<u32>().ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/filter-map-ok.rs	45	45	"l.parse().ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/let-underscore-result.rs	32	32	"fs::read_to_string(\"cfg\").ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/let-underscore-result.rs	33	33	"serde_json::from_str::<V>(s).unwrap_or_default()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/silent-error-conversion.rs	6	6	"fs::read_to_string(\"config.toml\").ok()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/silent-error-conversion.rs	9	9	"serde_json::from_str::<String>(\"\").unwrap_or_default()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	44	44	"std::env::var(\"HOSTS\").unwrap_or_default()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	48	48	"fs::read_to_string(\"c\").unwrap_or_default()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	49	49	"serde_json::from_str::<V>(&raw).unwrap_or_default()"
+ast-grep:rust/silent-error-conversion	rules/rust/tests/unwrap-or-default-on-fallible.rs	50	50	"std::fs::read_dir(\".\").ok()"
+ast-grep:rust/string-byte-slice	rules/rust/tests/string-byte-slice.rs	3	3	"s[..100]"
+ast-grep:rust/string-byte-slice	rules/rust/tests/string-byte-slice.rs	7	7	"s[10..50]"
+ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	11	11	"Some(vec![1, 2, 3]).unwrap()"
+ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	5	5	"Some(42).unwrap()"
+ast-grep:rust/unwrap-after-infallible	rules/rust/tests/unwrap-after-infallible.rs	8	8	"Ok(\"hello\").unwrap()"
+ast-grep:rust/unwrap-on-duration-since	rules/rust/tests/unwrap-on-duration-since.rs	6	6	"now.duration_since(UNIX_EPOCH).unwrap()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	13	13	"serde_json::to_string(items).unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	14	14	"serde_json::to_value(items).unwrap_or_else(|_| serde_json::Value::Null)"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	15	15	"toml::from_str::<Config>(&body).unwrap_or_else(|_| Config::default())"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	16	16	"store.load_all().unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	17	17	"crate::judge::load_cache(path).unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	18	18	"fs::read_to_string(\"n\").unwrap_or_else(|_| String::new())"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	19	19	"serde_json::to_vec(items).ok().unwrap_or(fallback)"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	24	24	"resp.text().await.unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	25	25	"self.block_on(resp.text()).unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	26	26	"futures::executor::block_on(resp.text()).unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	30	30	"resp.text().unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	31	31	"resp.json::<Page>().unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	35	35	"resp.json::<Page>().await.unwrap_or_default()"
+ast-grep:rust/unwrap-or-default-on-fallible	rules/rust/tests/unwrap-or-default-on-fallible.rs	8	8	"toml::to_string_pretty(self).unwrap_or_default()"
+ast-grep:typescript/as-any-cast	rules/typescript/tests/as-any-cast.ts	2	2	"foo as any"
+ast-grep:typescript/as-any-cast	rules/typescript/tests/as-any-cast.ts	4	4	"bar as any"
+ast-grep:typescript/as-any-cast	rules/typescript/tests/json-parse-as-type.ts	12	12	"JSON.parse(userInput) as any"
 ast-grep:typescript/bare-catch	(no fixture matches this rule)	-	-	-
-ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	15	15	27
-ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	2	2	20
-ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	3	3	25
-ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	4	4	13
-ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	15	15	33
-ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	4	4	29
-ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	9	9	28
-ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	10	10	46
-ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	4	4	49
-ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	7	7	49
-ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	11	11	22
-ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	5	5	14
-ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	8	8	26
-ast-grep:typescript/json-parse-as-type	rules/typescript/tests/json-parse-as-type.ts	6	6	33
-ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	10	10	24
-ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	13	13	25
-ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	4	4	21
-ast-grep:typescript/non-null-assertion	rules/typescript/tests/non-null-assertion.ts	2	2	4
-ast-grep:typescript/non-null-assertion	rules/typescript/tests/non-null-assertion.ts	4	4	9
-ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	2	2	24
-ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	3	3	15
-ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	4	4	16
-ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	5	5	20
-ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	11	11	37
-ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	14	14	29
-ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	17	17	38
-ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	5	5	42
-ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	8	8	38
-ast-grep:typescript/promise-async-executor	rules/typescript/tests/promise-async-executor.ts	2	5	129
-ast-grep:typescript/sql-template-injection	rules/typescript/tests/sql-template-injection.ts	6	6	52
-ast-grep:typescript/sql-template-injection	rules/typescript/tests/sql-template-injection.ts	9	9	50
-ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	12	12	20
-ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	18	18	21
-ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	6	6	35
+ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	15	15	"console.warn(\"deprecation\")"
+ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	2	2	"console.log(\"debug\")"
+ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	3	3	"console.log(data, \"info\")"
+ast-grep:typescript/console-log-non-test	rules/javascript/tests/console-log-artifact.js	4	4	"console.log()"
+ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	15	15	"console.warn(\"unexpected format\")"
+ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	4	4	"console.log(\"debug leftover\")"
+ast-grep:typescript/console-log-non-test	rules/typescript/tests/console-log-non-test.ts	9	9	"console.debug(\"starting up\")"
+ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	10	10	"app.header('Access-Control-Allow-Origin', '*')"
+ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	4	4	"res.setHeader('Access-Control-Allow-Origin', '*')"
+ast-grep:typescript/cors-wildcard-origin	rules/typescript/tests/cors-wildcard-origin.ts	7	7	"res.setHeader(\"Access-Control-Allow-Origin\", \"*\")"
+ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	11	11	"new Function(userCode)"
+ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	5	5	"eval(userCode)"
+ast-grep:typescript/eval-non-literal	rules/typescript/tests/eval-non-literal.ts	8	8	"eval(`return ${userCode}`)"
+ast-grep:typescript/json-parse-as-type	rules/typescript/tests/json-parse-as-type.ts	6	6	"JSON.parse(userInput) as UserData"
+ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	10	10	"new RegExp(getPattern())"
+ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	13	13	"new RegExp(`${prefix}.*`)"
+ast-grep:typescript/non-literal-regexp	rules/typescript/tests/non-literal-regexp.ts	4	4	"new RegExp(userInput)"
+ast-grep:typescript/non-null-assertion	rules/typescript/tests/non-null-assertion.ts	2	2	"foo!"
+ast-grep:typescript/non-null-assertion	rules/typescript/tests/non-null-assertion.ts	4	4	"array[0]!"
+ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	2	2	"user.name || \"Anonymous\""
+ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	3	3	"getCount() || 0"
+ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	4	4	"data.items || []"
+ast-grep:typescript/nullish-coalescing-preferred	rules/typescript/tests/nullish-coalescing-preferred.ts	5	5	"options.config || {}"
+ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	11	11	"path.join(baseDir, req.body.filePath)"
+ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	14	14	"path.resolve(req.params.file)"
+ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	17	17	"path.join(root, 'sub', req.query.name)"
+ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	5	5	"path.join(uploadsDir, req.params.filename)"
+ast-grep:typescript/path-traversal-join	rules/typescript/tests/path-traversal-join.ts	8	8	"path.join('/var/data', req.query.path)"
+ast-grep:typescript/promise-async-executor	rules/typescript/tests/promise-async-executor.ts	2	5	"new Promise(async (resolve, reject) => {  // ruleid: promise-async-executor\n  const data = await fetchData();\n  resolve(data);\n})"
+ast-grep:typescript/sql-template-injection	rules/typescript/tests/sql-template-injection.ts	6	6	"db.query(`SELECT * FROM users WHERE id = ${userId}`)"
+ast-grep:typescript/sql-template-injection	rules/typescript/tests/sql-template-injection.ts	9	9	"db.execute(`DELETE FROM t WHERE name = ${userId}`)"
+ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	12	12	"existsSync('/tmp/x')"
+ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	18	18	"fs.statSync('/tmp/x')"
+ast-grep:typescript/sync-in-async	rules/typescript/tests/sync-in-async.ts	6	6	"fs.readFileSync('/etc/config.json')"
 ast-grep:typescript/tautological-length	(no fixture matches this rule)	-	-	-
-ast-grep:typescript/tls-reject-unauthorized-false	rules/typescript/tests/tls-reject-unauthorized-false.ts	5	5	25
-ast-grep:typescript/tls-reject-unauthorized-false	rules/typescript/tests/tls-reject-unauthorized-false.ts	8	8	27
-ast-grep:typescript/ts-regex-word-merge	rules/typescript/tests/ts-regex-word-merge.ts	2	2	30
-ast-grep:typescript/ts-regex-word-merge	rules/typescript/tests/ts-regex-word-merge.ts	3	3	26
-ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	14	14	24
-ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	3	3	24
-ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	8	8	25
-ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	4	4	21
-ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	5	5	21
-ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	6	6	21
-ast-grep:typescript/unsafe-url-concat	rules/typescript/tests/unsafe-url-concat.ts	6	6	20
-ast-grep:typescript/unsafe-url-concat	rules/typescript/tests/unsafe-url-concat.ts	9	9	20
+ast-grep:typescript/tls-reject-unauthorized-false	rules/typescript/tests/tls-reject-unauthorized-false.ts	5	5	"rejectUnauthorized: false"
+ast-grep:typescript/tls-reject-unauthorized-false	rules/typescript/tests/tls-reject-unauthorized-false.ts	8	8	"\"rejectUnauthorized\": false"
+ast-grep:typescript/ts-regex-word-merge	rules/typescript/tests/ts-regex-word-merge.ts	2	2	"text.replace(/[^a-z0-9]/g, '')"
+ast-grep:typescript/ts-regex-word-merge	rules/typescript/tests/ts-regex-word-merge.ts	3	3	"text.replace(/[\\W_]/g, '')"
+ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	14	14	"setTimeout(() => {}, 10)"
+ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	3	3	"setTimeout(resolve, 100)"
+ast-grep:typescript/ts-test-fixed-wait	rules/typescript/tests/ts-test-fixed-wait.ts	8	8	"setTimeout(() => {}, 500)"
+ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	4	4	"crypto.randomBytes(4)"
+ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	5	5	"crypto.randomBytes(7)"
+ast-grep:typescript/ts-weak-crypto-random	rules/typescript/tests/ts-weak-crypto-random.ts	6	6	"crypto.randomBytes(0)"
+ast-grep:typescript/unsafe-url-concat	rules/typescript/tests/unsafe-url-concat.ts	6	6	"baseUrl + \"/v1/chat\""
+ast-grep:typescript/unsafe-url-concat	rules/typescript/tests/unsafe-url-concat.ts	9	9	"obj.url + \"/segment\""
 ast-grep:yaml/float-zero-fallback	(no fixture matches this rule)	-	-	-
-ast-grep:yaml/ha-jinja-loop-scoped-reassignment	rules/yaml/tests/ha-jinja-loop-scoped-reassignment.yaml	6	11	145
-ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	4	4	37
-ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	6	6	42
-ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	9	9	50
+ast-grep:yaml/ha-jinja-loop-scoped-reassignment	rules/yaml/tests/ha-jinja-loop-scoped-reassignment.yaml	6	11	">\n        {% set total = 0 %}\n        {% for x in states.sensor %}\n          {% set total = total + 1 %}\n        {% endfor %}\n        {{ total }}"
+ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	4	4	"\"{{ states('sensor.foo_battery') }}%\""
+ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	6	6	"\"{{ states('sensor.foo_temperature') }} K\""
+ast-grep:yaml/ha-template-none-fallback	rules/yaml/tests/ha-template-none-fallback.yaml	9	9	"\"{{ state_attr('climate.foo', 'temperature') }} K\""
