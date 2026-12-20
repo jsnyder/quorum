@@ -31,7 +31,9 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", features = ["json", "stream", "blocking", "query"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
+# Reads a rule's `metadata` block out of ast-grep-config, which stores it as
+# `serde_value::Value` (already in the tree through that crate).
+serde-value = "0.7"
 
 # Error handling
 anyhow = "1"
@@ -70,7 +72,7 @@ axum = "0.8"
 tower = "0.5"
 
 # Tree-sitter (core + language grammars)
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23"
@@ -82,9 +84,9 @@ tree-sitter-cpp = "0.23"
 tree-sitter-language = "0.1"
 
 # ast-grep (compiled-in rule engine)
-ast-grep-core = "=0.45.2"
-ast-grep-config = "=0.45.2"
-ast-grep-language = { version = "=0.45.2", default-features = false, features = [
+ast-grep-core = "=0.51.4"
+ast-grep-config = "=0.51.4"
+ast-grep-language = { version = "=0.51.4", default-features = false, features = [
     "tree-sitter-bash",
     "tree-sitter-go",
     "tree-sitter-hcl",
@@ -134,6 +136,9 @@ test-case = "3"
 tempfile = "3"
 insta = { version = "1", features = ["json"] }
 wiremock = "0.6"
+# An independent YAML reader for the bundled-rule metadata tests; the rule
+# loader itself parses with ast-grep-config (serde-saphyr since 0.51).
+serde_yaml = "0.9"
 
 [profile.release]
 opt-level = 3

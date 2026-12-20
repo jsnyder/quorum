@@ -606,12 +606,12 @@ fn scan_insecure_python(node: &tree_sitter::Node, source: &str, findings: &mut V
         // Tree structure: except_clause > as_pattern > as_pattern_target > identifier
         let mut exc_var: Option<&str> = None;
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32)
+            if let Some(child) = node.child(i)
                 && child.kind() == "as_pattern"
             {
                 // Look for as_pattern_target child which contains the identifier
                 for j in 0..child.child_count() {
-                    if let Some(target) = child.child(j as u32)
+                    if let Some(target) = child.child(j)
                         && target.kind() == "as_pattern_target"
                         && let Some(ident) = target.child(0)
                         && ident.kind() == "identifier"
@@ -892,7 +892,7 @@ fn yaml_value_has_safe_tag(value_node: &tree_sitter::Node, source: &str) -> bool
     }
     // The value might be wrapped in a flow_node or block_node that contains a tag child.
     for i in 0..value_node.child_count() {
-        if let Some(child) = value_node.child(i as u32) {
+        if let Some(child) = value_node.child(i) {
             if child.kind() == "tag" {
                 let tag_text = &source[child.byte_range()];
                 if tag_text.starts_with("!secret")
@@ -904,7 +904,7 @@ fn yaml_value_has_safe_tag(value_node: &tree_sitter::Node, source: &str) -> bool
             }
             // Recurse one more level (flow_node may contain tag)
             for j in 0..child.child_count() {
-                if let Some(gc) = child.child(j as u32)
+                if let Some(gc) = child.child(j)
                     && gc.kind() == "tag"
                 {
                     let tag_text = &source[gc.byte_range()];
@@ -966,7 +966,7 @@ fn is_in_automation_context(node: &tree_sitter::Node, source: &str) -> bool {
 fn collect_mapping_keys<'a>(node: &tree_sitter::Node, source: &'a str) -> Vec<&'a str> {
     let mut keys = Vec::new();
     for i in 0..node.child_count() {
-        if let Some(child) = node.child(i as u32)
+        if let Some(child) = node.child(i)
             && child.kind() == "block_mapping_pair"
             && let Some(key) = child.child_by_field_name("key")
         {
@@ -985,12 +985,12 @@ fn yaml_value_is_empty(pair_node: &tree_sitter::Node, source: &str) -> bool {
         }
         // Check if value has a block_sequence child with items
         for i in 0..value.child_count() {
-            if let Some(child) = value.child(i as u32)
+            if let Some(child) = value.child(i)
                 && child.kind() == "block_sequence"
             {
                 let mut has_items = false;
                 for j in 0..child.child_count() {
-                    if let Some(item) = child.child(j as u32)
+                    if let Some(item) = child.child(j)
                         && item.kind() == "block_sequence_item"
                     {
                         has_items = true;
@@ -1051,7 +1051,7 @@ fn find_value_mapping<'a>(
     key_name: &str,
 ) -> Option<tree_sitter::Node<'a>> {
     for i in 0..mapping_node.child_count() {
-        if let Some(child) = mapping_node.child(i as u32)
+        if let Some(child) = mapping_node.child(i)
             && child.kind() == "block_mapping_pair"
             && let Some(key) = child.child_by_field_name("key")
             && source[key.byte_range()].trim() == key_name
@@ -1088,7 +1088,7 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
     if node.kind() == "block_mapping" {
         let mut seen_keys: Vec<(&str, u32)> = Vec::new();
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32)
+            if let Some(child) = node.child(i)
                 && child.kind() == "block_mapping_pair"
                 && let Some(key) = child.child_by_field_name("key")
             {
@@ -1165,7 +1165,7 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
 
             // 6. Empty triggers or actions
             for i in 0..node.child_count() {
-                if let Some(child) = node.child(i as u32)
+                if let Some(child) = node.child(i)
                     && child.kind() == "block_mapping_pair"
                     && let Some(key) = child.child_by_field_name("key")
                 {
@@ -1246,7 +1246,7 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             {
                 // Iterate over each service defined under `services:`
                 for i in 0..services_mapping.child_count() {
-                    if let Some(child) = services_mapping.child(i as u32)
+                    if let Some(child) = services_mapping.child(i)
                         && child.kind() == "block_mapping_pair"
                     {
                         let svc_line = child.start_position().row as u32 + 1;
@@ -1350,12 +1350,12 @@ fn scan_insecure_yaml(node: &tree_sitter::Node, source: &str, findings: &mut Vec
             let val_text = source[value.byte_range()].trim();
             let mut is_list = false;
             for i in 0..value.child_count() {
-                if let Some(child) = value.child(i as u32)
+                if let Some(child) = value.child(i)
                     && child.kind() == "block_sequence"
                 {
                     is_list = true;
                     for j in 0..child.child_count() {
-                        if let Some(item) = child.child(j as u32)
+                        if let Some(item) = child.child(j)
                             && item.kind() == "block_sequence_item"
                         {
                             let item_text = source[item.byte_range()]
@@ -1738,7 +1738,7 @@ fn scan_insecure_bash(node: &tree_sitter::Node, source: &str, findings: &mut Vec
         let mut found_set_e = false;
         let limit = node.child_count().min(10);
         for i in 0..limit {
-            if let Some(child) = node.child(i as u32)
+            if let Some(child) = node.child(i)
                 && child.kind() == "command"
             {
                 let text = &source[child.byte_range()];
@@ -1793,7 +1793,7 @@ fn scan_insecure_bash(node: &tree_sitter::Node, source: &str, findings: &mut Vec
         // B9: chmod 777
         if name == "chmod" {
             for i in 0..node.child_count() {
-                if let Some(arg) = node.child(i as u32) {
+                if let Some(arg) = node.child(i) {
                     let text = &source[arg.byte_range()];
                     if text == "777" {
                         findings.push(
@@ -1823,7 +1823,7 @@ fn scan_insecure_bash(node: &tree_sitter::Node, source: &str, findings: &mut Vec
     if kind == "pipeline" {
         let mut saw_curl = false;
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32)
+            if let Some(child) = node.child(i)
                 && child.kind() == "command"
                 && let Some(name_node) = child.child_by_field_name("name")
             {
@@ -2101,11 +2101,11 @@ fn scan_insecure_terraform(node: &tree_sitter::Node, source: &str, findings: &mu
         let mut found_port = false;
 
         for i in 0..node.child_count() {
-            if let Some(child) = node.child(i as u32)
+            if let Some(child) = node.child(i)
                 && child.kind() == "body"
             {
                 for j in 0..child.child_count() {
-                    if let Some(attr) = child.child(j as u32)
+                    if let Some(attr) = child.child(j)
                         && attr.kind() == "attribute"
                         && let Some(attr_name) = attr.child(0)
                         && attr_name.kind() == "identifier"
@@ -2151,7 +2151,7 @@ fn analyze_terraform_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<Fi
     // Walk top-level to find blocks in the config_file > body
     let top_body = if root.kind() == "config_file" {
         (0..root.child_count()).find_map(|i| {
-            let c = root.child(i as u32)?;
+            let c = root.child(i)?;
             if c.kind() == "body" { Some(c) } else { None }
         })
     } else {
@@ -2167,7 +2167,7 @@ fn analyze_terraform_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<Fi
     let mut has_resource_or_data = false;
 
     for i in 0..top_body.child_count() {
-        let Some(child) = top_body.child(i as u32) else {
+        let Some(child) = top_body.child(i) else {
             continue;
         };
         if child.kind() != "block" {
@@ -2186,7 +2186,7 @@ fn analyze_terraform_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<Fi
                 // Check for required_version attribute in terraform block body
                 if let Some(tbody) = hcl_block_body(child) {
                     for j in 0..tbody.child_count() {
-                        let Some(attr_or_block) = tbody.child(j as u32) else {
+                        let Some(attr_or_block) = tbody.child(j) else {
                             continue;
                         };
                         if attr_or_block.kind() == "attribute"
@@ -2229,7 +2229,7 @@ fn analyze_terraform_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<Fi
 /// Get the first child identifier text from an HCL block node.
 fn hcl_block_type<'a>(block: tree_sitter::Node, source: &'a str) -> Option<&'a str> {
     for i in 0..block.child_count() {
-        if let Some(c) = block.child(i as u32)
+        if let Some(c) = block.child(i)
             && c.kind() == "identifier"
         {
             return Some(&source[c.byte_range()]);
@@ -2241,7 +2241,7 @@ fn hcl_block_type<'a>(block: tree_sitter::Node, source: &'a str) -> Option<&'a s
 /// Get the body child node from an HCL block.
 fn hcl_block_body(block: tree_sitter::Node) -> Option<tree_sitter::Node> {
     for i in 0..block.child_count() {
-        if let Some(c) = block.child(i as u32)
+        if let Some(c) = block.child(i)
             && c.kind() == "body"
         {
             return Some(c);
@@ -2256,7 +2256,7 @@ fn check_required_providers(rp_body: tree_sitter::Node, source: &str, findings: 
     //   aws = { source = "hashicorp/aws", version = "~> 5.0" }
     // Each entry is an attribute node whose value is an object expression.
     for i in 0..rp_body.child_count() {
-        let Some(attr) = rp_body.child(i as u32) else {
+        let Some(attr) = rp_body.child(i) else {
             continue;
         };
         if attr.kind() != "attribute" {
@@ -2265,7 +2265,7 @@ fn check_required_providers(rp_body: tree_sitter::Node, source: &str, findings: 
 
         // Get provider name (first identifier child)
         let provider_name = (0..attr.child_count()).find_map(|j| {
-            let c = attr.child(j as u32)?;
+            let c = attr.child(j)?;
             if c.kind() == "identifier" {
                 Some(&source[c.byte_range()])
             } else {
@@ -2275,7 +2275,7 @@ fn check_required_providers(rp_body: tree_sitter::Node, source: &str, findings: 
 
         // Find the expression child (the value after =)
         let expr = (0..attr.child_count()).find_map(|j| {
-            let c = attr.child(j as u32)?;
+            let c = attr.child(j)?;
             if c.kind() == "expression" {
                 Some(c)
             } else {
@@ -2361,7 +2361,7 @@ fn analyze_dockerfile_structure(tree: &tree_sitter::Tree, source: &str) -> Vec<F
     let mut entrypoint_count = 0u32;
 
     for i in 0..root.child_count() {
-        let Some(child) = root.child(i as u32) else {
+        let Some(child) = root.child(i) else {
             continue;
         };
         match child.kind() {

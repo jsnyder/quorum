@@ -161,7 +161,7 @@ Honest assessment: 3-6 months of part-time work for core feature parity. During 
 | Tree-sitter core | `tree-sitter` | Production (it IS Rust) |
 | Tree-sitter YAML | `tree-sitter-yaml` | Production (v0.7) |
 | CLI args | `clap` | Production |
-| YAML parsing | `serde_yaml` | Production |
+| YAML parsing (rule files) | `serde-saphyr`, through `ast-grep-config` | Production |
 | TOML parsing | `toml` | Production |
 | Graph analysis | `petgraph` | Production |
 | Embeddings | `candle-core` / `ort` | Maturing |

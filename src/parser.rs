@@ -774,7 +774,7 @@ mod tests {
     fn recursive_preorder<'t>(node: tree_sitter::Node<'t>, out: &mut Vec<tree_sitter::Node<'t>>) {
         out.push(node);
         for i in 0..node.child_count() {
-            recursive_preorder(node.child(i as u32).unwrap(), out);
+            recursive_preorder(node.child(i).unwrap(), out);
         }
     }
 
@@ -825,7 +825,7 @@ mod tests {
                 return;
             }
             for i in 0..node.child_count() {
-                pruned(node.child(i as u32).unwrap(), out);
+                pruned(node.child(i).unwrap(), out);
             }
         }
         let mut want = Vec::new();
@@ -850,7 +850,7 @@ mod tests {
         ) {
             out.push((node, depth));
             for i in 0..node.child_count() {
-                with_depth(node.child(i as u32).unwrap(), depth + 1, out);
+                with_depth(node.child(i).unwrap(), depth + 1, out);
             }
         }
         let tree = parse(WALKED, Language::Rust).unwrap();

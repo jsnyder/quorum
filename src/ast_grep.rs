@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
-use ast_grep_config::{GlobalRules, RuleConfig, Severity as AstSeverity};
+use ast_grep_config::{GlobalRules, RuleConfig, SerializableRuleConfig, Severity as AstSeverity};
 use ast_grep_language::{LanguageExt, SupportLang};
 
 use crate::finding::{Finding, JudgeRequirement, PrecisionTier, Severity, Source};
@@ -33,14 +33,6 @@ pub struct RuleMetadata {
     pub skip_test_files: bool,
 }
 
-/// The `metadata` block of one YAML document, read from the same parsed
-/// document as its rule.
-#[derive(serde::Deserialize)]
-struct MetadataBlock {
-    #[serde(default)]
-    metadata: Option<RuleMetadata>,
-}
-
 /// Why a rule file did not load.
 #[derive(Debug)]
 pub enum RuleFileError {
@@ -48,7 +40,14 @@ pub enum RuleFileError {
     Rule(String),
     /// A document's `metadata` block is invalid (unknown precision or judge
     /// value, wrong type). Always an error, whatever the root (#820).
-    Metadata(serde_yaml::Error),
+    /// What the YAML parser itself rejects inside the block (a duplicate
+    /// key) never gets this far: it is a [`RuleFileError::Yaml`].
+    Metadata(String),
+    /// The file is not valid YAML (a syntax error, a duplicate key).
+    /// Always an error, whatever the root (#925): ast-grep 0.51 reports one
+    /// error for the whole file, so a broken metadata block could otherwise
+    /// pass for "not a rule" and be skipped.
+    Yaml(String),
 }
 
 /// Every rule in an ast-grep YAML rule file, each paired with its own
@@ -61,12 +60,11 @@ pub enum RuleFileError {
 /// rule sharing an id swapped metadata; keyed by (language, id), a duplicate
 /// later in the file lent its metadata to the rule that won.
 ///
-/// The rule is built by ast-grep's own `RuleConfig::deserialize` on the
-/// document, exactly as `from_yaml_string` does, so its scalar coercion is
-/// unchanged (`id: 123` is the string "123"; a detour through
-/// `serde_yaml::Value` rejected it, Codex on #779). The metadata block is
-/// read from the same document through a second document stream over the
-/// same text, advanced in lockstep, so pairing is by position, never by key.
+/// The file is parsed once, by ast-grep's own `from_multiple`, into the
+/// `SerializableRuleConfig` documents `from_yaml_string` builds its rules
+/// from, so YAML options and scalar coercion are ast-grep's (`id: 123` is the
+/// string "123"). Each document's metadata is read from the `metadata` field
+/// of that same parsed document, so there is nothing to pair.
 ///
 /// An absent metadata block, or an absent key in it, is the default. An
 /// invalid block (an unknown `precision` or `judge` value, a non-bool
@@ -76,27 +74,82 @@ pub enum RuleFileError {
 ///
 /// # Errors
 ///
-/// [`RuleFileError::Rule`] for the first document that is not a valid rule
-/// (the whole file is rejected, as `from_yaml_string` does), and
-/// [`RuleFileError::Metadata`] for the first invalid metadata block.
+/// When the file does not parse as rule documents (it is not YAML, or a
+/// document is not a rule document; the whole file is rejected, as
+/// `from_yaml_string` does): [`RuleFileError::Metadata`] if any document
+/// that can still be read has an invalid metadata block, else
+/// [`RuleFileError::Rule`]. [`RuleFileError::Rule`] for a file with no rule
+/// document (empty or only comments). Then, document by document,
+/// [`RuleFileError::Rule`] for a rule that does not compile and
+/// [`RuleFileError::Metadata`] for an invalid metadata block.
 pub fn parse_rule_documents(
     yaml: &str,
     globals: &GlobalRules,
 ) -> Result<Vec<(RuleConfig<SupportLang>, RuleMetadata)>, RuleFileError> {
-    use serde::Deserialize;
     let rule_err = |e: &dyn std::fmt::Display| RuleFileError::Rule(e.to_string());
+    let documents =
+        match ast_grep_config::from_multiple::<SerializableRuleConfig<SupportLang>>(yaml) {
+            Ok(documents) => documents,
+            // One error for the whole stream, so no document's metadata was
+            // read. An invalid metadata block anywhere in the file must still
+            // be the metadata error (#820).
+            Err(e) => {
+                if let Err(syntax) = ast_grep_config::from_multiple::<serde_value::Value>(yaml) {
+                    return Err(RuleFileError::Yaml(syntax.to_string()));
+                }
+                return Err(match invalid_metadata_in_unparsed(yaml) {
+                    Some(invalid) => RuleFileError::Metadata(invalid),
+                    None => rule_err(&e),
+                });
+            }
+        };
+    // `from_multiple` skips empty documents, so an empty or comment-only file
+    // is no documents and no error. Before 0.51 it did not parse.
+    if documents.is_empty() {
+        return Err(rule_err(&"the file holds no rule document"));
+    }
     let mut out = Vec::new();
-    let rule_docs = serde_yaml::Deserializer::from_str(yaml);
-    let metadata_docs = serde_yaml::Deserializer::from_str(yaml);
-    for (rule_doc, metadata_doc) in rule_docs.zip(metadata_docs) {
-        let rule = RuleConfig::deserialize(rule_doc, globals).map_err(|e| rule_err(&e))?;
-        let metadata = MetadataBlock::deserialize(metadata_doc)
+    for document in documents {
+        let metadata = document.metadata.as_ref().map(rule_metadata);
+        let rule = RuleConfig::try_from(document, globals).map_err(|e| rule_err(&e))?;
+        let metadata = metadata
+            .transpose()
             .map_err(RuleFileError::Metadata)?
-            .metadata
             .unwrap_or_default();
         out.push((rule, metadata));
     }
     Ok(out)
+}
+
+/// Quorum's view of a rule's `metadata` block. ast-grep keeps the block as an
+/// opaque map with no accessor, so it is read through its `Serialize` impl.
+fn rule_metadata(block: &ast_grep_config::Metadata) -> Result<RuleMetadata, String> {
+    let value = match serde_value::to_value(block).map_err(|e| e.to_string())? {
+        // `Metadata` is a newtype struct around the map.
+        serde_value::Value::Newtype(map) => *map,
+        other => other,
+    };
+    value.deserialize_into().map_err(|e| e.to_string())
+}
+
+/// The first invalid `metadata` block in a file that did not parse as rule
+/// documents: every document is read again as plain YAML, and each mapping's
+/// `metadata` key is checked. A document that is not a mapping has none.
+///
+/// `None` when no block is invalid, and when the text is not YAML at all:
+/// the parser gives one error for the whole stream, so a syntax error in one
+/// document leaves the others unread and only the rule error is known.
+fn invalid_metadata_in_unparsed(yaml: &str) -> Option<String> {
+    use serde_value::Value;
+    ast_grep_config::from_multiple::<Value>(yaml)
+        .ok()?
+        .into_iter()
+        .filter_map(|document| match document {
+            Value::Map(mut keys) => keys.remove(&Value::String("metadata".into())),
+            _ => None,
+        })
+        .find_map(|block| block.deserialize_into::<Option<RuleMetadata>>().err())
+        .map(|e| e.to_string())
 }
 
 /// Maximum size for a single ast-grep YAML rule file. Files exceeding this
@@ -309,6 +362,9 @@ impl RuleAccumulator {
             }
             Err(RuleFileError::Metadata(e)) => {
                 return Err(refuse(&format!("its metadata block is invalid: {e}")));
+            }
+            Err(RuleFileError::Yaml(e)) => {
+                return Err(refuse(&format!("it is not valid YAML: {e}")));
             }
             Err(RuleFileError::Rule(e)) if is_user_root => {
                 return Err(refuse(&format!("the rule does not parse: {e}")));
@@ -599,7 +655,6 @@ fn lang_name(lang: &SupportLang) -> &'static str {
         SupportLang::Yaml => "yaml",
         SupportLang::Hcl => "hcl",
         SupportLang::Go => "go",
-        _ => "unknown",
     }
 }
 
@@ -1078,7 +1133,14 @@ rule:
         let project = tempfile::tempdir().unwrap();
         let rules_dir = project.path().join("rules").join("typescript");
         std::fs::create_dir_all(&rules_dir).unwrap();
-        std::fs::write(rules_dir.join("bad.yml"), "not: valid: yaml: rule:").unwrap();
+        // Valid YAML that is not an ast-grep rule (a semgrep rule file has
+        // this shape): skipped, so a repository's unrelated `rules/` folder
+        // does not stop its review.
+        std::fs::write(
+            rules_dir.join("bad.yml"),
+            "rules:\n  - id: semgrep-shaped\n    pattern: foo($X)\n",
+        )
+        .unwrap();
         let good_yaml = r#"id: good-rule
 language: TypeScript
 severity: warning
@@ -1106,6 +1168,42 @@ rule:
 
         let err = user_rules_error(project.path(), &home.path().join("rules"));
         assert!(err.contains("bad.yml"), "got: {err}");
+    }
+
+    /// A project rule file that is not valid YAML fails the load in every
+    /// root (#925). ast-grep 0.51's parser returns one error for the whole
+    /// file, so a duplicate key inside `metadata`, or invalid metadata beside
+    /// a syntax error in another document, could no longer be told apart
+    /// from "not a rule" and was skipped with a stderr line.
+    #[test]
+    fn load_rules_refuses_project_rule_file_that_is_not_yaml() {
+        for (file, yaml) in [
+            ("syntax.yml", "not: valid: yaml: rule:".to_string()),
+            (
+                "dup-meta.yml",
+                ts_rule(
+                    "dup-meta",
+                    "metadata:\n  precision: speculative\n  precision: high\n",
+                ),
+            ),
+            (
+                "meta-and-syntax.yml",
+                format!(
+                    "{}---\nid: b\nrule: {{ pattern: [unclosed\n",
+                    ts_rule("meta-a", "metadata:\n  precision: sometimes\n")
+                ),
+            ),
+        ] {
+            let project = tempfile::tempdir().unwrap();
+            let project_ts = project.path().join("rules").join("typescript");
+            std::fs::create_dir_all(&project_ts).unwrap();
+            std::fs::write(project_ts.join(file), yaml).unwrap();
+            let Err(e) = load_rules(project.path(), None) else {
+                panic!("{file}: a rule file that is not valid YAML must fail the load");
+            };
+            let msg = format!("{e:#}");
+            assert!(msg.contains(file), "must name the file: {msg}");
+        }
     }
 
     fn ts_rule(id: &str, metadata: &str) -> String {
@@ -1289,6 +1387,121 @@ rule:
                 "rule {id} keeps its own metadata"
             );
         }
+    }
+
+    /// A TypeScript rule document with `extra` appended, for the rule-file
+    /// edge tests below.
+    fn ts_rule_document(id: &str, extra: &str) -> String {
+        format!(
+            "id: {id}\nlanguage: TypeScript\nseverity: warning\nmessage: m\n\
+             rule:\n  pattern: eval($$$A)\n{extra}"
+        )
+    }
+
+    /// The rule-file error for `yaml`, which must be a [`RuleFileError::Rule`].
+    fn rule_error(yaml: &str) -> String {
+        match parse_rule_documents(yaml, &GlobalRules::default()) {
+            Err(RuleFileError::Rule(e)) => e,
+            Err(RuleFileError::Metadata(e)) => panic!("expected a rule error, got metadata: {e}"),
+            Err(RuleFileError::Yaml(e)) => panic!("expected a rule error, got not-YAML: {e}"),
+            Ok(rules) => panic!("expected a rule error, got {} rule(s)", rules.len()),
+        }
+    }
+
+    /// Part of #922: what ast-grep 0.51 rejects in a rule file that 0.45
+    /// loaded. These are upstream's rules, pinned so the next engine bump
+    /// cannot move them unseen. Each error names what is wrong.
+    #[test]
+    fn ast_grep_0_51_rejects_what_it_cannot_honour_in_a_rule_file() {
+        // A top-level key no field reads: 0.45 ignored it, so a misspelt
+        // `constraints` loaded as a rule with no constraints.
+        let e = rule_error(&ts_rule_document("r", "constrants:\n  A:\n    regex: x\n"));
+        assert!(e.contains("unknown field `constrants`"), "{e}");
+        // A language this build has no grammar for: 0.45 panicked on it.
+        let e = rule_error(&ts_rule_document("r", "").replace("TypeScript", "Java"));
+        assert!(e.contains("Java is not supported"), "{e}");
+        // A null where a string is required: 0.45 read `~` as the text "~".
+        let e = rule_error(&ts_rule_document("~", ""));
+        assert!(e.contains("cannot deserialize null into string"), "{e}");
+        // A YAML tag ast-grep does not know: 0.45 dropped the tag. The
+        // parser rejects it, so it is the not-YAML error, fatal in every
+        // root (#925).
+        match parse_rule_documents(
+            &ts_rule_document("r", "note: !secret x\n"),
+            &GlobalRules::default(),
+        ) {
+            Err(RuleFileError::Yaml(e)) => assert!(e.contains("unsupported tag `!secret`"), "{e}"),
+            other => panic!("expected the not-YAML error, got {:?}", other.err()),
+        }
+    }
+
+    /// Part of #922: what 0.51 reads that 0.45 refused. An empty document
+    /// (a trailing `---`, a comment between two separators) is skipped, as
+    /// the ast-grep CLI does, and a byte-order mark is not part of the text.
+    #[test]
+    fn empty_documents_and_a_byte_order_mark_do_not_cost_a_file_its_rules() {
+        let ids = |yaml: &str| -> Vec<String> {
+            match parse_rule_documents(yaml, &GlobalRules::default()) {
+                Ok(rules) => rules.into_iter().map(|(rule, _)| rule.id.clone()).collect(),
+                Err(e) => panic!("must load: {e:?}\n{yaml}"),
+            }
+        };
+        let (a, b) = (ts_rule_document("a", ""), ts_rule_document("b", ""));
+        assert_eq!(ids(&format!("{a}---\n")), ["a"]);
+        assert_eq!(
+            ids(&format!("{a}---\n# nothing here\n---\n{b}")),
+            ["a", "b"]
+        );
+        assert_eq!(ids(&format!("{}{a}", '\u{feff}')), ["a"]);
+    }
+
+    /// A rule file that holds no rule at all (empty, or only comments) is an
+    /// error, as it was before 0.51: `from_multiple` returns no documents for
+    /// it, and loading "zero rules" from a user's rule file without a word
+    /// would hide a file that was truncated or never filled in.
+    #[test]
+    fn a_rule_file_with_no_rule_in_it_is_an_error() {
+        for yaml in ["", "\n", "# to do\n", "---\n", "---\n# to do\n---\n"] {
+            let e = rule_error(yaml);
+            assert!(e.contains("no rule"), "{yaml:?}: {e}");
+        }
+    }
+
+    /// #820 holds across the engine bump: an invalid metadata value is a
+    /// metadata error (fatal in every root) even when another document of the
+    /// file is not a rule at all. `from_multiple` fails the whole stream on
+    /// that document, so the metadata is read in a second, untyped pass.
+    #[test]
+    fn invalid_metadata_is_a_metadata_error_even_beside_a_document_that_is_not_a_rule() {
+        let bad_metadata = ts_rule_document("r", "metadata:\n  precision: odd\n");
+        for yaml in [
+            format!("{bad_metadata}---\njust: text\n"),
+            format!("just: text\n---\n{bad_metadata}"),
+            // CodeRabbit on #925: a sibling that is not even a mapping.
+            format!("{bad_metadata}---\n42\n"),
+            format!("- a\n- b\n---\n{bad_metadata}"),
+        ] {
+            match parse_rule_documents(&yaml, &GlobalRules::default()) {
+                Err(RuleFileError::Metadata(e)) => assert!(e.contains("odd"), "{e}"),
+                other => panic!(
+                    "expected a metadata error, got {:?}",
+                    other.map(|v| v.len())
+                ),
+            }
+        }
+        // A block that is not a mapping is invalid metadata, not a bad rule.
+        let not_a_mapping = ts_rule_document("r", "metadata: text\n");
+        assert!(matches!(
+            parse_rule_documents(&not_a_mapping, &GlobalRules::default()),
+            Err(RuleFileError::Metadata(_))
+        ));
+        // With valid metadata the same file is a rule error, as before.
+        let fine = ts_rule_document("r", "metadata:\n  precision: high\n");
+        let e = rule_error(&format!("{fine}---\njust: text\n"));
+        assert!(e.contains("missing field `language`"), "{e}");
+        // So is one with an empty metadata block, which is the default.
+        let empty = ts_rule_document("r", "metadata:\n");
+        rule_error(&format!("{empty}---\n42\n"));
     }
 
     /// Codex on #779: with the same (language, id) twice in one file, the
