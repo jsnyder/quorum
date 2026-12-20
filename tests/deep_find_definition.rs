@@ -10,13 +10,21 @@
 //! request the mock answers `[]`.
 mod support;
 
-/// A project whose `src/a.rs` calls `checked_total`, defined in `src/b.rs`.
+/// A project whose `src/a.rs` calls `checked_total`, defined in `src/b.rs`
+/// and again in `aaa/old.rs`, which sorts first by path but is further from
+/// the reviewed file.
 fn project(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
     std::fs::write(
         dir.join("src/b.rs"),
         "pub fn checked_total(xs: &[u32]) -> u32 {\n    xs.iter().sum()\n}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.join("aaa")).unwrap();
+    std::fs::write(
+        dir.join("aaa/old.rs"),
+        "pub fn checked_total(xs: &[u32]) -> u32 {\n    0\n}\n",
     )
     .unwrap();
     let a = dir.join("src/a.rs");
@@ -78,6 +86,10 @@ fn with_the_setting_1_the_tool_is_offered_and_returns_the_definition() {
             && results.contains("   2 |     xs.iter().sum()\n   3 | }"),
         "{results}"
     );
+    // Nearest the reviewed file first: the run passes it to the tool.
+    let near = results.find("== src/b.rs").expect(&results);
+    let far = results.find("== aaa/old.rs").expect(&results);
+    assert!(near < far, "{results}");
 }
 
 /// Off is the default, and `0` and empty are off: the tool is not offered,
