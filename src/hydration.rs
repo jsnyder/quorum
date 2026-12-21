@@ -234,8 +234,7 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
     };
     let found = crate::symbol_index::find_definitions_of(&root, &names, &lookup, &keep);
 
-    // (distance, is_type, text, name)
-    let mut entries: Vec<(usize, bool, String, String)> = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     let mut crowded: Vec<String> = Vec::new();
     for (name, found) in names.iter().zip(found) {
         if found.total > CROSS_FILE_MAX_DEFINITIONS {
@@ -256,16 +255,27 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
             } else {
                 (false, format!("[{path}:{}] {}", d.start_line, d.signature))
             };
-            entries.push((distance, is_type, text, name.to_string()));
+            entries.push(Entry {
+                distance,
+                is_type,
+                text,
+                name: name.to_string(),
+            });
         }
     }
 
     // Nearest first; a stable sort keeps the changed region's order within
     // a distance.
-    entries.sort_by_key(|e| e.0);
+    entries.sort_by_key(|e| e.distance);
     let mut spent = 0;
     let mut over: Vec<String> = Vec::new();
-    for (_, is_type, text, name) in entries {
+    for Entry {
+        is_type,
+        text,
+        name,
+        ..
+    } in entries
+    {
         if spent + text.len() > cross.budget {
             if !over.contains(&name) {
                 over.push(name);
@@ -290,6 +300,16 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
             left_out.join(", ")
         ));
     }
+}
+
+/// One definition [`trace_across_files`] may add.
+struct Entry {
+    /// Steps through the tree from the reviewed file.
+    distance: usize,
+    /// For `type_definitions`, else `callee_signatures`.
+    is_type: bool,
+    text: String,
+    name: String,
 }
 
 /// How the changed region used a name it does not define (#927).

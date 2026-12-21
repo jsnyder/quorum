@@ -1127,7 +1127,19 @@ fn deep_hydration(
         return None;
     }
     let language = lang?;
-    let tree = parse_cache.get_or_parse(source, language).ok()?;
+    // A file in a supported language that does not parse gets no block,
+    // and the run says so rather than drop the setting quietly.
+    let tree = match parse_cache.get_or_parse(source, language) {
+        Ok(tree) => tree,
+        Err(e) => {
+            eprintln!(
+                "Note: {} did not parse ({}), so --deep gets no cross-file context for it.",
+                file_path.display(),
+                quorum::redact::for_log(&e.to_string(), 200)
+            );
+            return None;
+        }
+    };
     let ast = pipeline::AstContext {
         tree: &tree,
         language,

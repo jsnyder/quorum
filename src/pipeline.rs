@@ -450,7 +450,9 @@ pub fn cross_file_context(lookup: impl Fn(&str) -> Option<String>) -> Result<boo
 }
 
 /// Bytes of other files' definitions one file's context carries at most
-/// (#927). See the PR for the measurement behind the number.
+/// (#927). On five files of this repository with small diffs the block
+/// was 0 to 300 bytes; 4 KiB (about 1k tokens) leaves room for a few
+/// short type bodies and dozens of signatures while bounding an outlier.
 pub const CROSS_FILE_BUDGET: usize = 4 * 1024;
 
 /// Reasons Context7 enrichment may be skipped at the pipeline level.
