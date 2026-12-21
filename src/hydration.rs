@@ -190,8 +190,13 @@ fn is_function_kind(kind: &str) -> bool {
     matches!(kind, "function" | "method" | "constructor")
 }
 
+/// ast-grep's outline calls a Rust trait `interface` and a `type` alias
+/// `typeParameter` (quorum's third review of #932).
 fn is_type_kind(kind: &str) -> bool {
-    matches!(kind, "struct" | "enum" | "class" | "interface")
+    matches!(
+        kind,
+        "struct" | "enum" | "class" | "interface" | "typeParameter"
+    )
 }
 
 /// Resolve the names the changed region calls or uses as types, which the
@@ -2402,6 +2407,26 @@ fn unrelated() {
         assert!(
             last.contains("nothing_44 (not looked up: over 40 names)"),
             "{last}"
+        );
+    }
+
+    /// A trait and a `type` alias are types too (quorum's third review of #932).
+    #[test]
+    fn traits_and_type_aliases_are_traced() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/k.rs",
+            "pub trait Sink {\n    fn put(&self);\n}\npub type Ids = Vec<u32>;\n",
+        );
+        let a = write(dir.path(), "src/a.rs", "fn go(s: &dyn Sink, i: Ids) {}\n");
+        let ctx = traced(dir.path(), &a, &[(1, 1)], &|_| false, 4096);
+        assert_eq!(
+            ctx.type_definitions,
+            [
+                "[src/k.rs:1]\npub trait Sink {\n    fn put(&self);\n}",
+                "[src/k.rs:4]\npub type Ids = Vec<u32>;"
+            ]
         );
     }
 
