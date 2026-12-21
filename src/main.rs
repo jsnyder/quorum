@@ -1543,6 +1543,16 @@ impl RepoScopes {
         if !self.apply {
             return None;
         }
+        self.scope_skills(file)
+    }
+
+    /// The axes a scope gives `file`, whether or not the run applies
+    /// scopes: [`Self::skills_for`] when it does, and the cross-file context
+    /// trust boundary (#927) always.
+    fn scope_skills(
+        &self,
+        file: &std::path::Path,
+    ) -> Option<Vec<crate::skill_manifest::LoadedSkill>> {
         let (root, cfg) = self.config_for(file)?;
         let rel = review_config::relative_to_root(file, &root)?;
         let scope = cfg.scope_for(&rel)?;
@@ -1614,7 +1624,14 @@ impl RepoScopes {
     /// [`Self::asks_nothing`] with the "is it a test?" answer computed only
     /// when a test-only axis makes it matter.
     fn asks_nothing_when(&self, file: &std::path::Path, is_test: impl Fn() -> bool) -> bool {
-        self.skills_for(file).is_some_and(|skills| {
+        Self::asks_nothing_of(self.skills_for(file), is_test)
+    }
+
+    fn asks_nothing_of(
+        skills: Option<Vec<crate::skill_manifest::LoadedSkill>>,
+        is_test: impl Fn() -> bool,
+    ) -> bool {
+        skills.is_some_and(|skills| {
             skills
                 .iter()
                 .all(|s| s.manifest.test_files_only && !is_test())
@@ -1643,9 +1660,24 @@ impl RepoScopes {
     /// [`Self::tool_config_errors`]. So does a file that cannot be read to
     /// decide (not shown to be a test).
     fn keeps_from_tools(&self, file: &std::path::Path) -> bool {
-        if !self.apply {
-            return false;
-        }
+        self.apply && self.keeps_from_model(file, |f| self.skills_for(f))
+    }
+
+    /// Whether cross-file context (#927) must leave `file` out when
+    /// reviewing another file: the decision of [`Self::keeps_from_tools`],
+    /// taken in every mode. `--axes` and the legacy paths bypass scopes for
+    /// the files they review; they do not open a file the repository keeps
+    /// from the model to the prompts of other files.
+    fn keeps_from_context(&self, file: &std::path::Path) -> bool {
+        self.keeps_from_model(file, |f| self.scope_skills(f))
+    }
+
+    /// The body of [`Self::keeps_from_tools`], with the scope lookup given.
+    fn keeps_from_model(
+        &self,
+        file: &std::path::Path,
+        skills: impl Fn(&std::path::Path) -> Option<Vec<crate::skill_manifest::LoadedSkill>>,
+    ) -> bool {
         let Some(root) = review_config::find_config_root(file) else {
             return false;
         };
@@ -1672,7 +1704,7 @@ impl RepoScopes {
             return true;
         };
         let is_test = std::cell::OnceCell::new();
-        self.asks_nothing_when(file, || {
+        Self::asks_nothing_of(skills(file), || {
             *is_test.get_or_init(|| {
                 use quorum::skill_executor::ReviewFile;
                 ReviewFile::is_test_source(&name, "")
@@ -4207,9 +4239,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let scopes = repo_scopes.clone();
         move |file: &std::path::Path| scopes.keeps_from_tools(file)
     }));
-    // #927: the same exclusions keep a file from other files' context.
+    // #927: a file review.toml keeps from the model is kept from other
+    // files' context in every mode, whatever selected the axes.
     if cross_file_context {
-        pipeline_cfg.cross_file = Some(deep_exclusions.clone());
+        pipeline_cfg.cross_file = Some(std::sync::Arc::new(tools::ModelExclusions::new({
+            let scopes = repo_scopes.clone();
+            move |file: &std::path::Path| scopes.keeps_from_context(file)
+        })));
     }
     // #845: the framework versions each file's repository states, for
     // Context7. Not a scope: applied whatever selected the axes.
@@ -5251,7 +5287,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     if let Some(note) = deep_tools_withheld_note(&deep_exclusions) {
         eprintln!("{note}");
     }
-    let context_skipped = deep_exclusions.context_skipped();
+    let context_skipped = pipeline_cfg
+        .cross_file
+        .as_ref()
+        .map_or(0, |x| x.context_skipped());
     if context_skipped > 0 {
         eprintln!(
             "Note: .quorum/review.toml keeps some files from the model, so cross-file context did not search {context_skipped} file(s)."

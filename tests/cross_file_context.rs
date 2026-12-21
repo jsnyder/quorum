@@ -34,6 +34,14 @@ fn review(
     env: &[(&str, &str)],
     config: Option<&str>,
 ) -> (std::process::Output, Vec<serde_json::Value>) {
+    review_with(env, config, &[])
+}
+
+fn review_with(
+    env: &[(&str, &str)],
+    config: Option<&str>,
+    args: &[&str],
+) -> (std::process::Output, Vec<serde_json::Value>) {
     let tmp = tempfile::tempdir().unwrap();
     let file = project(tmp.path(), config);
     let home = tempfile::tempdir().unwrap();
@@ -42,6 +50,7 @@ fn review(
             cmd.env(k, v);
         }
         cmd.args(["review", "--json", "--skip-context7"])
+            .args(args)
             .arg(&file)
             .output()
             .unwrap()
@@ -103,6 +112,29 @@ fn any_other_value_is_exit_3_naming_the_variable_before_any_request() {
 fn a_file_review_toml_keeps_from_the_model_is_not_pulled_in() {
     let config = "[[scope]]\npaths = [\"src/b.rs\"]\naxes = []\n";
     let (out, sent) = review(&[("QUORUM_CROSS_FILE_CONTEXT", "1")], Some(config));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!sent.is_empty(), "{stderr}");
+    for body in bodies(&sent) {
+        assert!(!body.contains("src/b.rs"), "{body}");
+        assert!(!body.contains("xs.iter().sum()"), "{body}");
+    }
+    assert!(
+        stderr.contains("cross-file context did not search 1 file(s)"),
+        "{stderr}"
+    );
+}
+
+/// Review round 2 on #932: `--axes` bypasses the scopes for the files it
+/// reviews, but a file review.toml keeps from the model is still not
+/// pulled into another file's requests.
+#[test]
+fn a_kept_file_stays_out_when_axes_bypass_the_scopes() {
+    let config = "[[scope]]\npaths = [\"src/b.rs\"]\naxes = []\n";
+    let (out, sent) = review_with(
+        &[("QUORUM_CROSS_FILE_CONTEXT", "1")],
+        Some(config),
+        &["--axes", "correctness"],
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!sent.is_empty(), "{stderr}");
     for body in bodies(&sent) {

@@ -119,6 +119,15 @@ pub fn hydrate(
         );
     }
 
+    // #927: a call qualified by a type this file defines is this file's;
+    // a type parameter (`T`) is defined by its own signature.
+    ctx.unresolved_calls.retain(|form| {
+        form.rsplit_once("::")
+            .is_none_or(|(q, _)| !all_types.iter().any(|(t, _)| t == q))
+    });
+    let generic = type_parameter_names(&root, source);
+    ctx.unresolved_types.retain(|t| !generic.contains(t));
+
     // Caller blast radius: if changed lines contain a function definition,
     // find all callers of that function in the file
     for &(start, end) in changed_lines {
@@ -312,12 +321,49 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
             .map(|n| format!("{n} (not looked up: over {CROSS_FILE_MAX_NAMES} names)")),
     );
     if !left_out.is_empty() {
+        let more = left_out.len().saturating_sub(CROSS_FILE_MAX_LISTED);
+        left_out.truncate(CROSS_FILE_MAX_LISTED);
+        let tail = if more > 0 {
+            format!(", and {more} more")
+        } else {
+            String::new()
+        };
         ctx.callee_signatures.push(format!(
-            "Defined in other files, not shown: {}",
+            "Defined in other files, not shown: {}{tail}",
             left_out.join(", ")
         ));
     }
 }
+
+/// Names the file declares as type parameters (`T` in `fn f<T: Bound>`,
+/// `class C<T>`, `func F[T any]`), not the bounds beside them.
+fn type_parameter_names(
+    root: &tree_sitter::Node,
+    source: &str,
+) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for node in crate::parser::preorder(*root) {
+        if !matches!(node.kind(), "type_parameters" | "type_parameter_list") {
+            continue;
+        }
+        let mut cursor = node.walk();
+        for param in node.named_children(&mut cursor) {
+            let name = match param.kind() {
+                "type_identifier" | "identifier" => Some(param),
+                _ => param
+                    .child_by_field_name("left")
+                    .or_else(|| param.child_by_field_name("name")),
+            };
+            if let Some(n) = name {
+                names.insert(source[n.byte_range()].to_string());
+            }
+        }
+    }
+    names
+}
+
+/// Names listed in the closing line at most; the rest are counted.
+const CROSS_FILE_MAX_LISTED: usize = 12;
 
 /// One definition [`trace_across_files`] may add.
 struct Entry {
@@ -790,12 +836,19 @@ fn collect_calls_in_range(
                     }
                     _ => (func_text, call_name),
                 };
+                // A local function of the same name answers a plain call;
+                // `module::f()` or `Type::f()` may still be another file's
+                // (a qualifier the file defines is dropped in `hydrate`).
                 let local = all_funcs.iter().any(|(n, ..)| n == name);
-                if !seen.contains(name) && !local && is_identifier_like(name) {
-                    let form = call_form(callee, name);
-                    if !unresolved.contains(&form) {
-                        unresolved.push(form);
-                    }
+                let form = call_form(callee, name);
+                let qualified = form
+                    .rsplit_once("::")
+                    .is_some_and(|(q, _)| !matches!(q, "self" | "Self" | "super" | "crate"));
+                if is_identifier_like(name)
+                    && (qualified || (!seen.contains(name) && !local))
+                    && !unresolved.contains(&form)
+                {
+                    unresolved.push(form);
                 }
             }
         }
@@ -2350,6 +2403,64 @@ fn unrelated() {
             last.contains("nothing_44 (not looked up: over 40 names)"),
             "{last}"
         );
+    }
+
+    /// Review round 2 on #932: a local `parse` does not hide `diff::parse`,
+    /// a type parameter is not looked up, a qualifier this file defines is
+    /// this file's, and the closing line is capped.
+    #[test]
+    fn local_collisions_type_parameters_and_a_capped_closing_line() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/diff.rs",
+            "pub fn parse(t: &str) -> u32 {\n    1\n}\n",
+        );
+        write(dir.path(), "src/t.rs", "pub struct T {\n    x: u8,\n}\n");
+        write(
+            dir.path(),
+            "src/own.rs",
+            "pub struct Own;\nimpl Own {\n    pub fn make() -> u8 {\n        0\n    }\n}\n",
+        );
+        let crowd: String = (0..20).map(|i| format!("    crowded_{i}();\n")).collect();
+        for i in 0..20 {
+            for d in 0..4 {
+                write(
+                    dir.path(),
+                    &format!("m{d}/c{i}.rs"),
+                    &format!("pub fn crowded_{i}() {{}}\n"),
+                );
+            }
+        }
+        let a = write(
+            dir.path(),
+            "src/a.rs",
+            &format!(
+                "struct Own;\nimpl Own {{\n    fn make() -> Own {{\n        Own\n    }}\n}}\n\
+                 fn parse() {{}}\n\
+                 fn go<T: Clone>(x: T) -> T {{\n    parse();\n    let _ = diff::parse(\"\");\n    let _ = Own::make();\n{crowd}    x\n}}\n"
+            ),
+        );
+        let ctx = traced(dir.path(), &a, &[(8, 33)], &|_| false, 4096);
+        assert_eq!(
+            ctx.type_definitions,
+            ["struct Own;"],
+            "T is the signature's own"
+        );
+        assert!(
+            ctx.callee_signatures
+                .iter()
+                .any(|s| s == "[src/diff.rs:1] pub fn parse(t: &str) -> u32"),
+            "{:?}",
+            ctx.callee_signatures
+        );
+        assert!(
+            !ctx.callee_signatures.iter().any(|s| s.contains("own.rs")),
+            "{:?}",
+            ctx.callee_signatures
+        );
+        let last = ctx.callee_signatures.last().unwrap();
+        assert!(last.ends_with(", and 8 more"), "{last}");
     }
 
     /// The trust boundary (#891): a file the caller says to skip is never

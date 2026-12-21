@@ -103,7 +103,7 @@ QUORUM_DEEP_FIND_DEFINITION=1  # offer --deep the find_definition tool (#917; sr
                                # is off (the default; requests unchanged); anything else is exit 3 (read only with --deep).
 QUORUM_CROSS_FILE_CONTEXT=1    # cross-file context (#927): the changed region's calls and types the file does not define
                                # are looked up in other files of its project (same language, one walk per file; files
-                               # .quorum/review.toml keeps from the model are not read) and added to <hydration_context>
+                               # .quorum/review.toml keeps from the model are not read, in every mode) and added to <hydration_context>
                                # with [path:line], 4 KiB per file. Every review mode; --deep gets the block in its first
                                # user message. Unset, empty or 0 is off (the default; requests unchanged); anything else
                                # is exit 3. The daemon and MCP do not read it.
