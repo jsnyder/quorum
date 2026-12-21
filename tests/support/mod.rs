@@ -102,6 +102,8 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_DEEP_TOOL_CALLS",
     // #917: `1` adds find_definition to every deep request's tool list.
     "QUORUM_DEEP_FIND_DEFINITION",
+    // #927: `1` adds other files' definitions to every request.
+    "QUORUM_CROSS_FILE_CONTEXT",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.

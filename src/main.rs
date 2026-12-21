@@ -1113,6 +1113,45 @@ fn deep_tools(
         .with_reviewed_file(file_path)
 }
 
+/// The hydration context `--deep` is given (#927): the one the axes build,
+/// through the same [`pipeline::hydration_for`], when cross-file context is
+/// on. Off, `--deep` gets none, as before, so its requests are unchanged.
+fn deep_hydration(
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+) -> Option<quorum::hydration::HydrationContext> {
+    if pipeline_cfg.cross_file.is_none() || pipeline_cfg.mode.is_prose() {
+        return None;
+    }
+    let language = lang?;
+    // A file in a supported language that does not parse gets no block,
+    // and the run says so rather than drop the setting quietly.
+    let tree = match parse_cache.get_or_parse(source, language) {
+        Ok(tree) => tree,
+        Err(e) => {
+            eprintln!(
+                "Note: {} did not parse ({}), so --deep gets no cross-file context for it.",
+                file_path.display(),
+                quorum::redact::for_log(&e.to_string(), 200)
+            );
+            return None;
+        }
+    };
+    let ast = pipeline::AstContext {
+        tree: &tree,
+        language,
+    };
+    Some(pipeline::hydration_for(
+        file_path,
+        source,
+        &ast,
+        pipeline_cfg,
+    ))
+}
+
 /// The stderr note for what the deep tools withheld in a run (#891), or
 /// `None` when they withheld nothing. An exclusion is announced, not hidden.
 fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
@@ -1504,6 +1543,16 @@ impl RepoScopes {
         if !self.apply {
             return None;
         }
+        self.scope_skills(file)
+    }
+
+    /// The axes a scope gives `file`, whether or not the run applies
+    /// scopes: [`Self::skills_for`] when it does, and the cross-file context
+    /// trust boundary (#927) always.
+    fn scope_skills(
+        &self,
+        file: &std::path::Path,
+    ) -> Option<Vec<crate::skill_manifest::LoadedSkill>> {
         let (root, cfg) = self.config_for(file)?;
         let rel = review_config::relative_to_root(file, &root)?;
         let scope = cfg.scope_for(&rel)?;
@@ -1575,7 +1624,14 @@ impl RepoScopes {
     /// [`Self::asks_nothing`] with the "is it a test?" answer computed only
     /// when a test-only axis makes it matter.
     fn asks_nothing_when(&self, file: &std::path::Path, is_test: impl Fn() -> bool) -> bool {
-        self.skills_for(file).is_some_and(|skills| {
+        Self::asks_nothing_of(self.skills_for(file), is_test)
+    }
+
+    fn asks_nothing_of(
+        skills: Option<Vec<crate::skill_manifest::LoadedSkill>>,
+        is_test: impl Fn() -> bool,
+    ) -> bool {
+        skills.is_some_and(|skills| {
             skills
                 .iter()
                 .all(|s| s.manifest.test_files_only && !is_test())
@@ -1604,9 +1660,24 @@ impl RepoScopes {
     /// [`Self::tool_config_errors`]. So does a file that cannot be read to
     /// decide (not shown to be a test).
     fn keeps_from_tools(&self, file: &std::path::Path) -> bool {
-        if !self.apply {
-            return false;
-        }
+        self.apply && self.keeps_from_model(file, |f| self.skills_for(f))
+    }
+
+    /// Whether cross-file context (#927) must leave `file` out when
+    /// reviewing another file: the decision of [`Self::keeps_from_tools`],
+    /// taken in every mode. `--axes` and the legacy paths bypass scopes for
+    /// the files they review; they do not open a file the repository keeps
+    /// from the model to the prompts of other files.
+    fn keeps_from_context(&self, file: &std::path::Path) -> bool {
+        self.keeps_from_model(file, |f| self.scope_skills(f))
+    }
+
+    /// The body of [`Self::keeps_from_tools`], with the scope lookup given.
+    fn keeps_from_model(
+        &self,
+        file: &std::path::Path,
+        skills: impl Fn(&std::path::Path) -> Option<Vec<crate::skill_manifest::LoadedSkill>>,
+    ) -> bool {
         let Some(root) = review_config::find_config_root(file) else {
             return false;
         };
@@ -1633,7 +1704,7 @@ impl RepoScopes {
             return true;
         };
         let is_test = std::cell::OnceCell::new();
-        self.asks_nothing_when(file, || {
+        Self::asks_nothing_of(skills(file), || {
             *is_test.get_or_init(|| {
                 use quorum::skill_executor::ReviewFile;
                 ReviewFile::is_test_source(&name, "")
@@ -3846,6 +3917,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // Cross-file context (#927): QUORUM_CROSS_FILE_CONTEXT=1, every mode.
+    // Read once per run; a value other than 0 or 1 is exit 3.
+    let cross_file_context = match pipeline::cross_file_context(env_lossy) {
+        Ok(on) => on,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
     // How many tool calls `--deep` runs per file: --deep-tool-calls, else
     // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
     // is exit 3 before any file is reviewed.
@@ -4159,6 +4239,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let scopes = repo_scopes.clone();
         move |file: &std::path::Path| scopes.keeps_from_tools(file)
     }));
+    // #927: a file review.toml keeps from the model is kept from other
+    // files' context in every mode, whatever selected the axes.
+    if cross_file_context {
+        pipeline_cfg.cross_file = Some(std::sync::Arc::new(tools::ModelExclusions::new({
+            let scopes = repo_scopes.clone();
+            move |file: &std::path::Path| scopes.keeps_from_context(file)
+        })));
+    }
     // #845: the framework versions each file's repository states, for
     // Context7. Not a scope: applied whatever selected the axes.
     pipeline_cfg.framework_versions = Some({
@@ -4374,11 +4462,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let tool_reg = deep_tools(file_path, &deep_exclusions, deep_find_definition);
+                let hydration =
+                    deep_hydration(file_path, &source, lang, &parse_cache, &pipeline_cfg);
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
                     max_tool_calls: deep_tool_calls,
                     project_notes: repo_scopes.with_notes(file_path, None),
+                    hydration: hydration.as_ref().map(review::render_hydration_section),
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4412,7 +4503,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
                             findings,
                             &source,
-                            None,
+                            hydration.as_ref(),
                             &pipeline_cfg,
                             &file_display,
                         );
@@ -4812,11 +4903,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let tool_reg = deep_tools(&file_path, &deep_exclusions, deep_find_definition);
+                    let hydration =
+                        deep_hydration(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
                         max_tool_calls: deep_tool_calls,
                         project_notes: repo_scopes.with_notes(&file_path, None),
+                        hydration: hydration.as_ref().map(review::render_hydration_section),
                         ..agent::AgentConfig::default()
                     };
                     let model = deep_model(&pipeline_cfg.models);
@@ -4848,7 +4942,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 pipeline::finish_integrated_findings(
                                     findings,
                                     &source,
-                                    None,
+                                    hydration.as_ref(),
                                     &pipeline_cfg,
                                     &file_display,
                                 );
@@ -5192,6 +5286,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let review_duration = review_start.elapsed();
     if let Some(note) = deep_tools_withheld_note(&deep_exclusions) {
         eprintln!("{note}");
+    }
+    let context_skipped = pipeline_cfg
+        .cross_file
+        .as_ref()
+        .map_or(0, |x| x.context_skipped());
+    if context_skipped > 0 {
+        eprintln!(
+            "Note: .quorum/review.toml keeps some files from the model, so cross-file context did not search {context_skipped} file(s)."
+        );
     }
     // #891: a config the agent's tools met that startup validation did not
     // (no reviewed file is under it). Its files were kept from the model;

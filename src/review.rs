@@ -53,6 +53,49 @@ pub use crate::finding::LlmFinding;
 
 use crate::prompt_sanitize::{defang_sandbox_tags, pick_fence_for, sanitize_fence_lang};
 
+/// The `<hydration_context>` section of a prompt (called signatures, types,
+/// callers), or nothing when it has none of them. The axes, the
+/// single-prompt review and `--deep` (#927) all render it here.
+pub fn render_hydration_section(ctx: &crate::hydration::HydrationContext) -> String {
+    let mut prompt = String::new();
+    let any_section = !ctx.callee_signatures.is_empty()
+        || !ctx.type_definitions.is_empty()
+        || !ctx.callers.is_empty();
+    if any_section {
+        prompt.push_str("<hydration_context>\n");
+        if !ctx.callee_signatures.is_empty() {
+            prompt.push_str("Called function signatures:\n");
+            for sig in &ctx.callee_signatures {
+                prompt.push_str(&format!("- {}\n", defang_sandbox_tags(sig)));
+            }
+            prompt.push('\n');
+        }
+        if !ctx.type_definitions.is_empty() {
+            prompt.push_str("Type definitions used:\n");
+            for td in &ctx.type_definitions {
+                let safe_td = defang_sandbox_tags(td);
+                let fence = pick_fence_for(&safe_td);
+                prompt.push_str(&fence);
+                prompt.push('\n');
+                prompt.push_str(&safe_td);
+                prompt.push('\n');
+                prompt.push_str(&fence);
+                prompt.push('\n');
+            }
+            prompt.push('\n');
+        }
+        if !ctx.callers.is_empty() {
+            prompt.push_str("Functions that call into changed code:\n");
+            for c in &ctx.callers {
+                prompt.push_str(&format!("- {}\n", defang_sandbox_tags(c)));
+            }
+            prompt.push('\n');
+        }
+        prompt.push_str("</hydration_context>\n\n");
+    }
+    prompt
+}
+
 /// The context sections of a review prompt: framework docs, hydration
 /// (called signatures, types, callers), injected context and historical
 /// verdicts, each in its own sandbox tag. Shared by the legacy single-prompt
@@ -73,41 +116,7 @@ pub fn render_context_sections(req: &ReviewRequest) -> String {
     }
 
     if let Some(ctx) = &req.hydration_context {
-        let any_section = !ctx.callee_signatures.is_empty()
-            || !ctx.type_definitions.is_empty()
-            || !ctx.callers.is_empty();
-        if any_section {
-            prompt.push_str("<hydration_context>\n");
-            if !ctx.callee_signatures.is_empty() {
-                prompt.push_str("Called function signatures:\n");
-                for sig in &ctx.callee_signatures {
-                    prompt.push_str(&format!("- {}\n", defang_sandbox_tags(sig)));
-                }
-                prompt.push('\n');
-            }
-            if !ctx.type_definitions.is_empty() {
-                prompt.push_str("Type definitions used:\n");
-                for td in &ctx.type_definitions {
-                    let safe_td = defang_sandbox_tags(td);
-                    let fence = pick_fence_for(&safe_td);
-                    prompt.push_str(&fence);
-                    prompt.push('\n');
-                    prompt.push_str(&safe_td);
-                    prompt.push('\n');
-                    prompt.push_str(&fence);
-                    prompt.push('\n');
-                }
-                prompt.push('\n');
-            }
-            if !ctx.callers.is_empty() {
-                prompt.push_str("Functions that call into changed code:\n");
-                for c in &ctx.callers {
-                    prompt.push_str(&format!("- {}\n", defang_sandbox_tags(c)));
-                }
-                prompt.push('\n');
-            }
-            prompt.push_str("</hydration_context>\n\n");
-        }
+        prompt.push_str(&render_hydration_section(ctx));
     }
 
     if let Some(block) = &req.context_block {
@@ -607,6 +616,7 @@ mod tests {
             callers: vec!["handle_request".into()],
             import_targets: vec![],
             qualified_names: vec![],
+            ..Default::default()
         };
         let req = ReviewRequest {
             file_path: "test.rs".into(),
@@ -1663,6 +1673,7 @@ mod tests {
             callers: vec![],
             import_targets: vec![],
             qualified_names: vec![],
+            ..Default::default()
         };
         let req = ReviewRequest {
             file_path: "t.rs".into(),
