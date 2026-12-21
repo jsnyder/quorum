@@ -167,8 +167,8 @@ const CROSS_FILE_MAX_NAMES: usize = 40;
 
 /// Files whose definitions can answer each other's calls, by extension.
 fn language_family(path: &std::path::Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?;
-    Some(match ext {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
         "rs" => "rust",
         "py" | "pyi" => "python",
         "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => "javascript",
@@ -200,9 +200,14 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
     let reviewing = canonical(cross.reviewing);
     // Only files in the reviewed file's language: a Rust call is not
     // defined in a Python file, and other languages' files are not parsed.
-    let family = language_family(&reviewing);
+    // The path as given: canonicalizing can resolve a symlink to a file
+    // without the extension the review was routed by.
+    let family = language_family(cross.reviewing);
     let skip = |abs: &Path| {
-        language_family(abs) != family || canonical(abs) == reviewing || (cross.skip)(abs)
+        family.is_none()
+            || language_family(abs) != family
+            || canonical(abs) == reviewing
+            || (cross.skip)(abs)
     };
     let lookup = crate::symbol_index::Lookup {
         reviewing: Some(&reviewing),
@@ -211,19 +216,26 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
         skip: &skip,
     };
 
-    // Each name with the shapes it was used in.
+    // Each name with the shapes it was used in. Types first: there are
+    // fewer of them, and a long run of calls must not crowd them out.
     let mut wanted: Vec<(String, Vec<Use>)> = Vec::new();
+    let mut not_looked_up: Vec<String> = Vec::new();
     let uses = ctx
-        .unresolved_calls
+        .unresolved_types
         .iter()
-        .map(|c| parse_call_form(c))
-        .chain(ctx.unresolved_types.iter().map(|n| (n.clone(), Use::Type)));
+        .map(|n| (n.clone(), Use::Type))
+        .chain(ctx.unresolved_calls.iter().map(|c| parse_call_form(c)));
     for (name, used) in uses {
         if let Some(i) = wanted.iter().position(|(n, _)| *n == name) {
             wanted[i].1.push(used);
         } else if wanted.len() < CROSS_FILE_MAX_NAMES {
             wanted.push((name, vec![used]));
+        } else if !not_looked_up.contains(&name) {
+            not_looked_up.push(name);
         }
+    }
+    if wanted.is_empty() || family.is_none() {
+        return;
     }
     let names: Vec<&str> = wanted.iter().map(|(n, _)| n.as_str()).collect();
     let keep = |d: &crate::symbol_index::Definition| {
@@ -294,6 +306,11 @@ pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
         over.into_iter()
             .map(|n| format!("{n} (over the byte budget)")),
     );
+    left_out.extend(
+        not_looked_up
+            .into_iter()
+            .map(|n| format!("{n} (not looked up: over {CROSS_FILE_MAX_NAMES} names)")),
+    );
     if !left_out.is_empty() {
         ctx.callee_signatures.push(format!(
             "Defined in other files, not shown: {}",
@@ -330,11 +347,19 @@ impl Use {
     /// type, whose member it must be; a lower-case one or a receiver may be
     /// a module, whose file (or directory) bears its name.
     fn fits(&self, d: &crate::symbol_index::Definition) -> bool {
+        // The module a file is: its stem, or its directory's name for a
+        // `mod.rs`, `__init__.py` or `index.ts`.
         let in_module = |m: &str| {
-            !m.is_empty()
-                && d.path.iter().any(|c| {
-                    std::path::Path::new(c).file_stem().and_then(|s| s.to_str()) == Some(m)
-                })
+            let stem = d.path.file_stem().and_then(|s| s.to_str());
+            let module = match stem {
+                Some("mod" | "__init__" | "index") => d
+                    .path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str()),
+                other => other,
+            };
+            !m.is_empty() && module == Some(m)
         };
         let free_fn = d.parent.is_none() && is_function_kind(&d.kind);
         match self {
@@ -346,9 +371,15 @@ impl Use {
                 d.parent.as_deref() == Some(q.as_str()) && is_function_kind(&d.kind)
             }
             Use::Scoped(q) if matches!(q.as_str(), "crate" | "super" | "self") => free_fn,
-            Use::Scoped(q) => free_fn && in_module(q),
+            // `inner::check` is also `check` inside `mod inner`.
+            Use::Scoped(q) => {
+                (free_fn && in_module(q))
+                    || (d.parent.as_deref() == Some(q.as_str()) && is_function_kind(&d.kind))
+            }
+            // A Go method has no parent in the index, but is a `method`.
             Use::Method(r) => {
-                (d.parent.is_some() && is_function_kind(&d.kind)) || (free_fn && in_module(r))
+                (is_function_kind(&d.kind) && (d.parent.is_some() || d.kind == "method"))
+                    || (free_fn && in_module(r))
             }
         }
     }
@@ -746,8 +777,22 @@ fn collect_calls_in_range(
                         }
                     }
                 }
-                if !seen.contains(call_name) && is_identifier_like(call_name) {
-                    let form = call_form(func_text, call_name);
+                // `f::<T>()`: the name is the generic function's own
+                // (#927; the same-file match above is left as it was).
+                let (callee, name) = match func_node.kind() {
+                    "generic_function" => {
+                        let inner = func_node
+                            .child_by_field_name("function")
+                            .unwrap_or(func_node);
+                        let text = &source[inner.byte_range()];
+                        let last = text.rsplit('.').next().unwrap_or(text);
+                        (text, last.rsplit("::").next().unwrap_or(last).trim())
+                    }
+                    _ => (func_text, call_name),
+                };
+                let local = all_funcs.iter().any(|(n, ..)| n == name);
+                if !seen.contains(name) && !local && is_identifier_like(name) {
+                    let form = call_form(callee, name);
                     if !unresolved.contains(&form) {
                         unresolved.push(form);
                     }
@@ -2246,6 +2291,64 @@ fn unrelated() {
             ctx.callee_signatures.is_empty(),
             "{:?}",
             ctx.callee_signatures
+        );
+    }
+
+    /// Review round 1 on #932: a turbofish call, a function inside a named
+    /// module, and an upper-case extension are all traced; a `helpers`
+    /// directory's submodule is not the `helpers` module.
+    #[test]
+    fn turbofish_module_members_and_extension_case() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/sum.rs",
+            "pub fn checked_total(xs: &[u32]) -> u32 {\n    0\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/api.rs",
+            "pub mod inner {\n    pub fn check(x: u8) -> bool {\n        true\n    }\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/helpers/sub.rs",
+            "pub fn parse(t: &str) -> u8 {\n    0\n}\n",
+        );
+        let a = write(
+            dir.path(),
+            "src/A.RS",
+            "fn go() {\n    let _ = checked_total::<u32>(&[]);\n    let _ = api::inner::check(1);\n    let _ = helpers::parse(\"\");\n}\n",
+        );
+        let ctx = traced(dir.path(), &a, &[(1, 5)], &|_| false, 4096);
+        assert_eq!(
+            ctx.callee_signatures,
+            [
+                "[src/sum.rs:1] pub fn checked_total(xs: &[u32]) -> u32",
+                "[src/api.rs:2] pub fn check(x: u8) -> bool",
+            ]
+        );
+    }
+
+    /// Past the name cap, types are still looked up and the rest are named.
+    #[test]
+    fn many_calls_do_not_crowd_out_types_and_the_cut_is_named() {
+        let (dir, _) = project();
+        let calls: String = (0..45).map(|i| format!("    nothing_{i}();\n")).collect();
+        let a = write(
+            dir.path(),
+            "src/a3.rs",
+            &format!("fn go(s: &Store) {{\n{calls}}}\n"),
+        );
+        let ctx = traced(dir.path(), &a, &[(1, 47)], &|_| false, 4096);
+        assert_eq!(
+            ctx.type_definitions,
+            ["[src/b.rs:1]\npub struct Store {\n    pub items: Vec<u32>,\n}"]
+        );
+        let last = ctx.callee_signatures.last().expect("a closing line");
+        assert!(
+            last.contains("nothing_44 (not looked up: over 40 names)"),
+            "{last}"
         );
     }
 
