@@ -8,9 +8,14 @@
 //!   section;
 //! - `whole_diff_for_run(` and `run_section(` are each called once, in
 //!   `main.rs`, the first's result feeding the second;
-//! - a `whole_diff` field is only ever set to `None`, to the run's value
-//!   (`<x>.whole_diff.clone()` / `.as_deref()`), or, once, from
-//!   `run_section`'s result.
+//! - with the related diff (#928) `related_diff_for_run(` takes the place
+//!   of `whole_diff_for_run(`, and `wrap_related_diff(` is called only by
+//!   `RelatedDiff::section_for`;
+//! - a `whole_diff` field is only ever set to `None`, to a file's section
+//!   (`<x>.section_for(file)`) or an executor's copy of it
+//!   (`config.whole_diff.clone()`), or, once, from `run_section`'s result.
+//!   `PipelineConfig.whole_diff` itself is read only by `section_for`, so no
+//!   review mode can send the shared section where the related diff is on.
 //!
 //! Like `tests/diff_view_chokepoint_guard.rs`, it reads source text, so it
 //! cannot see a path that sends no section at all: that is pinned at the
@@ -102,6 +107,7 @@ fn the_whole_diff_is_built_and_set_in_one_place() {
     let mut pr_wraps = 0usize;
     let mut sections = 0usize;
     let mut whole_from_builder = 0usize;
+    let mut related = (0usize, 0usize);
     for file in &files {
         let full = std::fs::read_to_string(file).unwrap();
         let src = without_tests(&full);
@@ -120,6 +126,27 @@ fn the_whole_diff_is_built_and_set_in_one_place() {
                 stray.push(format!(
                     "{name}: wrap_whole_diff outside pipeline::whole_diff: {line}"
                 ));
+            }
+        }
+        for line in calls(src, "wrap_related_diff(") {
+            if name == "pipeline.rs" {
+                related.0 += 1;
+            } else {
+                stray.push(format!("{name}: {line}"));
+            }
+        }
+        for line in calls(src, "related_diff_for_run(") {
+            if name == "main.rs" {
+                related.1 += 1;
+            } else {
+                stray.push(format!("{name}: {line}"));
+            }
+        }
+        for owner in ["pipeline_cfg.whole_diff", "pipeline_config.whole_diff"] {
+            for line in calls(src, owner) {
+                if !line.contains(".whole_diff = ") {
+                    stray.push(format!("{name}: bypasses section_for: {line}"));
+                }
             }
         }
         for line in calls(src, "wrap_pr_description(") {
@@ -176,8 +203,8 @@ fn the_whole_diff_is_built_and_set_in_one_place() {
                 continue;
             };
             if rhs.starts_with("None")
-                || rhs.contains("whole_diff.clone()")
-                || rhs.contains("whole_diff.as_deref()")
+                || rhs.contains(".section_for(")
+                || rhs.contains("config.whole_diff.clone()")
             {
                 continue;
             }
@@ -199,6 +226,11 @@ fn the_whole_diff_is_built_and_set_in_one_place() {
         (wraps, for_run, whole_from_builder, set_from_builder),
         (1, 1, 1, 1),
         "one wrap_whole_diff call in pipeline::whole_diff, one whole_diff_for_run call in main.rs, its result kept as `whole`, and one assignment from run_section"
+    );
+    assert_eq!(
+        related,
+        (1, 1),
+        "one wrap_related_diff call in pipeline::RelatedDiff, and one related_diff_for_run call in main.rs"
     );
     assert_eq!(
         (pr_wraps, sections),

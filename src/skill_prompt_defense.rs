@@ -87,6 +87,57 @@ pub const WHOLE_DIFF_ALLOWANCE: usize = WHOLE_DIFF_NOTE.len() + WHOLE_DIFF_LIST_
 /// run (`pipeline::whole_diff`), so every call carries the same bytes. The
 /// body is defanged and fenced like the code.
 pub fn wrap_whole_diff(files: &str, not_shown: &[(String, String)]) -> String {
+    wrap_diff_section(WHOLE_DIFF_NOTE, files, not_shown, WHOLE_DIFF_LIST_CAP)
+}
+
+/// What the section is when it holds only the related part of the change
+/// (#928, `QUORUM_RELATED_DIFF=1`); followed by [`WHOLE_DIFF_NOTE`]'s own
+/// text from "It is reference only." on, so both say the same about use.
+const RELATED_DIFF_NOTE: &str = "Part of the change this review belongs to: the unified diff (- removed, + added) of the changed files that call, use a type from or import the file under review, or that it does (matched by name), and of a few others where there was room, each under a \"===== path =====\" line. The change's other files are listed at the end, with the lines they add and remove or the reason they are not shown.";
+
+/// The most bytes the related diff's list of files takes: about 400 files
+/// at 50 bytes each. Larger than [`WHOLE_DIFF_LIST_CAP`] because here the
+/// list is how most of the change is shown, not the exception.
+pub const RELATED_DIFF_LIST_CAP: usize = 20_000;
+
+/// The related diff (#928), in the whole diff's section: the same tag, so
+/// the prompts' untrusted-data rules and the defanging of sandbox tags
+/// cover it with no change to what a run without it sends.
+pub fn wrap_related_diff(files: &str, listed: &[(String, String)]) -> String {
+    let usage = WHOLE_DIFF_NOTE
+        .find("It is reference only.")
+        .map_or("", |i| &WHOLE_DIFF_NOTE[i..]);
+    wrap_diff_section(
+        &format!("{RELATED_DIFF_NOTE} {usage}"),
+        files,
+        listed,
+        RELATED_DIFF_LIST_CAP,
+    )
+}
+
+/// A list entry's path, cut at [`WHOLE_DIFF_LIST_PATH_CAP`] bytes.
+fn listed_path(path: &str) -> String {
+    if path.len() <= WHOLE_DIFF_LIST_PATH_CAP {
+        return path.to_owned();
+    }
+    let mut end = WHOLE_DIFF_LIST_PATH_CAP;
+    while !path.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &path[..end])
+}
+
+/// One line of the list of files not shown.
+pub fn listed_line(path: &str, why: &str) -> String {
+    format!("{}: {why}\n", listed_path(path))
+}
+
+fn wrap_diff_section(
+    note: &str,
+    files: &str,
+    not_shown: &[(String, String)],
+    list_cap: usize,
+) -> String {
     let mut inner = files.to_owned();
     if !inner.is_empty() && !inner.ends_with('\n') {
         inner.push('\n');
@@ -96,17 +147,8 @@ pub fn wrap_whole_diff(files: &str, not_shown: &[(String, String)]) -> String {
         let mut listed = 0usize;
         let mut used = 0usize;
         for (path, why) in not_shown {
-            let path = if path.len() > WHOLE_DIFF_LIST_PATH_CAP {
-                let mut end = WHOLE_DIFF_LIST_PATH_CAP;
-                while !path.is_char_boundary(end) {
-                    end -= 1;
-                }
-                format!("{}...", &path[..end])
-            } else {
-                path.clone()
-            };
-            let entry = format!("{path}: {why}\n");
-            if used + entry.len() > WHOLE_DIFF_LIST_CAP {
+            let entry = listed_line(path, why);
+            if used + entry.len() > list_cap {
                 break;
             }
             used += entry.len();
@@ -122,7 +164,7 @@ pub fn wrap_whole_diff(files: &str, not_shown: &[(String, String)]) -> String {
     }
     let safe = defang_sandbox_tags(&inner);
     let fence = pick_fence_for(&safe);
-    format!("<whole_diff>\n{WHOLE_DIFF_NOTE}\n{fence}\n{safe}{fence}\n</whole_diff>")
+    format!("<whole_diff>\n{note}\n{fence}\n{safe}{fence}\n</whole_diff>")
 }
 
 /// What the PR-description section is and how to use it (#815). Trusted

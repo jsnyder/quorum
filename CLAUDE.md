@@ -107,6 +107,13 @@ QUORUM_CROSS_FILE_CONTEXT=1    # cross-file context (#927): the changed region's
                                # with [path:line], 4 KiB per file. Every review mode; --deep gets the block in its first
                                # user message. Unset, empty or 0 is off (the default; requests unchanged); anything else
                                # is exit 3. The daemon and MCP do not read it.
+QUORUM_RELATED_DIFF=1          # related diff (#928): in place of the whole PR diff, each file's calls get the hunks of the
+                               # changed files related to it (one calls, uses a type from or imports the other; matched by
+                               # name, src/hydration.rs related_files), then the largest others within 4,000 bytes, and one
+                               # line (path, +added -removed, or the reason) for every other changed file. Every review
+                               # mode, through PipelineConfig::section_for. The section then differs per file, so files no
+                               # longer share it as a cached prefix. --no-whole-diff outranks it. Unset, empty or 0 is off
+                               # (the default; requests unchanged); anything else is exit 3. The daemon and MCP do not read it.
 
 # HTTP timeouts (#117, v0.18.0+)
 QUORUM_HTTP_TIMEOUT=300        # total request timeout, seconds (default 300)

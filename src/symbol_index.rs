@@ -134,7 +134,7 @@ pub fn outline_file(path: &Path, source: &str) -> Option<Vec<Definition>> {
 /// [`outline_file`], keeping only the definitions whose name `keep`
 /// accepts. A body is copied only for those (PR #929: a long one-line file
 /// copied the whole file once per symbol).
-fn outline_named(
+pub(crate) fn outline_named(
     path: &Path,
     source: &str,
     keep: impl Fn(&str) -> bool,
