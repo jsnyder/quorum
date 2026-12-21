@@ -101,6 +101,12 @@ QUORUM_DEEP_TOOL_CALLS=4       # tool calls --deep may make per file (as --deep-
                                # ends the investigation; calls past N are not run.
 QUORUM_DEEP_FIND_DEFINITION=1  # offer --deep the find_definition tool (#917; src/symbol_index.rs). Unset, empty or 0
                                # is off (the default; requests unchanged); anything else is exit 3 (read only with --deep).
+QUORUM_CROSS_FILE_CONTEXT=1    # cross-file context (#927): the changed region's calls and types the file does not define
+                               # are looked up in other files of its project (same language, one walk per file; files
+                               # .quorum/review.toml keeps from the model are not read) and added to <hydration_context>
+                               # with [path:line], 4 KiB per file. Every review mode; --deep gets the block in its first
+                               # user message. Unset, empty or 0 is off (the default; requests unchanged); anything else
+                               # is exit 3. The daemon and MCP do not read it.
 
 # HTTP timeouts (#117, v0.18.0+)
 QUORUM_HTTP_TIMEOUT=300        # total request timeout, seconds (default 300)

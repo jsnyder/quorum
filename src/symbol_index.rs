@@ -204,6 +204,22 @@ fn whole_lines(source: &str, range: std::ops::Range<usize>) -> &str {
 /// them; [`Found::total`] counts them all. Only files that contain `name`
 /// are parsed.
 pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
+    find_definitions_of(root, &[name], lookup, &|_| true)
+        .pop()
+        .expect("one Found per name")
+}
+
+/// [`find_definitions`] for several names in one walk of `root` (#927:
+/// cross-file context asks for dozens per file, and a walk per name read
+/// the whole tree each time). One [`Found`] per name, in order; each
+/// counts and returns only the definitions `keep` accepts. The file lists
+/// (`skipped`, `too_large`, ...) are the walk's, the same in each.
+pub fn find_definitions_of(
+    root: &Path,
+    names: &[&str],
+    lookup: &Lookup<'_>,
+    keep: &dyn Fn(&Definition) -> bool,
+) -> Vec<Found> {
     // Distances on whole paths, so a search narrowed to a subtree the
     // reviewed file is not in still ranks from it.
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -227,55 +243,76 @@ pub fn find_definitions(root: &Path, name: &str, lookup: &Lookup<'_>) -> Found {
                 .then(a.start_line.cmp(&b.start_line))
         });
     };
-    let mut found = Found::default();
-    let mut all = Vec::new();
+    let mut files = Found::default();
+    let mut all: Vec<Vec<Definition>> = vec![Vec::new(); names.len()];
     // Definitions ranked out while the walk ran (PR #929): only the best
     // `max_results` keep their bodies past each prune.
-    let mut dropped = 0;
+    let mut dropped = vec![0; names.len()];
     let mut unreadable_dirs = Vec::new();
     walk(root, root, &mut unreadable_dirs, &mut |abs, rel| {
         if (lookup.skip)(abs) {
-            found.skipped.push(rel.to_path_buf());
+            files.skipped.push(rel.to_path_buf());
             return;
         }
         let Ok(meta) = std::fs::metadata(abs) else {
-            found.unreadable.push(rel.to_path_buf());
+            files.unreadable.push(rel.to_path_buf());
             return;
         };
         if meta.len() > lookup.max_file_bytes {
-            found.too_large.push(rel.to_path_buf());
+            files.too_large.push(rel.to_path_buf());
             return;
         }
         let Ok(source) = std::fs::read_to_string(abs) else {
-            found.unreadable.push(rel.to_path_buf());
+            files.unreadable.push(rel.to_path_buf());
             return;
         };
-        if !source.contains(name) {
+        let present: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| source.contains(n))
+            .collect();
+        if present.is_empty() {
             return;
         }
-        match outline_named(rel, &source, |n| n == name) {
+        match outline_named(rel, &source, |n| present.contains(&n)) {
             Some(defs) => {
-                all.extend(defs);
-                if all.len() > 2 * lookup.max_results.max(1) {
-                    rank(&mut all);
-                    dropped += all.len() - lookup.max_results;
-                    all.truncate(lookup.max_results);
+                for def in defs.into_iter().filter(|d| keep(d)) {
+                    let Some(i) = names.iter().position(|n| *n == def.name) else {
+                        continue;
+                    };
+                    all[i].push(def);
+                    if all[i].len() > 2 * lookup.max_results.max(1) {
+                        rank(&mut all[i]);
+                        dropped[i] += all[i].len() - lookup.max_results;
+                        all[i].truncate(lookup.max_results);
+                    }
                 }
             }
-            None => found.without_outline.push(rel.to_path_buf()),
+            None => files.without_outline.push(rel.to_path_buf()),
         }
     });
-    found.unreadable.extend(unreadable_dirs);
-    rank(&mut all);
-    found.total = dropped + all.len();
-    all.truncate(lookup.max_results);
-    found.definitions = all;
-    found
+    files.unreadable.extend(unreadable_dirs);
+    all.into_iter()
+        .zip(dropped)
+        .map(|(mut defs, dropped)| {
+            rank(&mut defs);
+            let total = dropped + defs.len();
+            defs.truncate(lookup.max_results);
+            Found {
+                definitions: defs,
+                total,
+                without_outline: files.without_outline.clone(),
+                too_large: files.too_large.clone(),
+                skipped: files.skipped.clone(),
+                unreadable: files.unreadable.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Steps through the tree from file `a` to file `b`: up out of the
 /// directories they do not share, then down.
-fn tree_distance(a: &Path, b: &Path) -> usize {
+pub fn tree_distance(a: &Path, b: &Path) -> usize {
     let (a, b): (Vec<_>, Vec<_>) = (a.components().collect(), b.components().collect());
     let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     a.len() + b.len() - 2 * shared

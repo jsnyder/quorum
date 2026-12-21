@@ -1113,6 +1113,33 @@ fn deep_tools(
         .with_reviewed_file(file_path)
 }
 
+/// The hydration context `--deep` is given (#927): the one the axes build,
+/// through the same [`pipeline::hydration_for`], when cross-file context is
+/// on. Off, `--deep` gets none, as before, so its requests are unchanged.
+fn deep_hydration(
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+) -> Option<quorum::hydration::HydrationContext> {
+    if pipeline_cfg.cross_file.is_none() || pipeline_cfg.mode.is_prose() {
+        return None;
+    }
+    let language = lang?;
+    let tree = parse_cache.get_or_parse(source, language).ok()?;
+    let ast = pipeline::AstContext {
+        tree: &tree,
+        language,
+    };
+    Some(pipeline::hydration_for(
+        file_path,
+        source,
+        &ast,
+        pipeline_cfg,
+    ))
+}
+
 /// The stderr note for what the deep tools withheld in a run (#891), or
 /// `None` when they withheld nothing. An exclusion is announced, not hidden.
 fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
@@ -3846,6 +3873,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // Cross-file context (#927): QUORUM_CROSS_FILE_CONTEXT=1, every mode.
+    // Read once per run; a value other than 0 or 1 is exit 3.
+    let cross_file_context = match pipeline::cross_file_context(env_lossy) {
+        Ok(on) => on,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
     // How many tool calls `--deep` runs per file: --deep-tool-calls, else
     // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
     // is exit 3 before any file is reviewed.
@@ -4159,6 +4195,10 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let scopes = repo_scopes.clone();
         move |file: &std::path::Path| scopes.keeps_from_tools(file)
     }));
+    // #927: the same exclusions keep a file from other files' context.
+    if cross_file_context {
+        pipeline_cfg.cross_file = Some(deep_exclusions.clone());
+    }
     // #845: the framework versions each file's repository states, for
     // Context7. Not a scope: applied whatever selected the axes.
     pipeline_cfg.framework_versions = Some({
@@ -4374,11 +4414,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let tool_reg = deep_tools(file_path, &deep_exclusions, deep_find_definition);
+                let hydration =
+                    deep_hydration(file_path, &source, lang, &parse_cache, &pipeline_cfg);
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
                     max_tool_calls: deep_tool_calls,
                     project_notes: repo_scopes.with_notes(file_path, None),
+                    hydration: hydration.as_ref().map(review::render_hydration_section),
                     ..agent::AgentConfig::default()
                 };
                 let model = deep_model(&pipeline_cfg.models);
@@ -4412,7 +4455,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
                             findings,
                             &source,
-                            None,
+                            hydration.as_ref(),
                             &pipeline_cfg,
                             &file_display,
                         );
@@ -4812,11 +4855,14 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
                     let tool_reg = deep_tools(&file_path, &deep_exclusions, deep_find_definition);
+                    let hydration =
+                        deep_hydration(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
                         max_tool_calls: deep_tool_calls,
                         project_notes: repo_scopes.with_notes(&file_path, None),
+                        hydration: hydration.as_ref().map(review::render_hydration_section),
                         ..agent::AgentConfig::default()
                     };
                     let model = deep_model(&pipeline_cfg.models);
@@ -4848,7 +4894,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 pipeline::finish_integrated_findings(
                                     findings,
                                     &source,
-                                    None,
+                                    hydration.as_ref(),
                                     &pipeline_cfg,
                                     &file_display,
                                 );
@@ -5192,6 +5238,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let review_duration = review_start.elapsed();
     if let Some(note) = deep_tools_withheld_note(&deep_exclusions) {
         eprintln!("{note}");
+    }
+    let context_skipped = deep_exclusions.context_skipped();
+    if context_skipped > 0 {
+        eprintln!(
+            "Note: .quorum/review.toml keeps some files from the model, so cross-file context did not search {context_skipped} file(s)."
+        );
     }
     // #891: a config the agent's tools met that startup validation did not
     // (no reviewed file is under it). Its files were kept from the model;

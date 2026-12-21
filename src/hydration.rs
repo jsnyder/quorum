@@ -21,6 +21,14 @@ pub struct HydrationContext {
     /// `callee_signatures` / `import_targets` which carry the
     /// richer LLM-facing context.
     pub qualified_names: Vec<String>,
+    /// Calls in the changed region to names the file does not define:
+    /// what [`trace_across_files`] looks for elsewhere (#927). Written as
+    /// called, so a definition can be matched to the call's shape: `name`,
+    /// `Qualifier::name`, or `receiver.name` (`.name` when the receiver is
+    /// not a plain name).
+    pub unresolved_calls: Vec<String>,
+    /// Type names used in the changed region that the file does not define.
+    pub unresolved_types: Vec<String>,
 }
 
 /// Hydrate context for a set of changed line ranges within a single file.
@@ -76,6 +84,7 @@ pub fn hydrate(
             &mut ctx.callee_signatures,
             &mut ctx.qualified_names,
             &mut seen_callees,
+            &mut ctx.unresolved_calls,
         );
 
         collect_type_refs_in_range(
@@ -88,6 +97,7 @@ pub fn hydrate(
             &all_types,
             &mut ctx.type_definitions,
             &mut seen_types,
+            &mut ctx.unresolved_types,
         );
 
         // Walk identifier-like leaf nodes (NOT comments / string literals) in the
@@ -129,6 +139,236 @@ pub fn hydrate(
     }
 
     ctx
+}
+
+/// Where [`trace_across_files`] looks, and how much it adds (#927).
+pub struct CrossFile<'a> {
+    /// The project searched (the deep tools' root: `find_project_root`).
+    pub root: &'a std::path::Path,
+    /// The file under review: not searched, and nearest definitions first.
+    pub reviewing: &'a std::path::Path,
+    /// Asked about each file before it is read; `true` keeps it out. The
+    /// CLI passes the repository's `.quorum/review.toml` exclusions, so a
+    /// file kept from the model is not pulled in as another file's context.
+    pub skip: &'a dyn Fn(&std::path::Path) -> bool,
+    /// Bytes of definitions added at most, for the whole file.
+    pub budget: usize,
+}
+
+/// A name with more definitions than this elsewhere is listed, not
+/// expanded: past a few, which one is called is a guess.
+pub const CROSS_FILE_MAX_DEFINITIONS: usize = 3;
+/// A type longer than this many lines is given by its signature only.
+const CROSS_FILE_TYPE_LINES: usize = 20;
+/// Files larger than this are not read, as for `find_definition`.
+const CROSS_FILE_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Names looked up at most per file: each is one walk of the project.
+const CROSS_FILE_MAX_NAMES: usize = 40;
+
+/// Files whose definitions can answer each other's calls, by extension.
+fn language_family(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    Some(match ext {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "go" => "go",
+        _ => return None,
+    })
+}
+
+fn is_function_kind(kind: &str) -> bool {
+    matches!(kind, "function" | "method" | "constructor")
+}
+
+fn is_type_kind(kind: &str) -> bool {
+    matches!(kind, "struct" | "enum" | "class" | "interface")
+}
+
+/// Resolve the names the changed region calls or uses as types, which the
+/// file itself does not define ([`HydrationContext::unresolved_calls`],
+/// [`HydrationContext::unresolved_types`]), through the symbol index, and
+/// add them to the same lists the prompt already renders: a function's
+/// signature to `callee_signatures`, a type's body (its signature when
+/// long) to `type_definitions`, each marked `[path:line]`. Nearest the
+/// reviewed file first, within `cross.budget` bytes; what is left out is
+/// named in one closing line of `callee_signatures`.
+pub fn trace_across_files(ctx: &mut HydrationContext, cross: &CrossFile<'_>) {
+    use std::path::Path;
+    let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let root = canonical(cross.root);
+    let reviewing = canonical(cross.reviewing);
+    // Only files in the reviewed file's language: a Rust call is not
+    // defined in a Python file, and other languages' files are not parsed.
+    let family = language_family(&reviewing);
+    let skip = |abs: &Path| {
+        language_family(abs) != family || canonical(abs) == reviewing || (cross.skip)(abs)
+    };
+    let lookup = crate::symbol_index::Lookup {
+        reviewing: Some(&reviewing),
+        max_results: CROSS_FILE_MAX_DEFINITIONS + 1,
+        max_file_bytes: CROSS_FILE_MAX_FILE_BYTES,
+        skip: &skip,
+    };
+
+    // Each name with the shapes it was used in.
+    let mut wanted: Vec<(String, Vec<Use>)> = Vec::new();
+    let uses = ctx
+        .unresolved_calls
+        .iter()
+        .map(|c| parse_call_form(c))
+        .chain(ctx.unresolved_types.iter().map(|n| (n.clone(), Use::Type)));
+    for (name, used) in uses {
+        if let Some(i) = wanted.iter().position(|(n, _)| *n == name) {
+            wanted[i].1.push(used);
+        } else if wanted.len() < CROSS_FILE_MAX_NAMES {
+            wanted.push((name, vec![used]));
+        }
+    }
+    let names: Vec<&str> = wanted.iter().map(|(n, _)| n.as_str()).collect();
+    let keep = |d: &crate::symbol_index::Definition| {
+        wanted
+            .iter()
+            .find(|(n, _)| *n == d.name)
+            .is_some_and(|(_, used)| used.iter().any(|u| u.fits(d)))
+    };
+    let found = crate::symbol_index::find_definitions_of(&root, &names, &lookup, &keep);
+
+    // (distance, is_type, text, name)
+    let mut entries: Vec<(usize, bool, String, String)> = Vec::new();
+    let mut crowded: Vec<String> = Vec::new();
+    for (name, found) in names.iter().zip(found) {
+        if found.total > CROSS_FILE_MAX_DEFINITIONS {
+            crowded.push(format!("{name} ({} definitions)", found.total));
+            continue;
+        }
+        for d in &found.definitions {
+            let path = d.path.to_string_lossy().replace('\\', "/");
+            let distance = crate::symbol_index::tree_distance(&reviewing, &root.join(&d.path));
+            let (is_type, text) = if is_type_kind(&d.kind) {
+                let lines = d.end_line + 1 - d.start_line;
+                let shown = if lines <= CROSS_FILE_TYPE_LINES {
+                    d.body.as_str()
+                } else {
+                    d.signature.as_str()
+                };
+                (true, format!("[{path}:{}]\n{shown}", d.start_line))
+            } else {
+                (false, format!("[{path}:{}] {}", d.start_line, d.signature))
+            };
+            entries.push((distance, is_type, text, name.to_string()));
+        }
+    }
+
+    // Nearest first; a stable sort keeps the changed region's order within
+    // a distance.
+    entries.sort_by_key(|e| e.0);
+    let mut spent = 0;
+    let mut over: Vec<String> = Vec::new();
+    for (_, is_type, text, name) in entries {
+        if spent + text.len() > cross.budget {
+            if !over.contains(&name) {
+                over.push(name);
+            }
+            continue;
+        }
+        spent += text.len();
+        if is_type {
+            ctx.type_definitions.push(text);
+        } else {
+            ctx.callee_signatures.push(text);
+        }
+    }
+    let mut left_out = crowded;
+    left_out.extend(
+        over.into_iter()
+            .map(|n| format!("{n} (over the byte budget)")),
+    );
+    if !left_out.is_empty() {
+        ctx.callee_signatures.push(format!(
+            "Defined in other files, not shown: {}",
+            left_out.join(", ")
+        ));
+    }
+}
+
+/// How the changed region used a name it does not define (#927).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Use {
+    /// `name(...)`: a free function, or a type built by calling it.
+    Plain,
+    /// `Qualifier::name(...)`.
+    Scoped(String),
+    /// `receiver.name(...)`; empty when the receiver is not a plain name.
+    Method(String),
+    /// A name in type position.
+    Type,
+}
+
+impl Use {
+    /// Whether `d` can be what this use names. A capitalised qualifier is a
+    /// type, whose member it must be; a lower-case one or a receiver may be
+    /// a module, whose file (or directory) bears its name.
+    fn fits(&self, d: &crate::symbol_index::Definition) -> bool {
+        let in_module = |m: &str| {
+            !m.is_empty()
+                && d.path.iter().any(|c| {
+                    std::path::Path::new(c).file_stem().and_then(|s| s.to_str()) == Some(m)
+                })
+        };
+        let free_fn = d.parent.is_none() && is_function_kind(&d.kind);
+        match self {
+            Use::Type => is_type_kind(&d.kind),
+            Use::Plain => {
+                d.parent.is_none() && (is_function_kind(&d.kind) || is_type_kind(&d.kind))
+            }
+            Use::Scoped(q) if q.starts_with(|c: char| c.is_ascii_uppercase()) => {
+                d.parent.as_deref() == Some(q.as_str()) && is_function_kind(&d.kind)
+            }
+            Use::Scoped(q) if matches!(q.as_str(), "crate" | "super" | "self") => free_fn,
+            Use::Scoped(q) => free_fn && in_module(q),
+            Use::Method(r) => {
+                (d.parent.is_some() && is_function_kind(&d.kind)) || (free_fn && in_module(r))
+            }
+        }
+    }
+}
+
+/// A call as [`HydrationContext::unresolved_calls`] records it: `callee` is
+/// the call's function text, `name` its last segment.
+fn call_form(callee: &str, name: &str) -> String {
+    let last = |t: &str| {
+        let seg = t.rsplit(['.', ':']).next().unwrap_or("");
+        let seg = seg.split('<').next().unwrap_or("").trim();
+        if is_identifier_like(seg) {
+            seg.to_string()
+        } else {
+            String::new()
+        }
+    };
+    if let Some((receiver, _)) = callee.rsplit_once('.') {
+        format!("{}.{name}", last(receiver))
+    } else if let Some((qualifier, _)) = callee.rsplit_once("::") {
+        let q = last(qualifier.trim_end_matches(':'));
+        if q.is_empty() {
+            name.to_string()
+        } else {
+            format!("{q}::{name}")
+        }
+    } else {
+        name.to_string()
+    }
+}
+
+/// The name and use of a recorded call form.
+fn parse_call_form(form: &str) -> (String, Use) {
+    if let Some((q, name)) = form.rsplit_once("::") {
+        (name.to_string(), Use::Scoped(q.to_string()))
+    } else if let Some((r, name)) = form.rsplit_once('.') {
+        (name.to_string(), Use::Method(r.to_string()))
+    } else {
+        (form.to_string(), Use::Plain)
+    }
 }
 
 fn function_def_kinds(lang: Language) -> Vec<&'static str> {
@@ -446,6 +686,7 @@ fn collect_calls_in_range(
     out: &mut Vec<String>,
     qnames_out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
+    unresolved: &mut Vec<String>,
 ) {
     // Every node, regardless of whether its parent was in range: nested calls
     // f(g(h())) are each visited, and calls inside outer scopes that happen to
@@ -485,6 +726,12 @@ fn collect_calls_in_range(
                         }
                     }
                 }
+                if !seen.contains(call_name) && is_identifier_like(call_name) {
+                    let form = call_form(func_text, call_name);
+                    if !unresolved.contains(&form) {
+                        unresolved.push(form);
+                    }
+                }
             }
         }
     }
@@ -501,9 +748,20 @@ fn collect_type_refs_in_range(
     all_types: &[(String, String)],
     out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
+    unresolved: &mut Vec<String>,
 ) {
     for node in crate::parser::preorder(*root) {
         let node_line = node.start_position().row as u32 + 1;
+        // A type the file does not define (#927): `type_identifier` is the
+        // kind Rust, TypeScript and Go give a name in type position.
+        if node_line >= start_line && node_line <= end_line && node.kind() == "type_identifier" {
+            let text = &source[node.byte_range()];
+            if !all_types.iter().any(|(name, _)| name == text)
+                && !unresolved.iter().any(|n| n == text)
+            {
+                unresolved.push(text.to_string());
+            }
+        }
 
         // Look for type identifiers in the changed range
         if node_line >= start_line && node_line <= end_line && node.child_count() == 0 {
@@ -1771,6 +2029,233 @@ fn twice() { let _ = wrap(wrap(1)); }
         assert_eq!(
             function_spans(&parse(NESTED_RUST, Language::Rust).unwrap(), Language::Rust),
             vec![(7, 7), (8, 8), (10, 23), (25, 25), (27, 27), (28, 28)]
+        );
+    }
+}
+
+#[cfg(test)]
+mod cross_file_tests {
+    use super::*;
+    use crate::parser::{Language, parse};
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn write(root: &Path, rel: &str, text: &str) -> std::path::PathBuf {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// `src/a.rs` (the reviewed file) calls `checked_total` and uses
+    /// `Store`, both defined in `src/b.rs`; line 6 calls `far_away`.
+    const A: &str = "\
+fn report(s: &Store) -> u32 {
+    checked_total(&s.items)
+}
+
+fn unrelated() {
+    far_away();
+}
+";
+
+    fn project() -> (TempDir, std::path::PathBuf) {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/b.rs",
+            "pub struct Store {\n    pub items: Vec<u32>,\n}\n\npub fn checked_total(xs: &[u32]) -> u32 {\n    xs.iter().sum()\n}\n",
+        );
+        write(dir.path(), "src/c.rs", "pub fn far_away() {}\n");
+        let a = write(dir.path(), "src/a.rs", A);
+        (dir, a)
+    }
+
+    fn traced(
+        root: &Path,
+        reviewing: &Path,
+        ranges: &[(u32, u32)],
+        skip: &dyn Fn(&Path) -> bool,
+        budget: usize,
+    ) -> HydrationContext {
+        let source = std::fs::read_to_string(reviewing).unwrap();
+        let tree = parse(&source, Language::Rust).unwrap();
+        let mut ctx = hydrate(&tree, &source, Language::Rust, ranges);
+        trace_across_files(
+            &mut ctx,
+            &CrossFile {
+                root,
+                reviewing,
+                skip,
+                budget,
+            },
+        );
+        ctx
+    }
+
+    #[test]
+    fn a_call_and_a_type_defined_in_another_file_are_added_with_path_and_line() {
+        let (dir, a) = project();
+        let ctx = traced(dir.path(), &a, &[(1, 3)], &|_| false, 4096);
+        assert_eq!(
+            ctx.callee_signatures,
+            ["[src/b.rs:5] pub fn checked_total(xs: &[u32]) -> u32"]
+        );
+        assert_eq!(
+            ctx.type_definitions,
+            ["[src/b.rs:1]\npub struct Store {\n    pub items: Vec<u32>,\n}"]
+        );
+    }
+
+    #[test]
+    fn only_names_in_the_changed_region_are_traced() {
+        let (dir, a) = project();
+        let ctx = traced(dir.path(), &a, &[(5, 7)], &|_| false, 4096);
+        assert_eq!(ctx.callee_signatures, ["[src/c.rs:1] pub fn far_away()"]);
+        assert!(
+            ctx.type_definitions.is_empty(),
+            "{:?}",
+            ctx.type_definitions
+        );
+    }
+
+    #[test]
+    fn a_name_with_many_definitions_is_listed_not_expanded() {
+        let (dir, a) = project();
+        for i in 0..4 {
+            write(
+                dir.path(),
+                &format!("m{i}/x.rs"),
+                "pub fn far_away() -> u8 { 0 }\n",
+            );
+        }
+        let ctx = traced(dir.path(), &a, &[(5, 7)], &|_| false, 4096);
+        assert_eq!(
+            ctx.callee_signatures,
+            ["Defined in other files, not shown: far_away (5 definitions)"]
+        );
+    }
+
+    #[test]
+    fn the_budget_keeps_the_nearest_and_names_what_it_cut() {
+        let (dir, _) = project();
+        // Called first, but further from src/a2.rs than src/b.rs is.
+        write(
+            dir.path(),
+            "lib/deep/d.rs",
+            "pub fn helper_far(x: u32) -> u32 {\n    x\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/a2.rs",
+            "fn go() {\n    helper_far(1);\n    checked_total(&[]);\n}\n",
+        );
+        let reviewing = dir.path().join("src/a2.rs");
+        let ctx = traced(dir.path(), &reviewing, &[(1, 4)], &|_| false, 60);
+        assert_eq!(
+            ctx.callee_signatures,
+            [
+                "[src/b.rs:5] pub fn checked_total(xs: &[u32]) -> u32",
+                "Defined in other files, not shown: helper_far (over the byte budget)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_type_is_given_by_its_signature_only() {
+        let (dir, a) = project();
+        let fields: String = (0..40).map(|i| format!("    pub f{i}: u32,\n")).collect();
+        write(
+            dir.path(),
+            "src/b.rs",
+            &format!("pub struct Store {{\n{fields}}}\n"),
+        );
+        let ctx = traced(dir.path(), &a, &[(1, 3)], &|_| false, 4096);
+        assert_eq!(ctx.type_definitions, ["[src/b.rs:1]\npub struct Store"]);
+    }
+
+    /// A definition must fit how the name was called: a method call is not
+    /// a free function elsewhere, `Type::f` is `Type`'s member, `module::f`
+    /// lives in that module's file.
+    #[test]
+    fn a_definition_must_fit_the_shape_of_the_call() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/hunk.rs",
+            "pub struct Hunk;\nimpl Hunk {\n    pub fn open(n: u8) -> Self {\n        Hunk\n    }\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/store.rs",
+            "pub struct Store;\nimpl Store {\n    pub fn new() -> Self {\n        Store\n    }\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/helpers.rs",
+            "pub fn ok(x: u8) -> u8 {\n    x\n}\npub fn parse(t: &str) -> u8 {\n    0\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/diff.rs",
+            "pub fn parse(t: &str) -> u32 {\n    1\n}\n",
+        );
+        let a = write(
+            dir.path(),
+            "src/a.rs",
+            "fn go(r: Result<u8, ()>) {\n    let _ = File::open(\"x\");\n    let _ = r.ok();\n    let _ = Store::new();\n    let _ = diff::parse(\"\");\n}\n",
+        );
+        let ctx = traced(dir.path(), &a, &[(1, 6)], &|_| false, 4096);
+        assert_eq!(
+            ctx.callee_signatures,
+            [
+                "[src/store.rs:3] pub fn new() -> Self",
+                "[src/diff.rs:1] pub fn parse(t: &str) -> u32",
+            ]
+        );
+    }
+
+    /// A Rust file's calls are answered from Rust files only.
+    #[test]
+    fn only_files_in_the_reviewed_files_language_are_searched() {
+        let (dir, a) = project();
+        std::fs::remove_file(dir.path().join("src/c.rs")).unwrap();
+        write(dir.path(), "src/c.py", "def far_away():\n    pass\n");
+        let ctx = traced(dir.path(), &a, &[(5, 7)], &|_| false, 4096);
+        assert!(
+            ctx.callee_signatures.is_empty(),
+            "{:?}",
+            ctx.callee_signatures
+        );
+    }
+
+    /// The trust boundary (#891): a file the caller says to skip is never
+    /// read, so its code cannot reach the prompt of another file.
+    #[test]
+    fn a_skipped_file_contributes_nothing() {
+        let (dir, a) = project();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let skip = |p: &Path| {
+            asked.lock().unwrap().push(p.to_path_buf());
+            p.ends_with("src/b.rs")
+        };
+        let ctx = traced(dir.path(), &a, &[(1, 3)], &skip, 4096);
+        assert!(
+            ctx.callee_signatures.is_empty(),
+            "{:?}",
+            ctx.callee_signatures
+        );
+        assert!(
+            ctx.type_definitions.is_empty(),
+            "{:?}",
+            ctx.type_definitions
+        );
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.ends_with("src/b.rs"))
         );
     }
 }

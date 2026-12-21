@@ -41,6 +41,8 @@ pub struct ModelExclusions {
     refused_reads: std::sync::atomic::AtomicUsize,
     grep_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
     definition_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    /// Files cross-file context (#927) did not search.
+    context_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 impl ModelExclusions {
@@ -52,6 +54,7 @@ impl ModelExclusions {
             refused_reads: Default::default(),
             grep_skipped: Default::default(),
             definition_skipped: Default::default(),
+            context_skipped: Default::default(),
         }
     }
 
@@ -73,11 +76,44 @@ impl ModelExclusions {
             .insert(canonical);
     }
 
-    fn skip_in_definitions(&self, canonical: PathBuf) {
-        self.definition_skipped
+    /// Whether a symbol-index search leaves `abs` unread, recording it in
+    /// `into` when it does. Asked about the canonical path, as `read_file`
+    /// asks; one that does not resolve is not searched either. Shared by
+    /// `find_definition` and cross-file context (#927), so both keep the
+    /// same files out.
+    fn withholds_from_index(
+        &self,
+        abs: &Path,
+        into: &std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    ) -> bool {
+        let (canonical, withheld) = match abs.canonicalize() {
+            Ok(canonical) => {
+                let kept = (self.excluded)(&canonical);
+                (canonical, kept)
+            }
+            Err(_) => (abs.to_path_buf(), true),
+        };
+        if withheld {
+            into.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(canonical);
+        }
+        withheld
+    }
+
+    /// Whether cross-file context (#927) must leave `abs` unread: a file
+    /// the repository keeps from the model is not pulled in as context for
+    /// another file.
+    pub fn keeps_from_context(&self, abs: &Path) -> bool {
+        self.withholds_from_index(abs, &self.context_skipped)
+    }
+
+    /// Distinct files cross-file context has left unsearched so far.
+    pub fn context_skipped(&self) -> usize {
+        self.context_skipped
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(canonical);
+            .len()
     }
 
     /// Distinct files `find_definition` has left unsearched so far.
@@ -783,23 +819,9 @@ impl ToolRegistry {
         };
         let base = base.strip_prefix(&canon_root).unwrap_or(Path::new(""));
         let skip = |abs: &Path| {
-            let Some(exclusions) = self.exclusions.as_deref() else {
-                return false;
-            };
-            // Asked about the canonical path, as `read_file` asks; one that
-            // does not resolve is not searched either.
-            let canonical = match abs.canonicalize() {
-                Ok(canonical) => canonical,
-                Err(_) => {
-                    exclusions.skip_in_definitions(abs.to_path_buf());
-                    return true;
-                }
-            };
-            if (exclusions.excluded)(&canonical) {
-                exclusions.skip_in_definitions(canonical);
-                return true;
-            }
-            false
+            self.exclusions
+                .as_deref()
+                .is_some_and(|x| x.withholds_from_index(abs, &x.definition_skipped))
         };
         let found = crate::symbol_index::find_definitions(
             &search,
