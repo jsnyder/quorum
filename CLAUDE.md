@@ -99,6 +99,8 @@ QUORUM_DEEP_TOOL_CALLS=4       # tool calls --deep may make per file (as --deep-
                                # default 10. Unset or empty is the default; with --deep anything else (0, 51, "ten")
                                # is exit 3 (not read without --deep). After call N the next request is the turn that
                                # ends the investigation; calls past N are not run.
+QUORUM_DEEP_FIND_DEFINITION=1  # offer --deep the find_definition tool (#917; src/symbol_index.rs). Unset, empty or 0
+                               # is off (the default; requests unchanged); anything else is exit 3 (read only with --deep).
 
 # HTTP timeouts (#117, v0.18.0+)
 QUORUM_HTTP_TIMEOUT=300        # total request timeout, seconds (default 300)

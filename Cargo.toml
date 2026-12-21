@@ -86,6 +86,8 @@ tree-sitter-language = "0.1"
 # ast-grep (compiled-in rule engine)
 ast-grep-core = "=0.51.4"
 ast-grep-config = "=0.51.4"
+# Symbol outlines for the deep agent's find_definition (#917).
+ast-grep-outline = "=0.51.4"
 ast-grep-language = { version = "=0.51.4", default-features = false, features = [
     "tree-sitter-bash",
     "tree-sitter-go",

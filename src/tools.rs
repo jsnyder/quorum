@@ -40,6 +40,7 @@ pub struct ModelExclusions {
     excluded: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     refused_reads: std::sync::atomic::AtomicUsize,
     grep_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
+    definition_skipped: std::sync::Mutex<std::collections::BTreeSet<PathBuf>>,
 }
 
 impl ModelExclusions {
@@ -50,6 +51,7 @@ impl ModelExclusions {
             excluded: Box::new(excluded),
             refused_reads: Default::default(),
             grep_skipped: Default::default(),
+            definition_skipped: Default::default(),
         }
     }
 
@@ -69,6 +71,21 @@ impl ModelExclusions {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(canonical);
+    }
+
+    fn skip_in_definitions(&self, canonical: PathBuf) {
+        self.definition_skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical);
+    }
+
+    /// Distinct files `find_definition` has left unsearched so far.
+    pub fn definition_skipped(&self) -> usize {
+        self.definition_skipped
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Distinct files `grep` has left unsearched so far.
@@ -120,7 +137,22 @@ pub struct ToolRegistry {
     root: PathBuf,
     read_scan_limit: u64,
     exclusions: Option<std::sync::Arc<ModelExclusions>>,
+    /// Offer `find_definition` (#917, `QUORUM_DEEP_FIND_DEFINITION=1`).
+    find_definition: bool,
+    /// The file under review: `find_definition` ranks by distance from it.
+    reviewing: Option<PathBuf>,
 }
+
+/// `find_definition` shows this many definitions' bodies; the rest it lists.
+const DEF_BODIES: usize = 2;
+/// Lines of one body it shows; a longer one ends with where to read on.
+const DEF_BODY_LINES: usize = 90;
+/// Definitions it returns at most; past it the output says how many it cut.
+const DEF_MAX_RESULTS: usize = 20;
+/// Files larger than this are not parsed, and the output says how many.
+const DEF_MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Files with no outline that contain the name, named at most.
+const DEF_UNOUTLINED_SHOWN: usize = 5;
 
 /// `grep`'s `path_glob` (#903). With no `/` it is matched against the file
 /// name, in any directory, which is what `*.ts` always did. With one it is
@@ -185,7 +217,22 @@ impl ToolRegistry {
             root: root.to_path_buf(),
             read_scan_limit: READ_SCAN_LIMIT,
             exclusions: None,
+            find_definition: false,
+            reviewing: None,
         }
+    }
+
+    /// Offer `find_definition` when `on` (#917). Off, the tools and every
+    /// request are what they were without it.
+    pub fn with_find_definition(mut self, on: bool) -> Self {
+        self.find_definition = on;
+        self
+    }
+
+    /// The file under review, which `find_definition` ranks from.
+    pub fn with_reviewed_file(mut self, file: &Path) -> Self {
+        self.reviewing = Some(file.to_path_buf());
+        self
     }
 
     /// Keep the files `exclusions` names out of `read_file` and `grep`.
@@ -208,7 +255,7 @@ impl ToolRegistry {
     }
 
     pub fn tool_definitions(&self) -> Vec<ToolDefinition> {
-        vec![
+        let mut defs = vec![
             ToolDefinition {
                 name: "read_file".into(),
                 description:
@@ -249,7 +296,22 @@ impl ToolRegistry {
                     }
                 }),
             },
-        ]
+        ];
+        if self.find_definition {
+            defs.push(ToolDefinition {
+                name: "find_definition".into(),
+                description: "Find where a function, method, type, field or constant is defined, by its name, and return its source with line numbers: the two definitions nearest the file under review in full (up to 90 lines each), any others by path and line. Useful when the code under review calls or uses something defined in another file. It reads Rust, TypeScript, TSX, JavaScript, Python and Go by syntax and matches the name only, without resolving imports, so a common name can have several definitions; imports and re-exports are not definitions. Where it finds none it returns the literal matches for the name instead, and says so.".into(),
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "The identifier, case-sensitive, e.g. 'parseRule'. A qualified name ('Store.total', 'Store::total') is read as its last part." },
+                        "path": { "type": "string", "description": "A directory or file to search, relative to the tool root (optional; default: everywhere under the tool root)" }
+                    },
+                    "required": ["name"]
+                }),
+            });
+        }
+        defs
     }
 
     pub fn execute(
@@ -262,6 +324,9 @@ impl ToolRegistry {
             "read_file" => self.exec_read_file(args, max_output_bytes)?,
             "grep" => self.exec_grep(args, max_output_bytes)?,
             "list_files" => self.exec_list_files(args, max_output_bytes)?,
+            "find_definition" if self.find_definition => {
+                self.exec_find_definition(args, max_output_bytes)?
+            }
             _ => anyhow::bail!("Unknown tool: {}", tool_name),
         };
         // Safety net: truncate in case a tool overshoots its internal budget.
@@ -548,6 +613,17 @@ impl ToolRegistry {
         args: &serde_json::Value,
         max_output_bytes: usize,
     ) -> anyhow::Result<String> {
+        self.grep_noting_kept(args, max_output_bytes, true)
+    }
+
+    /// `grep`; `note_kept` false leaves out its kept-from-model note, for a
+    /// caller that gives its own count (`find_definition`'s fallback).
+    fn grep_noting_kept(
+        &self,
+        args: &serde_json::Value,
+        max_output_bytes: usize,
+        note_kept: bool,
+    ) -> anyhow::Result<String> {
         let pattern = args["pattern"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("pattern required"))?;
@@ -592,7 +668,7 @@ impl ToolRegistry {
         // The model should know the search was partial, so a note's room
         // is taken from the matches. Only a budget too small for a note
         // drops it (it is never cut).
-        let notes = grep_notes(kept, cut_at_cap.then_some(max));
+        let notes = grep_notes(if note_kept { kept } else { 0 }, cut_at_cap.then_some(max));
         Ok(with_notes(&found, &notes, max_output_bytes))
     }
 
@@ -672,6 +748,196 @@ impl ToolRegistry {
             }
         }
         Ok(())
+    }
+
+    fn exec_find_definition(
+        &self,
+        args: &serde_json::Value,
+        max_output_bytes: usize,
+    ) -> anyhow::Result<String> {
+        let raw = args["name"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("name required"))?;
+        let name = bare_name(raw);
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            anyhow::bail!("'{raw}' is not an identifier: pass one name, e.g. 'parseRule'");
+        }
+        let canon_root = self
+            .root
+            .canonicalize()
+            .map_err(|e| anyhow::anyhow!("Cannot resolve root: {e}"))?;
+        let path_arg = args["path"].as_str().filter(|p| !p.is_empty());
+        let search = match path_arg {
+            Some(p) => self.resolve_path(p)?,
+            None => canon_root.clone(),
+        };
+        // Results are shown from the tool root, as the other tools show them.
+        let base = if search.is_file() {
+            search.parent().unwrap_or(&search)
+        } else {
+            &search
+        };
+        let base = base.strip_prefix(&canon_root).unwrap_or(Path::new(""));
+        let skip = |abs: &Path| {
+            let Some(exclusions) = self.exclusions.as_deref() else {
+                return false;
+            };
+            // Asked about the canonical path, as `read_file` asks; one that
+            // does not resolve is not searched either.
+            let canonical = match abs.canonicalize() {
+                Ok(canonical) => canonical,
+                Err(_) => {
+                    exclusions.skip_in_definitions(abs.to_path_buf());
+                    return true;
+                }
+            };
+            if (exclusions.excluded)(&canonical) {
+                exclusions.skip_in_definitions(canonical);
+                return true;
+            }
+            false
+        };
+        let found = crate::symbol_index::find_definitions(
+            &search,
+            name,
+            &crate::symbol_index::Lookup {
+                reviewing: self.reviewing.as_deref(),
+                max_results: DEF_MAX_RESULTS,
+                max_file_bytes: DEF_MAX_FILE_BYTES,
+                skip: &skip,
+            },
+        );
+        let shown = |p: &Path| slashed(&base.join(p));
+
+        let mut notes = Vec::new();
+        if found.total > found.definitions.len() {
+            notes.push(format!(
+                "\n[cut at {} of {} definitions; pass path to narrow the search]",
+                found.definitions.len(),
+                found.total
+            ));
+        }
+        // Given here also for the literal fallback, whose grep may stop
+        // before it reaches these files (its own note is left out).
+        if !found.skipped.is_empty() {
+            notes.push(format!(
+                "\n[{} file(s) {KEPT_FROM_MODEL} were not searched]",
+                found.skipped.len()
+            ));
+        }
+        if !found.unreadable.is_empty() {
+            let named: Vec<String> = found
+                .unreadable
+                .iter()
+                .take(DEF_UNOUTLINED_SHOWN)
+                .map(|p| shown(p))
+                .collect();
+            let more = found.unreadable.len() - named.len();
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            notes.push(format!(
+                "\n[{} file(s) or directories could not be read: {}{more}]",
+                found.unreadable.len(),
+                named.join(", ")
+            ));
+        }
+        if !found.too_large.is_empty() {
+            notes.push(format!(
+                "\n[{} file(s) over {DEF_MAX_FILE_BYTES} bytes were not searched]",
+                found.too_large.len()
+            ));
+        }
+
+        if found.definitions.is_empty() {
+            let under = path_arg
+                .map(|p| format!(" under '{p}'"))
+                .unwrap_or_default();
+            let head = format!(
+                "No definition of '{name}' found by syntax in Rust, TypeScript, TSX, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), not definitions:\n"
+            );
+            let mut grep_args = serde_json::json!({ "pattern": name });
+            // The fallback searches what `path` named (PR #929): nothing
+            // narrower for the root, the one file for a file. The glob is
+            // matched from a name of the root, so a top-level file is not
+            // matched by name in every directory.
+            let rel = search.strip_prefix(&canon_root).unwrap_or(Path::new(""));
+            if !rel.as_os_str().is_empty() {
+                let mut glob = format!(
+                    "{}/{}",
+                    glob::Pattern::escape(&slashed(&canon_root)),
+                    glob::Pattern::escape(&slashed(rel))
+                );
+                if search.is_dir() {
+                    glob.push_str("/**");
+                }
+                grep_args["path_glob"] = serde_json::json!(glob);
+            }
+            let room = max_output_bytes.saturating_sub(head.len());
+            // A failed walk does not lose the notice and notes (PR #929).
+            let grep = self
+                .grep_noting_kept(&grep_args, room, false)
+                .unwrap_or_else(|e| format!("[the literal search stopped: {e}]"));
+            return Ok(with_notes(&(head + &grep), &notes, max_output_bytes));
+        }
+
+        if !found.without_outline.is_empty() {
+            let named: Vec<String> = found
+                .without_outline
+                .iter()
+                .take(DEF_UNOUTLINED_SHOWN)
+                .map(|p| shown(p))
+                .collect();
+            let more = found.without_outline.len().saturating_sub(named.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            notes.push(format!(
+                "\n['{name}' also appears in file(s) this tool cannot read by syntax: {}{more}; grep shows the lines]",
+                named.join(", ")
+            ));
+        }
+
+        let mut text = format!(
+            "{} definition(s) of '{name}', by name (imports are not resolved), nearest to the file under review first:\n",
+            found.total
+        );
+        for (i, d) in found.definitions.iter().enumerate() {
+            let path = shown(&d.path);
+            let kind = match &d.parent {
+                Some(parent) => format!("{} of {parent}", d.kind),
+                None => d.kind.clone(),
+            };
+            let (first, last) = (d.start_line, d.end_line);
+            if i >= DEF_BODIES {
+                let signature = d.signature.lines().next().unwrap_or_default().trim();
+                text.push_str(&format!(
+                    "\nalso: {path}:{first}-{last} [{kind}] {signature}"
+                ));
+                continue;
+            }
+            text.push_str(&format!("\n== {path}:{first}-{last} [{kind}]\n"));
+            for (k, line) in d.body.lines().take(DEF_BODY_LINES).enumerate() {
+                text.push_str(&format!("{:>4} | {line}\n", first + k));
+            }
+            let lines = last + 1 - first;
+            if lines > DEF_BODY_LINES {
+                text.push_str(&format!(
+                    "[{} more lines: read_file {path} from line {}]\n",
+                    lines - DEF_BODY_LINES,
+                    first + DEF_BODY_LINES
+                ));
+            }
+        }
+        Ok(with_notes(text.trim_end(), &notes, max_output_bytes))
     }
 
     fn exec_list_files(
@@ -830,6 +1096,13 @@ fn with_notes(body: &str, notes: &[String], max: usize) -> String {
         tail.push_str(note);
     }
     truncate(body, max - tail.len()) + &tail
+}
+
+/// The identifier in `raw`: trimmed, without a trailing `()`, and the last
+/// part of a qualified name (`Store.total`, `Store::total`).
+fn bare_name(raw: &str) -> &str {
+    let name = raw.trim().trim_end_matches("()");
+    name.rsplit(['.', ':']).next().unwrap_or(name).trim()
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -2242,5 +2515,281 @@ mod tests {
         assert!(cut.ends_with("\n[stopped at the max_results cap of 1: there are more matches. Narrow the pattern or path_glob, or raise max_results]"), "{cut}");
         assert!(!cut.contains("hit 2"), "{cut}");
         assert!(!cut.contains("kept.txt"), "{cut}");
+    }
+
+    // -- #917: find_definition, behind QUORUM_DEEP_FIND_DEFINITION --
+
+    fn def_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, text: &str| {
+            let p = dir.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let body = |n: usize| {
+            let mut s = "pub fn settle(x: u32) -> u32 {\n".to_string();
+            for i in 0..n {
+                s.push_str(&format!("    let _l{i} = x;\n"));
+            }
+            s + "    x\n}\n"
+        };
+        write("src/review/page.rs", "fn page() { settle(1); }\n");
+        write("src/review/settle.rs", &body(1));
+        write("src/other/settle.rs", &body(200));
+        write("lib/settle.rs", &body(1));
+        write("scripts/settle.sh", "settle() {\n  echo hi\n}\n");
+        dir
+    }
+
+    fn def_registry(dir: &TempDir) -> ToolRegistry {
+        ToolRegistry::new(dir.path())
+            .with_find_definition(true)
+            .with_reviewed_file(&dir.path().join("src/review/page.rs"))
+    }
+
+    fn find(reg: &ToolRegistry, args: serde_json::Value, max: usize) -> String {
+        reg.execute("find_definition", &args, max).unwrap()
+    }
+
+    #[test]
+    fn find_definition_is_offered_only_when_enabled() {
+        let dir = TempDir::new().unwrap();
+        let names = |reg: &ToolRegistry| -> Vec<String> {
+            reg.tool_definitions().into_iter().map(|t| t.name).collect()
+        };
+        let off = ToolRegistry::new(dir.path());
+        assert_eq!(names(&off), ["read_file", "grep", "list_files"]);
+        assert!(
+            off.execute("find_definition", &serde_json::json!({"name": "x"}), 1000)
+                .is_err()
+        );
+        let on = ToolRegistry::new(dir.path()).with_find_definition(true);
+        assert_eq!(
+            names(&on),
+            ["read_file", "grep", "list_files", "find_definition"]
+        );
+    }
+
+    #[test]
+    fn find_definition_shows_two_bodies_nearest_first_and_lists_the_rest() {
+        let dir = def_repo();
+        let out = find(
+            &def_registry(&dir),
+            serde_json::json!({"name": "settle"}),
+            50_000,
+        );
+        let first = out
+            .find("== src/review/settle.rs:1-4 [function]")
+            .expect(&out);
+        let second = out
+            .find("== src/other/settle.rs:1-203 [function]")
+            .expect(&out);
+        assert!(first < second, "{out}");
+        assert!(
+            out.contains("   1 | pub fn settle(x: u32) -> u32 {"),
+            "{out}"
+        );
+        // A long body stops at the line cap and says where to read on.
+        assert!(out.contains("  90 |     let _l88 = x;"), "{out}");
+        assert!(!out.contains("  91 |"), "{out}");
+        assert!(
+            out.contains("[113 more lines: read_file src/other/settle.rs from line 91]"),
+            "{out}"
+        );
+        // The third is listed by path and line, without its body.
+        assert!(
+            out.contains("\nalso: lib/settle.rs:1-4 [function] pub fn settle(x: u32) -> u32"),
+            "{out}"
+        );
+        // A file with no outline that contains the name is named.
+        assert!(out.contains("scripts/settle.sh"), "{out}");
+    }
+
+    #[test]
+    fn find_definition_names_a_member_by_its_parent_and_accepts_a_qualified_name() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("store.py"),
+            "class Store:\n    def total(self):\n        return 1\n",
+        )
+        .unwrap();
+        let reg = ToolRegistry::new(dir.path()).with_find_definition(true);
+        let out = find(&reg, serde_json::json!({"name": "Store.total()"}), 50_000);
+        assert!(out.contains("== store.py:2-3 [method of Store]"), "{out}");
+        assert!(out.contains("   3 |         return 1"), "{out}");
+    }
+
+    #[test]
+    fn find_definition_falls_back_to_a_literal_search_and_says_so() {
+        let dir = def_repo();
+        let out = find(
+            &def_registry(&dir),
+            serde_json::json!({"name": "echo"}),
+            50_000,
+        );
+        assert!(
+            out.starts_with("No definition of 'echo' found by syntax"),
+            "{out}"
+        );
+        assert!(out.contains("literal matches"), "{out}");
+        assert!(out.contains("scripts/settle.sh:2: echo hi"), "{out}");
+    }
+
+    /// PR #929 (CodeRabbit): the literal fallback searches what `path`
+    /// names: `.` is everything, a top-level file is that file only.
+    #[test]
+    fn the_literal_fallback_keeps_the_path_it_was_given() {
+        let dir = def_repo();
+        std::fs::write(dir.path().join("run.sh"), "echo top\n").unwrap();
+        let reg = def_registry(&dir);
+        let everywhere = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "."}),
+            50_000,
+        );
+        assert!(
+            everywhere.contains("scripts/settle.sh:2: echo hi"),
+            "{everywhere}"
+        );
+        assert!(everywhere.contains("run.sh:1: echo top"), "{everywhere}");
+        let one = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "run.sh"}),
+            50_000,
+        );
+        assert!(one.contains("run.sh:1: echo top"), "{one}");
+        assert!(!one.contains("scripts/"), "{one}");
+        let sub = find(
+            &reg,
+            serde_json::json!({"name": "echo", "path": "scripts"}),
+            50_000,
+        );
+        assert!(sub.contains("scripts/settle.sh:2: echo hi"), "{sub}");
+        assert!(!sub.contains("run.sh:1"), "{sub}");
+    }
+
+    /// PR #929 (quorum): an unreadable directory that stops the literal
+    /// fallback does not lose the notice and the notes already made.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_literal_fallback_keeps_the_notice_and_notes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = def_repo();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let privileged = std::fs::read_dir(&locked).is_ok();
+        let out = def_registry(&dir).execute(
+            "find_definition",
+            &serde_json::json!({"name": "absent_name"}),
+            50_000,
+        );
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if privileged {
+            return;
+        }
+        let out = out.expect("a tool answer, not an error");
+        assert!(
+            out.starts_with("No definition of 'absent_name' found by syntax"),
+            "{out}"
+        );
+        assert!(out.contains("[the literal search stopped:"), "{out}");
+        assert!(out.contains("could not be read: locked"), "{out}");
+    }
+
+    #[test]
+    fn find_definition_says_when_a_file_could_not_be_read() {
+        let dir = def_repo();
+        std::fs::write(
+            dir.path().join("src/latin1.rs"),
+            b"fn settle() {} // caf\xe9\n",
+        )
+        .unwrap();
+        let out = find(
+            &def_registry(&dir),
+            serde_json::json!({"name": "settle"}),
+            50_000,
+        );
+        assert!(
+            out.contains("[1 file(s) or directories could not be read: src/latin1.rs]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn find_definition_says_when_results_were_cut() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                dir.path().join(format!("m{i:02}.py")),
+                "def run():\n    pass\n",
+            )
+            .unwrap();
+        }
+        let reg = ToolRegistry::new(dir.path()).with_find_definition(true);
+        let out = find(&reg, serde_json::json!({"name": "run"}), 50_000);
+        assert!(
+            out.contains("[cut at 20 of 25 definitions; pass path to narrow the search]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn find_definition_stays_within_the_byte_budget_and_keeps_its_notes() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..25 {
+            std::fs::write(
+                dir.path().join(format!("m{i:02}.py")),
+                "def run():\n    pass\n",
+            )
+            .unwrap();
+        }
+        let reg = ToolRegistry::new(dir.path()).with_find_definition(true);
+        let out = find(&reg, serde_json::json!({"name": "run"}), 300);
+        assert!(out.len() <= 300, "{} bytes", out.len());
+        assert!(
+            out.ends_with("[cut at 20 of 25 definitions; pass path to narrow the search]"),
+            "{out}"
+        );
+    }
+
+    /// PR #929 (quorum): the fallback carries the index's kept-from-model
+    /// count itself. grep can stop (here: no room at all) before it reaches
+    /// those files, and then neither note was given.
+    #[test]
+    fn the_fallback_says_what_was_kept_even_when_grep_stops_early() {
+        let dir = setup_repo();
+        let (reg, _) = registry_keeping_src(&dir);
+        let reg = reg.with_find_definition(true);
+        let args = serde_json::json!({"name": "absent_name"});
+        let full = find(&reg, args.clone(), 50_000);
+        let note =
+            "[2 file(s) kept from the model by the repository's review config were not searched]";
+        assert_eq!(full.matches(note).count(), 1, "{full}");
+        // A budget with no room for grep once the notice is written.
+        let head = full.find("not definitions:\n").unwrap() + "not definitions:\n".len();
+        let tight = find(&reg, args, head);
+        assert_eq!(tight.matches(note).count(), 1, "{tight}");
+    }
+
+    #[test]
+    fn find_definition_does_not_search_a_file_kept_from_the_model() {
+        let dir = setup_repo();
+        std::fs::write(
+            dir.path().join("src/auth.py"),
+            "def login():\n    return SECRET\n",
+        )
+        .unwrap();
+        let (reg, exclusions) = registry_keeping_src(&dir);
+        let reg = reg.with_find_definition(true);
+        let out = find(&reg, serde_json::json!({"name": "login"}), 50_000);
+        assert!(!out.contains("SECRET"), "{out}");
+        // `src/` holds two files, both kept; the note is given once.
+        assert_eq!(
+            out.matches("2 file(s) kept from the model").count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(exclusions.definition_skipped(), 2);
     }
 }

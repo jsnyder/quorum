@@ -29,6 +29,7 @@ pub use quorum::skill_audit;
 pub use quorum::skill_manifest;
 pub use quorum::skill_prompt_defense;
 pub use quorum::storage;
+pub use quorum::symbol_index;
 
 #[allow(dead_code)]
 mod agent;
@@ -1097,21 +1098,36 @@ fn deep_tool_root(file_path: &std::path::Path) -> std::path::PathBuf {
 
 /// The deep agent's tools for a review of `file_path`, on both deep paths:
 /// rooted at the file's project, and keeping from the model what the
-/// repository's review config keeps from it (#891).
+/// repository's review config keeps from it (#891), with `find_definition`
+/// when `QUORUM_DEEP_FIND_DEFINITION=1` (#917).
+// Unformatted: tests/deep_tools_chokepoint_guard.rs reads the first line
+// of the body as written.
+#[rustfmt::skip]
 fn deep_tools(
     file_path: &std::path::Path,
     exclusions: &std::sync::Arc<tools::ModelExclusions>,
+    find_definition: bool,
 ) -> tools::ToolRegistry {
     tools::ToolRegistry::new(&deep_tool_root(file_path)).with_exclusions(exclusions.clone())
+        .with_find_definition(find_definition)
+        .with_reviewed_file(file_path)
 }
 
 /// The stderr note for what the deep tools withheld in a run (#891), or
 /// `None` when they withheld nothing. An exclusion is announced, not hidden.
 fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
     let (reads, grepped) = (exclusions.refused_reads(), exclusions.grep_skipped());
-    (reads + grepped > 0).then(|| {
+    let defined = exclusions.definition_skipped();
+    (reads + grepped + defined > 0).then(|| {
+        // find_definition is named only when it withheld something: it is
+        // off by default (#917), and the note stays as it was without it.
+        let by_definition = if defined > 0 {
+            format!(", {defined} file(s) not searched by find_definition")
+        } else {
+            String::new()
+        };
         format!(
-            "Note: .quorum/review.toml keeps some files from the model, so the deep agent's tools withheld them: {reads} read_file call(s) refused, {grepped} file(s) not searched by grep."
+            "Note: .quorum/review.toml keeps some files from the model, so the deep agent's tools withheld them: {reads} read_file call(s) refused, {grepped} file(s) not searched by grep{by_definition}."
         )
     })
 }
@@ -3817,6 +3833,19 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // Whether `--deep` offers find_definition (#917): QUORUM_DEEP_FIND_DEFINITION=1.
+    // Read once per run; a value other than 0 or 1 is exit 3.
+    let deep_find_definition = if opts.deep {
+        match agent::deep_find_definition(env_lossy) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        false
+    };
     // How many tool calls `--deep` runs per file: --deep-tool-calls, else
     // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
     // is exit 3 before any file is reviewed.
@@ -4344,7 +4373,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
-                let tool_reg = deep_tools(file_path, &deep_exclusions);
+                let tool_reg = deep_tools(file_path, &deep_exclusions, deep_find_definition);
                 let agent_cfg = agent::AgentConfig {
                     whole_diff: pipeline_cfg.whole_diff.clone(),
                     candidates: deep_candidates,
@@ -4782,7 +4811,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
-                    let tool_reg = deep_tools(&file_path, &deep_exclusions);
+                    let tool_reg = deep_tools(&file_path, &deep_exclusions, deep_find_definition);
                     let agent_cfg = agent::AgentConfig {
                         whole_diff: pipeline_cfg.whole_diff.clone(),
                         candidates: deep_candidates,
