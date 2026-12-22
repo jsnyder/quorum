@@ -2575,9 +2575,8 @@ impl RelatedDiff {
     /// then the largest others that fit in [`RELATED_DIFF_FILL_CAP`], and
     /// one line for each remaining file. Related files go in
     /// [`whole_diff_paths`] order; the others by [`whole_diff_rank`], then
-    /// largest first. The lines'
-    /// room is set aside first, so hunks and lines together stay within
-    /// [`WHOLE_DIFF_CAP`]. The file's own hunks are not repeated: its code
+    /// largest first. The lines' room is set aside first, so hunks and lines
+    /// together stay within [`WHOLE_DIFF_CAP`]. The file's own hunks are not repeated: its code
     /// follows the section with them in every mode ([`change_view`]).
     pub fn section_for(&self, file_path: &Path) -> RelatedSection {
         use quorum::skill_prompt_defense::{RELATED_DIFF_LIST_CAP, listed_line, wrap_related_diff};
@@ -2588,11 +2587,24 @@ impl RelatedDiff {
             .position(|f| f.abs.as_deref() == Some(abs.as_path()));
         let related = self.related.get(&abs);
         let is_related = |i: usize| related.is_some_and(|r| r.contains(&i));
+        // What the list says of a file whose hunks are not in the section.
+        let unshown = |i: usize| match &self.files[i].entry {
+            Err(why) => why.clone(),
+            Ok(_) if Some(i) == own => {
+                "the file under review; its change is with its code, after this section".to_owned()
+            }
+            Ok(_) if is_related(i) => format!("{}{OVER_CAP}", self.files[i].counts),
+            Ok(_) => self.files[i].counts.clone(),
+        };
+        // Each file's longest possible line: a shown one is listed if cut.
         let lines: usize = (0..self.files.len())
             .map(|i| {
-                let why = if is_related(i) { OVER_CAP } else { "" };
-                let f = &self.files[i];
-                listed_line(&f.path, why).len() + f.counts.len()
+                let line = |why: &str| listed_line(&self.files[i].path, why).len();
+                let cut = match &self.files[i].entry {
+                    Ok((_, Some(cut))) => line(cut),
+                    _ => 0,
+                };
+                line(&unshown(i)).max(cut)
             })
             .sum();
         let room = WHOLE_DIFF_CAP - lines.min(RELATED_DIFF_LIST_CAP);
@@ -2631,8 +2643,7 @@ impl RelatedDiff {
             .filter(|&i| is_related(i) && self.files[i].entry.is_ok() && !shown.contains(&i))
             .collect();
         for &i in &related_left {
-            let f = &self.files[i];
-            listed.push((f.path.clone(), format!("{}{OVER_CAP}", f.counts)));
+            listed.push((self.files[i].path.clone(), unshown(i)));
         }
         for &i in &shown {
             if let Ok((entry, cut)) = &self.files[i].entry {
@@ -2646,15 +2657,7 @@ impl RelatedDiff {
             if shown.contains(&i) || related_left.contains(&i) {
                 continue;
             }
-            let why = match &f.entry {
-                Err(why) => why.clone(),
-                Ok(_) if Some(i) == own => {
-                    "the file under review; its change is with its code, after this section"
-                        .to_owned()
-                }
-                Ok(_) => f.counts.clone(),
-            };
-            listed.push((f.path.clone(), why));
+            listed.push((f.path.clone(), unshown(i)));
         }
         RelatedSection {
             section: wrap_related_diff(&hunks, &listed),
@@ -3094,6 +3097,32 @@ mod tests {
         }
         assert!(s.section.contains("===== src/b.rs"));
         assert_eq!(s.over_cap, ["src/c.rs"], "the list's room is set aside");
+        assert!(
+            s.section.len() < WHOLE_DIFF_CAP + 2_000,
+            "{} bytes",
+            s.section.len()
+        );
+    }
+
+    /// The room set aside is for the lines as they are written: the reason a
+    /// file is kept out is longer than its counts (CodeRabbit on #935).
+    #[test]
+    fn related_diff_sets_aside_room_for_the_reasons_it_lists() {
+        let names: Vec<String> = (0..200).map(|i| format!("withheld/f{i:03}.rs")).collect();
+        let mut files = vec![
+            ("src/a.rs", "fn go() {\n    b();\n    c();\n}\n".to_owned()),
+            ("src/b.rs", defines("b", 20)),
+            ("src/c.rs", defines("c", 13)),
+        ];
+        files.extend(names.iter().map(|n| (n.as_str(), "// kept\n".to_owned())));
+        let (dir, diff) = added_files(&files);
+        let s = RelatedDiff::build(&diff, dir.path(), &[], &|p, _| {
+            p.to_string_lossy().contains("withheld")
+        })
+        .unwrap()
+        .unwrap()
+        .section_for(&dir.path().join("src/a.rs"));
+        assert_eq!(s.over_cap, ["src/c.rs"]);
         assert!(
             s.section.len() < WHOLE_DIFF_CAP + 2_000,
             "{} bytes",

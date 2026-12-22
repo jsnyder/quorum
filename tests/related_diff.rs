@@ -108,6 +108,7 @@ fn every_mode_sends_the_related_hunks_and_names_the_rest() {
         &["--parallel", "2"],
         &["--ensemble", "--model", "model-a,model-b"],
         &["--mode", "plan"],
+        &["--mode", "docs"],
         &["--deep", "--parallel", "1"],
         &["--deep", "--parallel", "2"],
     ] {

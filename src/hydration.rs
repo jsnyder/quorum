@@ -179,8 +179,9 @@ pub struct SourceFile<'a> {
 /// [`CROSS_FILE_MAX_DEFINITIONS`] files relates nothing, since which one is
 /// meant is a guess (a Go import names its whole package, so there it
 /// relates every file). A removed line has lost the `impl` or class around
-/// it, so a removed function answers a call of any shape. Unlike there, the whole file's uses count, not
-/// the changed region's: an unchanged call of a changed function matters.
+/// it, so a removed function answers a call of any shape. Unlike there, the
+/// whole file's uses count, not the changed region's: an unchanged call of a
+/// changed function matters.
 /// A language without outline rules, and a file over
 /// [`CROSS_FILE_MAX_FILE_BYTES`], has no relations.
 pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet<usize>> {
@@ -208,7 +209,21 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
         .enumerate()
         .filter(|(i, _)| family[*i].is_some())
     {
-        for (text, removed) in [(f.source, false), (f.removed, true)] {
+        // Also with each open line closed: a change that renames a function
+        // and keeps its body removes `fn old() {` alone, which is no
+        // function to the Rust outline.
+        let closed: String = f
+            .removed
+            .lines()
+            .map(|l| {
+                if l.trim_end().ends_with('{') {
+                    format!("{l}}}\n")
+                } else {
+                    format!("{l}\n")
+                }
+            })
+            .collect();
+        for (text, removed) in [(f.source, false), (f.removed, true), (&closed, true)] {
             let found = crate::symbol_index::outline_named(f.path, text, |n| used.contains(n));
             for d in found.unwrap_or_default() {
                 let all = defined.entry(d.name.clone()).or_default();
@@ -267,7 +282,14 @@ struct FileUses {
 }
 
 fn file_uses(file: &SourceFile<'_>) -> FileUses {
-    let Some(lang) = Language::from_path(file.path) else {
+    // `.mts`, `.cts` and `.pyi` are not reviewed as code (`from_path`), but
+    // their family is known, and here they are only compared.
+    let lang = Language::from_path(file.path).or_else(|| match language_family(file.path)? {
+        "javascript" => Some(Language::TypeScript),
+        "python" => Some(Language::Python),
+        _ => None,
+    });
+    let Some(lang) = lang else {
         return FileUses::default();
     };
     let Ok(tree) = crate::parser::parse(file.source, lang) else {
@@ -313,15 +335,34 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
         &mut ctx.unresolved_types,
     );
     drop_own_names(&mut ctx, &root, source, &types);
-    imports.retain(|(_, text)| !imports_rust_std(text));
-    // From the tree, not `imports`: `use crate::limits::*` brings in no name.
+    // What `use std::..` brings in is no changed file's, however it is used.
+    let (from_std, imports): (Vec<_>, Vec<_>) = imports
+        .into_iter()
+        .partition(|(_, text)| lang == Language::Rust && imports_rust_std(text));
+    let is_std = |name: &str| {
+        let named = |list: &[(String, String)]| list.iter().any(|(n, _)| n == name);
+        named(&from_std) && !named(&imports)
+    };
+    ctx.unresolved_types.retain(|t| !is_std(t));
+    ctx.unresolved_calls.retain(|call| {
+        let first = call.split("::").next().unwrap_or(call);
+        !is_std(first)
+    });
+    // From the tree, not `imports`: `use crate::limits::*` brings in no
+    // name, and `use crate::MAX as LIMIT` only the new one.
     let statements = import_kinds(lang);
-    let import_segments = crate::parser::preorder(root)
-        .filter(|node| statements.contains(&node.kind()))
-        .map(|node| &source[node.byte_range()])
-        .filter(|text| !imports_rust_std(text))
-        .flat_map(import_segments)
-        .collect();
+    let mut import_segments = std::collections::BTreeSet::new();
+    let mut original_names = Vec::new();
+    for node in crate::parser::preorder(root).filter(|n| statements.contains(&n.kind())) {
+        let text = &source[node.byte_range()];
+        if lang == Language::Rust && imports_rust_std(text) {
+            continue;
+        }
+        import_segments.extend(import_segments_of(text, lang));
+        let words: Vec<&str> = words(text).collect();
+        let renamed = words.windows(3).filter(|w| w[1] == "as");
+        original_names.extend(renamed.map(|w| (w[0].to_owned(), Use::Imported)));
+    }
     FileUses {
         names: ctx
             .unresolved_types
@@ -329,6 +370,7 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
             .map(|n| (n, Use::Type))
             .chain(ctx.unresolved_calls.iter().map(|c| parse_call_form(c)))
             .chain(imports.into_iter().map(|(n, _)| (n, Use::Imported)))
+            .chain(original_names)
             .collect(),
         import_segments,
     }
@@ -341,27 +383,41 @@ fn imports_rust_std(text: &str) -> bool {
         .is_some_and(|first| matches!(first.trim(), "std" | "core" | "alloc"))
 }
 
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+}
+
 /// The segments of an import statement that can name a module: of its
 /// quoted path where it has one (TypeScript, Go), else of the statement. A
 /// quoted segment counts with and without its extension: `./user.service`
-/// is `user.service.ts`, `./b.js` may be `b.ts`.
-fn import_segments(text: &str) -> Vec<String> {
+/// is `user.service.ts`, `./b.js` may be `b.ts`. A Go path names one
+/// package, by its last segment before any `/v2`.
+fn import_segments_of(text: &str, lang: Language) -> Vec<String> {
     let quoted: Vec<&str> = text.split(['"', '\'']).skip(1).step_by(2).collect();
-    let segments: Vec<&str> = if quoted.is_empty() {
-        text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .collect()
-    } else {
-        quoted
-            .iter()
-            .flat_map(|path| path.split('/'))
+    if quoted.is_empty() {
+        return words(text).map(str::to_owned).collect();
+    }
+    let is_version = |s: &str| {
+        s.strip_prefix('v')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let named = |path: &'_ str| -> Vec<String> {
+        let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        if lang == Language::Go {
+            if segments.len() > 1 && segments.last().is_some_and(|s| is_version(s)) {
+                segments.pop();
+            }
+            segments.drain(..segments.len().saturating_sub(1));
+        }
+        segments
+            .into_iter()
             .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
             .collect()
     };
-    segments
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
+    quoted.into_iter().flat_map(named).collect()
 }
 
 /// The name an import gives a file: its module, or for Go its package,
@@ -2895,6 +2951,23 @@ mod related_files_tests {
         }
     }
 
+    /// Extensions the review itself does not parse still belong to a language
+    /// family, so their calls count too (CodeRabbit on #935).
+    #[test]
+    fn a_call_relates_files_of_every_extension_in_the_family() {
+        let ts = "export function go() {\n  checkedTotal(1);\n}\n";
+        let b = (
+            "src/b.ts",
+            "export function checkedTotal(x: number) {\n  return x;\n}\n",
+        );
+        for a in ["src/a.mts", "src/a.cts"] {
+            assert_eq!(pairs(&[(a, ts), b]), pair(a, "src/b.ts"));
+        }
+        let py = ("a.pyi", "x: int = checked_total(1)\n");
+        let def = ("b.py", "def checked_total(x):\n    return x\n");
+        assert_eq!(pairs(&[py, def]), pair("a.pyi", "b.py"));
+    }
+
     /// `use std::path::Path` does not import a changed `src/path.rs`.
     #[test]
     fn a_standard_library_import_relates_nothing() {
@@ -2904,6 +2977,24 @@ mod related_files_tests {
         // Nor a changed file's own `Path`, by the name it brings in.
         let b = ("src/route.rs", "pub struct Path;\n");
         assert_eq!(pairs(&[a, b]), []);
+        // Nor by using it, as a type or to call through (CodeRabbit on #935).
+        let body = "pub struct Path;\nimpl Path {\n    pub fn new() {}\n}\n";
+        for source in [
+            "use std::path::Path;\nfn go(p: &Path) {}\n",
+            "use std::path::Path;\nfn go() {\n    Path::new();\n}\n",
+        ] {
+            assert_eq!(
+                pairs(&[("src/a.rs", source), ("src/route.rs", body)]),
+                [],
+                "{source}"
+            );
+        }
+        // A name the file takes from its own crate still relates.
+        let a = ("src/a.rs", "use crate::route::Path;\nfn go(p: &Path) {}\n");
+        assert_eq!(
+            pairs(&[a, ("src/route.rs", body)]),
+            pair("src/a.rs", "src/route.rs")
+        );
     }
 
     /// The rules `trace_across_files` matches by: the definition must fit
@@ -2954,6 +3045,84 @@ mod related_files_tests {
             files.push((f, "package limits\n"));
         }
         assert_eq!(pairs(&files).len(), 4);
+    }
+
+    /// A rename that keeps the body removes only the signature.
+    #[test]
+    fn a_call_of_a_function_whose_signature_was_removed_relates_the_files() {
+        for (ext, removed, call) in [
+            (
+                "rs",
+                "pub fn old_total(x: u32) -> u32 {",
+                "fn go() {\n    old_total(1);\n}\n",
+            ),
+            (
+                "rs",
+                "    pub fn old_total(&self) -> u32 {",
+                "fn go(s: S) {\n    s.old_total();\n}\n",
+            ),
+            (
+                "rs",
+                "pub fn old_total(\n    x: u32,\n) -> u32 {",
+                "fn go() {\n    old_total(1);\n}\n",
+            ),
+            ("py", "def old_total(x):", "old_total(1)\n"),
+            (
+                "ts",
+                "export function old_total(x: number) {",
+                "old_total(1);\n",
+            ),
+            (
+                "go",
+                "func old_total(x int) int {",
+                "package a\n\nfunc run() {\n\told_total(1)\n}\n",
+            ),
+        ] {
+            let (a, b) = (format!("src/a.{ext}"), format!("src/b.{ext}"));
+            let files =
+                [(&a, call, ""), (&b, "", removed)].map(|(path, source, removed)| SourceFile {
+                    path: Path::new(path),
+                    source,
+                    removed,
+                });
+            assert!(related_files(&files)[0].contains(&1), "{removed}");
+        }
+    }
+
+    /// Only the last part of a Go import path names the package, before a
+    /// version suffix.
+    #[test]
+    fn a_go_import_relates_only_the_package_it_names() {
+        for import in ["example.com/team/limits", "example.com/team/limits/v2"] {
+            let source = format!("package main\n\nimport \"{import}\"\n\nvar X = limits.Max\n");
+            let a = ("cmd/a.go", source.as_str());
+            let named = ("limits/a.go", "package limits\n");
+            let other = ("team/b.go", "package team\n");
+            assert_eq!(pairs(&[a, named, other]), pair("cmd/a.go", "limits/a.go"));
+        }
+    }
+
+    /// An import under another name still names what it imports.
+    #[test]
+    fn an_aliased_import_relates_the_file_defining_the_original_name() {
+        let def = ("src/limits.rs", "pub const MAX: u32 = 1;\n");
+        for import in [
+            "use crate::MAX as LIMIT;",
+            "use crate::{MIN, MAX as LIMIT};",
+        ] {
+            let source = format!("{import}\nfn go() -> u32 {{ LIMIT }}\n");
+            assert_eq!(
+                pairs(&[("src/a.rs", &source), def]),
+                pair("src/a.rs", "src/limits.rs"),
+                "{import}"
+            );
+        }
+        let a = (
+            "src/a.ts",
+            "import { MAX as LIMIT } from './index';\nconst x = LIMIT;\n",
+        );
+        let def = ("src/limits.ts", "export const MAX = 1;\n");
+        assert_eq!(pairs(&[a, def]), pair("src/a.ts", "src/limits.ts"));
     }
 
     /// A call of a function the change removed relates to the file that had
