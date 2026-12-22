@@ -101,6 +101,13 @@ QUORUM_DEEP_TOOL_CALLS=4       # tool calls --deep may make per file (as --deep-
                                # ends the investigation; calls past N are not run.
 QUORUM_DEEP_FIND_DEFINITION=1  # offer --deep the find_definition tool (#917; src/symbol_index.rs). Unset, empty or 0
                                # is off (the default; requests unchanged); anything else is exit 3 (read only with --deep).
+QUORUM_STAGED=1                # run --deep as stages (#936; src/agent/stages.rs) in place of the tool loop: one request lists
+                               # candidates and the lookups that would settle each (a definition by name, lines of a file,
+                               # a literal search), quorum runs them, one request in a fresh conversation gives the verdicts.
+                               # At most two requests per file. The tool-call limit (--deep-tool-calls / QUORUM_DEEP_TOOL_CALLS) is
+                               # then the lookups per file; definitions need no QUORUM_DEEP_FIND_DEFINITION. Unset, empty or
+                               # 0 is off (the default; requests unchanged); anything else is exit 3, and so is
+                               # --deep-single-pass or QUORUM_DEEP_CANDIDATES=0 with it (read only with --deep).
 QUORUM_CROSS_FILE_CONTEXT=1    # cross-file context (#927): the changed region's calls and types the file does not define
                                # are looked up in other files of its project (same language, one walk per file; files
                                # .quorum/review.toml keeps from the model are not read, in every mode) and added to <hydration_context>
@@ -257,7 +264,9 @@ because provoking a real one costs money or a broken key:
 error, and served with a status by `support::with_cassette_status(home, 400,
 name, f)` (#761). `deep_tool_calls_excluded_file.json` is hand-written too
 (#891): a tool-call turn in the chat-completions shape, asking for a file the
-test's config excludes, which no recording would ask for on demand.
+test's config excludes, which no recording would ask for on demand. So is
+`staged_deep.json` (#936), whose candidates ask for lookups in the test's own
+files.
 
 ## Skill manifests (#780)
 

@@ -121,6 +121,36 @@ fn deep_review_sends_no_secret() {
     assert_no_canary("--deep", &bodies);
 }
 
+/// The staged review (#936) puts what its lookups return, whole definitions
+/// from files nobody asked to review, in the verify request.
+#[test]
+fn staged_deep_review_sends_no_secret_a_lookup_returned() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    std::fs::write(
+        tmp.path().join("src/b.rs"),
+        format!("pub fn checked_total() {{\n    let api_key = \"{CANARY}\";\n}}\n"),
+    )
+    .unwrap();
+    let subject = tmp.path().join("src/a.rs");
+    std::fs::write(&subject, "fn report() {\n    checked_total()\n}\n").unwrap();
+    let (_out, sent) = support::with_cassette(tmp.path(), "staged_deep", |mut cmd| {
+        cmd.env("QUORUM_STAGED", "1")
+            .args(["review", "--no-cache", "--skip-context7", "--deep"])
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+    assert_no_canary("--deep, staged", &bodies);
+    assert!(
+        bodies[1].contains("let api_key"),
+        "the lookup must return the line, or this proves nothing: {}",
+        bodies[1]
+    );
+}
+
 /// The Responses API is a wholly different body shape -- `instructions` and
 /// `input` rather than `messages` -- reached only by codex models. A
 /// key-based redactor that only knew about `messages` would leak here.

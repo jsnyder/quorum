@@ -267,6 +267,7 @@ fn an_invalid_deep_setting_is_reported_before_the_pr_is_fetched() {
     for (var, bad) in [
         ("QUORUM_DEEP_TOOL_CALLS", "ten"),
         ("QUORUM_DEEP_CANDIDATES", "yes"),
+        ("QUORUM_STAGED", "yes"),
     ] {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let github = rt.block_on(wiremock::MockServer::start());

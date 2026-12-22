@@ -2378,6 +2378,68 @@ fn deep_input<'a>(
     }
 }
 
+/// How a run's `--deep` reviews work: read once per run, before any file.
+#[derive(Clone, Copy)]
+struct DeepSettings {
+    /// [`agent::deep_candidates`]
+    candidates: bool,
+    /// [`agent::deep_find_definition`]
+    find_definition: bool,
+    /// [`agent::stages::deep_staged`]
+    staged: bool,
+    /// [`agent::deep_tool_calls`]
+    tool_calls: usize,
+}
+
+/// One file's `--deep` review, on the sequential and the parallel path: what
+/// the agent is given, then the loop or the stages (#936). Returns the
+/// hydration context it was given too, which its findings are grounded in.
+/// An error is a file whose diff view cannot be built; nothing was sent.
+#[allow(clippy::too_many_arguments)]
+fn deep_review(
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+    repo_scopes: &RepoScopes,
+    exclusions: &std::sync::Arc<tools::ModelExclusions>,
+    settings: DeepSettings,
+    client: &dyn agent::AgentReviewer,
+) -> anyhow::Result<(
+    agent::AgentOutcome,
+    Option<quorum::hydration::HydrationContext>,
+)> {
+    let tools = deep_tools(file_path, exclusions, settings.find_definition);
+    let hydration = deep_hydration(file_path, source, lang, parse_cache, pipeline_cfg);
+    let config = agent::AgentConfig {
+        whole_diff: pipeline_cfg.section_for(file_path),
+        candidates: settings.candidates,
+        max_tool_calls: settings.tool_calls,
+        project_notes: repo_scopes.with_notes(file_path, None),
+        hydration: hydration.as_ref().map(review::render_hydration_section),
+        ..agent::AgentConfig::default()
+    };
+    // #767: the agent gets the same diff view the axes do.
+    let view = review_view_for(file_path, source, lang, parse_cache, pipeline_cfg)?;
+    let (code, view) = deep_input(view.as_ref(), source);
+    let review = if settings.staged {
+        agent::stages::staged_review
+    } else {
+        agent::agent_loop
+    };
+    let outcome = review(
+        code,
+        &file_path.to_string_lossy(),
+        view.as_ref(),
+        client,
+        deep_model(&pipeline_cfg.models),
+        &tools,
+        &config,
+    );
+    Ok((outcome, hydration))
+}
+
 /// #810: a `--deep` review that failed is a failed file. It used to fall
 /// back to a standard review with a warning, so the run read as complete
 /// although the review asked for never ran. Prints the failure's kind and
@@ -3982,6 +4044,19 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
+    // Whether `--deep` runs as stages (#936): QUORUM_STAGED=1. Read once per
+    // run; another value, or a setting it contradicts, is exit 3.
+    let deep_staged = if opts.deep {
+        match agent::stages::deep_staged(opts.deep_single_pass, deep_candidates, env_lossy) {
+            Ok(on) => on,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return 3;
+            }
+        }
+    } else {
+        false
+    };
     // Cross-file context (#927): QUORUM_CROSS_FILE_CONTEXT=1, every mode.
     // Read once per run; a value other than 0 or 1 is exit 3.
     let cross_file_context = match pipeline::cross_file_context(env_lossy) {
@@ -4013,6 +4088,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         }
     } else {
         agent::DEFAULT_TOOL_CALLS
+    };
+    let deep_settings = DeepSettings {
+        candidates: deep_candidates,
+        find_definition: deep_find_definition,
+        staged: deep_staged,
+        tool_calls: deep_tool_calls,
     };
 
     let feedback_store = feedback::FeedbackStore::new(feedback_path.clone());
@@ -4551,40 +4632,26 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
-                let tool_reg = deep_tools(file_path, &deep_exclusions, deep_find_definition);
-                let hydration =
-                    deep_hydration(file_path, &source, lang, &parse_cache, &pipeline_cfg);
-                let agent_cfg = agent::AgentConfig {
-                    whole_diff: pipeline_cfg.section_for(file_path),
-                    candidates: deep_candidates,
-                    max_tool_calls: deep_tool_calls,
-                    project_notes: repo_scopes.with_notes(file_path, None),
-                    hydration: hydration.as_ref().map(review::render_hydration_section),
-                    ..agent::AgentConfig::default()
+                let (outcome, hydration) = match deep_review(
+                    file_path,
+                    &source,
+                    lang,
+                    &parse_cache,
+                    &pipeline_cfg,
+                    &repo_scopes,
+                    &deep_exclusions,
+                    deep_settings,
+                    client,
+                ) {
+                    Ok(reviewed) => reviewed,
+                    Err(e) => {
+                        progress.clear_line();
+                        eprintln!("Error: {e}");
+                        had_errors = true;
+                        failed_files.push(quorum::redact::for_log(&e.to_string(), 300));
+                        continue;
+                    }
                 };
-                let model = deep_model(&pipeline_cfg.models);
-                // #767: the agent gets the same diff view the axes do.
-                let view =
-                    match review_view_for(file_path, &source, lang, &parse_cache, &pipeline_cfg) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            progress.clear_line();
-                            eprintln!("Error: {e}");
-                            had_errors = true;
-                            failed_files.push(quorum::redact::for_log(&e.to_string(), 300));
-                            continue;
-                        }
-                    };
-                let (code, view_meta) = deep_input(view.as_ref(), &source);
-                let outcome = agent::agent_loop(
-                    code,
-                    &file_path.to_string_lossy(),
-                    view_meta.as_ref(),
-                    client as &dyn agent::AgentReviewer,
-                    model,
-                    &tool_reg,
-                    &agent_cfg,
-                );
                 match outcome.findings {
                     Ok(findings) => {
                         // #693, #838: the agent's findings are grounded,
@@ -4992,39 +5059,20 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
-                    let tool_reg = deep_tools(&file_path, &deep_exclusions, deep_find_definition);
-                    let hydration =
-                        deep_hydration(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
-                    let agent_cfg = agent::AgentConfig {
-                        whole_diff: pipeline_cfg.section_for(&file_path),
-                        candidates: deep_candidates,
-                        max_tool_calls: deep_tool_calls,
-                        project_notes: repo_scopes.with_notes(&file_path, None),
-                        hydration: hydration.as_ref().map(review::render_hydration_section),
-                        ..agent::AgentConfig::default()
-                    };
-                    let model = deep_model(&pipeline_cfg.models);
-                    // #767: the agent gets the same diff view the axes do.
-                    let view = match review_view_for(
+                    let (outcome, hydration) = match deep_review(
                         &file_path,
                         &source,
                         lang,
                         &parse_cache,
                         &pipeline_cfg,
+                        &repo_scopes,
+                        &deep_exclusions,
+                        deep_settings,
+                        &client,
                     ) {
-                        Ok(v) => v,
+                        Ok(reviewed) => reviewed,
                         Err(e) => return (idx, Err(e)),
                     };
-                    let (code, view_meta) = deep_input(view.as_ref(), &source);
-                    let outcome = agent::agent_loop(
-                        code,
-                        &file_display,
-                        view_meta.as_ref(),
-                        &client as &dyn agent::AgentReviewer,
-                        model,
-                        &tool_reg,
-                        &agent_cfg,
-                    );
                     match outcome.findings {
                         Ok(findings) => {
                             // #693, #838: as on the sequential path.

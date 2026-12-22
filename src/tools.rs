@@ -133,6 +133,32 @@ impl ModelExclusions {
     }
 }
 
+/// `grep` found no line.
+const NO_MATCHES: &str = "No matches found.";
+/// `grep`'s `path_glob` selected no file.
+const NO_FILES_IN_GLOB: &str = "No files match path_glob";
+/// How `find_definition` ends the notice before its literal fallback.
+const NOT_DEFINITIONS: &str = "not definitions:";
+
+/// Whether a tool's output says it ran and there was nothing to show: no
+/// match (for `find_definition`, no literal match either), an empty file, a
+/// range outside the file. Lines the scan limit kept it from reaching are not
+/// nothing. File content cannot look like it: a line read
+/// starts with its number and a match with its path.
+pub fn found_nothing(output: &str) -> bool {
+    [
+        NO_MATCHES,
+        NO_FILES_IN_GLOB,
+        "[file is empty]",
+        "[end_line ",
+    ]
+    .iter()
+    .any(|says| output.starts_with(says))
+        || (output.starts_with("[start_line ") && output.contains(" is past end of file "))
+        || (output.starts_with("No definition of ")
+            && output.contains(&format!("{NOT_DEFINITIONS}\n{NO_MATCHES}")))
+}
+
 /// What the model is told when it asks for a file the repository keeps from
 /// it. A tool error, not a failed review.
 const KEPT_FROM_MODEL: &str = "kept from the model by the repository's review config";
@@ -356,13 +382,26 @@ impl ToolRegistry {
         args: &serde_json::Value,
         max_output_bytes: usize,
     ) -> anyhow::Result<String> {
+        if tool_name == "find_definition" && !self.find_definition {
+            anyhow::bail!("Unknown tool: {tool_name}");
+        }
+        self.look_up(tool_name, args, max_output_bytes)
+    }
+
+    /// [`Self::execute`] for a caller that is not a model offered
+    /// [`Self::tool_definitions`]: `find_definition` answers whether or not
+    /// it is offered. The staged review (#936) runs its lookups here.
+    pub fn look_up(
+        &self,
+        tool_name: &str,
+        args: &serde_json::Value,
+        max_output_bytes: usize,
+    ) -> anyhow::Result<String> {
         let result = match tool_name {
             "read_file" => self.exec_read_file(args, max_output_bytes)?,
             "grep" => self.exec_grep(args, max_output_bytes)?,
             "list_files" => self.exec_list_files(args, max_output_bytes)?,
-            "find_definition" if self.find_definition => {
-                self.exec_find_definition(args, max_output_bytes)?
-            }
+            "find_definition" => self.exec_find_definition(args, max_output_bytes)?,
             _ => anyhow::bail!("Unknown tool: {}", tool_name),
         };
         // Safety net: truncate in case a tool overshoots its internal budget.
@@ -690,14 +729,14 @@ impl ToolRegistry {
             let raw = args["path_glob"].as_str().unwrap_or_default();
             return Ok(truncate(
                 &format!(
-                    "No files match path_glob '{raw}'. With no '/' it is matched against the file name in any directory; with one, against the path from the tool root ('src/**' is everything under src)."
+                    "{NO_FILES_IN_GLOB} '{raw}'. With no '/' it is matched against the file name in any directory; with one, against the path from the tool root ('src/**' is everything under src)."
                 ),
                 max_output_bytes,
             ));
         }
 
         let found = if results.is_empty() {
-            "No matches found.".to_string()
+            NO_MATCHES.to_string()
         } else {
             results.join("\n")
         };
@@ -882,7 +921,7 @@ impl ToolRegistry {
                 .map(|p| format!(" under '{p}'"))
                 .unwrap_or_default();
             let head = format!(
-                "No definition of '{name}' found by syntax in Rust, TypeScript, TSX, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), not definitions:\n"
+                "No definition of '{name}' found by syntax in Rust, TypeScript, TSX, JavaScript, Python or Go files{under}. These are the literal matches for '{name}' instead (grep), {NOT_DEFINITIONS}\n"
             );
             let mut grep_args = serde_json::json!({ "pattern": name });
             // The fallback searches what `path` named (PR #929): nothing
@@ -1150,6 +1189,57 @@ fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// #936: which outputs say there was nothing, tool by tool, against ones
+    /// that did find something, content that quotes those words included.
+    #[test]
+    fn found_nothing_is_said_of_empty_outputs_only() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "// No matches found.\nfn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+        let tools = ToolRegistry::new(dir.path());
+        for (tool, args, nothing) in [
+            ("grep", serde_json::json!({"pattern": "zz"}), true),
+            (
+                "grep",
+                serde_json::json!({"pattern": "fn", "path_glob": "*.py"}),
+                true,
+            ),
+            ("grep", serde_json::json!({"pattern": "No matches"}), false),
+            ("read_file", serde_json::json!({"path": "empty.rs"}), true),
+            (
+                "read_file",
+                serde_json::json!({"path": "a.rs", "start_line": 9}),
+                true,
+            ),
+            (
+                "read_file",
+                serde_json::json!({"path": "a.rs", "start_line": 2, "end_line": 1}),
+                true,
+            ),
+            ("read_file", serde_json::json!({"path": "a.rs"}), false),
+            ("find_definition", serde_json::json!({"name": "zz"}), true),
+            // No definition, but a line that has the word.
+            (
+                "find_definition",
+                serde_json::json!({"name": "matches"}),
+                false,
+            ),
+            ("find_definition", serde_json::json!({"name": "a"}), false),
+        ] {
+            let output = tools.look_up(tool, &args, 5000).unwrap();
+            assert_eq!(found_nothing(&output), nothing, "{tool} {args}: {output}");
+        }
+        // Not reached is not nothing there.
+        std::fs::write(dir.path().join("big.rs"), "let x = 1;\n".repeat(5000)).unwrap();
+        let tools = tools.with_read_scan_limit(1000);
+        let args = serde_json::json!({"path": "big.rs", "start_line": 4800});
+        let output = tools.look_up("read_file", &args, 5000).unwrap();
+        assert!(
+            output.contains("not reached") && !found_nothing(&output),
+            "{output}"
+        );
+    }
 
     fn setup_repo() -> TempDir {
         let dir = TempDir::new().unwrap();
