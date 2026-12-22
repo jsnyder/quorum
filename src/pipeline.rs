@@ -2459,6 +2459,20 @@ struct ChangedFile {
     entry: Result<(String, Option<String>), String>,
     /// `+added -removed`.
     counts: String,
+    /// The lines the change removes, for comparing names only: they are not
+    /// redacted, and never shown from here.
+    removed: String,
+}
+
+/// One file whose names [`RelatedDiff::build`] compares.
+struct ComparedFile {
+    /// From the root, where it is under it.
+    path: PathBuf,
+    source: String,
+    /// Canonical.
+    abs: PathBuf,
+    /// Its index in `RelatedDiff.files`, if the change touches it.
+    changed: Option<usize>,
 }
 
 /// One file's section of a [`RelatedDiff`].
@@ -2488,9 +2502,7 @@ impl RelatedDiff {
         }
         let root = resolve_diff_root(root)?;
         let mut files = Vec::new();
-        // The files compared: path (from the root), source, canonical path,
-        // and the index in `files` of a changed one.
-        let mut compared: Vec<(PathBuf, String, PathBuf, Option<usize>)> = Vec::new();
+        let mut compared: Vec<ComparedFile> = Vec::new();
         for path in whole_diff_paths(diff) {
             let hunks = match no_hunks_reason(diff, path) {
                 Some(why) => Err(why.to_owned()),
@@ -2500,16 +2512,23 @@ impl RelatedDiff {
             let entry = hunks.map(|(hunks, source)| {
                 let file = root.join(path);
                 let file = std::fs::canonicalize(&file).unwrap_or(file);
-                compared.push((path.into(), source, file.clone(), Some(files.len())));
+                compared.push(ComparedFile {
+                    path: path.into(),
+                    source,
+                    abs: file.clone(),
+                    changed: Some(files.len()),
+                });
                 abs = Some(file);
                 let cut = hunks.cut.map(|(kept, dropped)| cut_reason(kept, dropped));
                 (diff_entry(path, &hunks), cut)
             });
+            let (added, removed) = changed_lines_of(diff, path);
             files.push(ChangedFile {
                 path: path.to_owned(),
                 abs,
                 entry,
-                counts: line_counts(diff, path),
+                counts: format!("+{added} -{}", removed.len()),
+                removed: removed.join("\n"),
             });
         }
         // A reviewed file the change does not touch. One that cannot be
@@ -2519,26 +2538,34 @@ impl RelatedDiff {
                 continue;
             };
             let small = std::fs::metadata(&abs).is_ok_and(|m| m.len() <= WHOLE_DIFF_MAX_FILE_BYTES);
-            if !small || compared.iter().any(|(_, _, a, _)| *a == abs) {
+            if !small || compared.iter().any(|c| c.abs == abs) {
                 continue;
             }
             if let Ok(source) = std::fs::read_to_string(&abs)
                 && !exclude(&abs, &source)
             {
-                let rel = abs.strip_prefix(&root).unwrap_or(&abs).to_path_buf();
-                compared.push((rel, source, abs, None));
+                compared.push(ComparedFile {
+                    path: abs.strip_prefix(&root).unwrap_or(&abs).to_path_buf(),
+                    source,
+                    abs,
+                    changed: None,
+                });
             }
         }
         let sources: Vec<hydration::SourceFile<'_>> = compared
             .iter()
-            .map(|(path, source, ..)| hydration::SourceFile { path, source })
+            .map(|c| hydration::SourceFile {
+                path: &c.path,
+                source: &c.source,
+                removed: c.changed.map_or("", |i| &files[i].removed),
+            })
             .collect();
         let related = hydration::related_files(&sources)
             .into_iter()
             .zip(&compared)
-            .map(|(set, (_, _, abs, _))| {
-                let changed = set.iter().filter_map(|&i| compared[i].3).collect();
-                (abs.clone(), changed)
+            .map(|(set, file)| {
+                let changed = set.iter().filter_map(|&i| compared[i].changed).collect();
+                (file.abs.clone(), changed)
             })
             .collect();
         Ok(Some(Self { files, related }))
@@ -2546,8 +2573,9 @@ impl RelatedDiff {
 
     /// The section for `file_path`: the hunks of its related changed files,
     /// then the largest others that fit in [`RELATED_DIFF_FILL_CAP`], and
-    /// one line for each remaining file. Within a group, and for what is
-    /// dropped first, [`whole_diff_rank`] decides before size. The lines'
+    /// one line for each remaining file. Related files go in
+    /// [`whole_diff_paths`] order; the others by [`whole_diff_rank`], then
+    /// largest first. The lines'
     /// room is set aside first, so hunks and lines together stay within
     /// [`WHOLE_DIFF_CAP`]. The file's own hunks are not repeated: its code
     /// follows the section with them in every mode ([`change_view`]).
@@ -2560,10 +2588,12 @@ impl RelatedDiff {
             .position(|f| f.abs.as_deref() == Some(abs.as_path()));
         let related = self.related.get(&abs);
         let is_related = |i: usize| related.is_some_and(|r| r.contains(&i));
-        let lines: usize = self
-            .files
-            .iter()
-            .map(|f| listed_line(&f.path, OVER_CAP).len() + f.counts.len())
+        let lines: usize = (0..self.files.len())
+            .map(|i| {
+                let why = if is_related(i) { OVER_CAP } else { "" };
+                let f = &self.files[i];
+                listed_line(&f.path, why).len() + f.counts.len()
+            })
             .sum();
         let room = WHOLE_DIFF_CAP - lines.min(RELATED_DIFF_LIST_CAP);
 
@@ -2596,7 +2626,14 @@ impl RelatedDiff {
 
         let mut hunks = String::new();
         let mut listed = Vec::new();
-        let mut over_cap = Vec::new();
+        // First in the list, so a list that is itself cut still names them.
+        let related_left: Vec<usize> = (0..self.files.len())
+            .filter(|&i| is_related(i) && self.files[i].entry.is_ok() && !shown.contains(&i))
+            .collect();
+        for &i in &related_left {
+            let f = &self.files[i];
+            listed.push((f.path.clone(), format!("{}{OVER_CAP}", f.counts)));
+        }
         for &i in &shown {
             if let Ok((entry, cut)) = &self.files[i].entry {
                 hunks.push_str(entry);
@@ -2606,7 +2643,7 @@ impl RelatedDiff {
             }
         }
         for (i, f) in self.files.iter().enumerate() {
-            if shown.contains(&i) {
+            if shown.contains(&i) || related_left.contains(&i) {
                 continue;
             }
             let why = match &f.entry {
@@ -2615,10 +2652,6 @@ impl RelatedDiff {
                     "the file under review; its change is with its code, after this section"
                         .to_owned()
                 }
-                Ok(_) if is_related(i) => {
-                    over_cap.push(f.path.clone());
-                    format!("{}{OVER_CAP}", f.counts)
-                }
                 Ok(_) => f.counts.clone(),
             };
             listed.push((f.path.clone(), why));
@@ -2626,7 +2659,10 @@ impl RelatedDiff {
         RelatedSection {
             section: wrap_related_diff(&hunks, &listed),
             shown: shown.len(),
-            over_cap,
+            over_cap: related_left
+                .iter()
+                .map(|&i| self.files[i].path.clone())
+                .collect(),
         }
     }
 
@@ -2653,20 +2689,21 @@ impl RelatedDiff {
 /// Follows a related file's counts when its hunks did not fit.
 const OVER_CAP: &str = " (related to the file under review, but over the size cap)";
 
-/// `+added -removed` over every hunk the diff has for `path`.
-fn line_counts(diff: &crate::diff::ParsedDiff, path: &str) -> String {
-    let (mut added, mut removed) = (0usize, 0usize);
+/// How many lines the diff adds to `path`, and the lines it removes.
+fn changed_lines_of<'a>(diff: &'a crate::diff::ParsedDiff, path: &str) -> (usize, Vec<&'a str>) {
+    let mut added = 0usize;
+    let mut removed = Vec::new();
     for section in diff.sections.iter().filter(|s| s.path == path) {
         // The first line of a hunk is its `@@` header.
         for line in section.hunks.iter().flat_map(|h| h.lines.iter().skip(1)) {
-            match line.as_bytes().first() {
-                Some(b'+') => added += 1,
-                Some(b'-') => removed += 1,
-                _ => {}
+            if let Some(text) = line.strip_prefix('-') {
+                removed.push(text);
+            } else if line.starts_with('+') {
+                added += 1;
             }
         }
     }
-    format!("+{added} -{removed}")
+    (added, removed)
 }
 
 /// One changed file's redacted hunks for [`whole_diff`] and
@@ -3083,6 +3120,35 @@ mod tests {
         assert!(section.contains("===== src/b.rs"), "{section}");
         assert!(!section.contains("===== src/c.rs"), "{section}");
         assert!(section.contains("\nsrc/c.rs: +103 -0\n"), "{section}");
+    }
+
+    /// What the change removed from a file relates it to a caller left
+    /// behind, and the counts say how much was added and removed.
+    #[test]
+    fn related_diff_relates_the_caller_of_a_removed_function() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.rs"), "fn go() { crate::b::old(); }\n").unwrap();
+        let filler = defines("kept", 6);
+        std::fs::write(dir.path().join("b.rs"), &filler).unwrap();
+        std::fs::write(dir.path().join("c.rs"), &filler).unwrap();
+        let hunk = |path: &str, removed: &str| {
+            let body: String = filler.lines().map(|l| format!("+{l}\n")).collect();
+            format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1,{} @@\n-{removed}\n{body}",
+                filler.lines().count()
+            )
+        };
+        let diff = hunk("b.rs", "pub fn old() {}") + &hunk("c.rs", "// a comment");
+        let diff = crate::diff::ParsedDiff::parse(&diff).unwrap();
+        let a = dir.path().join("a.rs");
+        let section =
+            RelatedDiff::build(&diff, dir.path(), std::slice::from_ref(&a), &|_, _| false)
+                .unwrap()
+                .unwrap()
+                .section_for(&a)
+                .section;
+        assert!(section.contains("===== b.rs ====="), "{section}");
+        assert!(section.contains("\nc.rs: +103 -1\n"), "{section}");
     }
 
     #[test]

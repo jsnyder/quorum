@@ -107,6 +107,7 @@ fn every_mode_sends_the_related_hunks_and_names_the_rest() {
         &["--parallel", "1"][..],
         &["--parallel", "2"],
         &["--ensemble", "--model", "model-a,model-b"],
+        &["--mode", "plan"],
         &["--deep", "--parallel", "1"],
         &["--deep", "--parallel", "2"],
     ] {
@@ -120,11 +121,11 @@ fn every_mode_sends_the_related_hunks_and_names_the_rest() {
         let mut seen = [0, 0];
         for p in &prompts {
             let (section, rest) = split(p);
-            let (own, related, hunk) = if rest.contains("src/a.rs") {
+            let (own, related, hunk) = if rest.contains("pub fn report(") {
                 seen[0] += 1;
                 ("src/a.rs", "src/callee.rs", CALLEE_HUNK)
             } else {
-                assert!(rest.contains("src/callee.rs"), "{args:?}: {p}");
+                assert!(rest.contains("pub fn checked_total("), "{args:?}: {p}");
                 seen[1] += 1;
                 ("src/callee.rs", "src/a.rs", "+pub fn report(")
             };

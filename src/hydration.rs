@@ -163,6 +163,9 @@ fn drop_own_names(
 pub struct SourceFile<'a> {
     pub path: &'a std::path::Path,
     pub source: &'a str,
+    /// The lines the change removes from it: what they defined counts too,
+    /// since a file still calling a removed function is the one to show.
+    pub removed: &'a str,
 }
 
 /// Which of `files` are related (#928): one calls into, uses a type from or
@@ -172,9 +175,11 @@ pub struct SourceFile<'a> {
 ///
 /// Matched by name, with the rules of [`trace_across_files`]: a definition
 /// must fit the shape of the use ([`Use::fits`]), both files must be of one
-/// language family, and a name that fits more than
-/// [`CROSS_FILE_MAX_DEFINITIONS`] definitions relates nothing, since which
-/// one is meant is a guess. Unlike there, the whole file's uses count, not
+/// language family, and a name that fits definitions in more than
+/// [`CROSS_FILE_MAX_DEFINITIONS`] files relates nothing, since which one is
+/// meant is a guess (a Go import names its whole package, so there it
+/// relates every file). A removed line has lost the `impl` or class around
+/// it, so a removed function answers a call of any shape. Unlike there, the whole file's uses count, not
 /// the changed region's: an unchanged call of a changed function matters.
 /// A language without outline rules, and a file over
 /// [`CROSS_FILE_MAX_FILE_BYTES`], has no relations.
@@ -195,23 +200,27 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
         .iter()
         .flat_map(|u| u.names.iter().map(|(n, _)| n.as_str()))
         .collect();
-    let mut defined: HashMap<String, Vec<(usize, crate::symbol_index::Definition)>> =
+    // By name: the file, the definition, and whether the change removed it.
+    let mut defined: HashMap<String, Vec<(usize, crate::symbol_index::Definition, bool)>> =
         HashMap::new();
     for (i, f) in files
         .iter()
         .enumerate()
         .filter(|(i, _)| family[*i].is_some())
     {
-        let found = crate::symbol_index::outline_named(f.path, f.source, |n| used.contains(n));
-        for d in found.unwrap_or_default() {
-            defined.entry(d.name.clone()).or_default().push((i, d));
+        for (text, removed) in [(f.source, false), (f.removed, true)] {
+            let found = crate::symbol_index::outline_named(f.path, text, |n| used.contains(n));
+            for d in found.unwrap_or_default() {
+                let all = defined.entry(d.name.clone()).or_default();
+                all.push((i, d, removed));
+            }
         }
     }
 
     let mut related = vec![BTreeSet::new(); files.len()];
-    let mut relate = |from: usize, to: &[usize]| {
-        if to.len() <= CROSS_FILE_MAX_DEFINITIONS {
-            for &t in to {
+    let mut relate = |from: usize, to: BTreeSet<usize>, most: usize| {
+        if to.len() <= most {
+            for t in to {
                 related[from].insert(t);
                 related[t].insert(from);
             }
@@ -220,22 +229,29 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
     for (from, uses) in uses.iter().enumerate() {
         let other = |i: usize| i != from && family[i] == family[from];
         for (name, used_as) in &uses.names {
-            let to: Vec<usize> = defined
+            let to = defined
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter(|(i, d)| other(*i) && used_as.fits(d))
-                .map(|(i, _)| *i)
+                .filter(|(i, d, removed)| {
+                    let any_shape = *removed
+                        && is_function_kind(&d.kind)
+                        && !matches!(used_as, Use::Type | Use::Imported);
+                    other(*i) && (any_shape || used_as.fits(d))
+                })
+                .map(|(i, ..)| *i)
                 .collect();
-            relate(from, &to);
+            relate(from, to, CROSS_FILE_MAX_DEFINITIONS);
         }
-        for segments in &uses.import_paths {
-            for segment in segments {
-                let to: Vec<usize> = (0..files.len())
-                    .filter(|&i| other(i) && imported_as(files[i].path) == Some(segment))
-                    .collect();
-                relate(from, &to);
-            }
+        let most = match family[from] {
+            Some("go") => usize::MAX,
+            _ => CROSS_FILE_MAX_DEFINITIONS,
+        };
+        for segment in &uses.import_segments {
+            let to = (0..files.len())
+                .filter(|&i| other(i) && imported_as(files[i].path) == Some(segment))
+                .collect();
+            relate(from, to, most);
         }
     }
     related
@@ -246,8 +262,8 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
 struct FileUses {
     /// Names it calls, uses as types or imports, with how.
     names: Vec<(String, Use)>,
-    /// The path segments of each import statement.
-    import_paths: Vec<Vec<String>>,
+    /// The segments of its import statements that can name a module.
+    import_segments: std::collections::BTreeSet<String>,
 }
 
 fn file_uses(file: &SourceFile<'_>) -> FileUses {
@@ -298,15 +314,14 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
     );
     drop_own_names(&mut ctx, &root, source, &types);
     imports.retain(|(_, text)| !imports_rust_std(text));
-    let mut import_paths: Vec<Vec<String>> = Vec::new();
-    let mut last = "";
-    for (_, text) in &imports {
-        // One entry per imported name; the statement counts once.
-        if text != last {
-            import_paths.push(import_segments(text));
-            last = text;
-        }
-    }
+    // From the tree, not `imports`: `use crate::limits::*` brings in no name.
+    let statements = import_kinds(lang);
+    let import_segments = crate::parser::preorder(root)
+        .filter(|node| statements.contains(&node.kind()))
+        .map(|node| &source[node.byte_range()])
+        .filter(|text| !imports_rust_std(text))
+        .flat_map(import_segments)
+        .collect();
     FileUses {
         names: ctx
             .unresolved_types
@@ -315,7 +330,7 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
             .chain(ctx.unresolved_calls.iter().map(|c| parse_call_form(c)))
             .chain(imports.into_iter().map(|(n, _)| (n, Use::Imported)))
             .collect(),
-        import_paths,
+        import_segments,
     }
 }
 
@@ -327,23 +342,26 @@ fn imports_rust_std(text: &str) -> bool {
 }
 
 /// The segments of an import statement that can name a module: of its
-/// quoted path where it has one (TypeScript, Go), else of the statement.
+/// quoted path where it has one (TypeScript, Go), else of the statement. A
+/// quoted segment counts with and without its extension: `./user.service`
+/// is `user.service.ts`, `./b.js` may be `b.ts`.
 fn import_segments(text: &str) -> Vec<String> {
     let quoted: Vec<&str> = text.split(['"', '\'']).skip(1).step_by(2).collect();
-    let parts = if quoted.is_empty() {
-        vec![text]
+    let segments: Vec<&str> = if quoted.is_empty() {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .collect()
     } else {
         quoted
+            .iter()
+            .flat_map(|path| path.split('/'))
+            .flat_map(|s| [s, s.rsplit_once('.').map_or(s, |(stem, _)| stem)])
+            .collect()
     };
-    let mut segments: Vec<String> = parts
-        .iter()
-        .flat_map(|p| p.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')))
+    segments
+        .into_iter()
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .collect();
-    segments.sort_unstable();
-    segments.dedup();
-    segments
+        .collect()
 }
 
 /// The name an import gives a file: its module, or for Go its package,
@@ -2781,6 +2799,7 @@ mod related_files_tests {
             .map(|(p, s)| SourceFile {
                 path: Path::new(p),
                 source: s,
+                removed: "",
             })
             .collect();
         let related = related_files(&sources);
@@ -2851,6 +2870,21 @@ mod related_files_tests {
             ),
             (
                 (
+                    "src/a.rs",
+                    "use crate::limits::*;\nfn go() -> u32 { MAX }\n",
+                ),
+                ("src/limits.rs", "pub const MAX: u32 = 1;\n"),
+            ),
+            // A default import binds a name of its own.
+            (
+                (
+                    "src/a.ts",
+                    "import svc from './user.service';\nconst x = svc;\n",
+                ),
+                ("src/user.service.ts", "export default {};\n"),
+            ),
+            (
+                (
                     "cmd/a.go",
                     "package main\n\nimport \"example.com/x/limits\"\n\nvar X = limits.Max\n",
                 ),
@@ -2897,5 +2931,56 @@ mod related_files_tests {
         let mut four = three.to_vec();
         four.push(("src/e.rs", body));
         assert_eq!(from_a(pairs(&four)), 0);
+
+        // Files count, not definitions: four in one file name that file.
+        let one = "impl A { fn run(&self) {} }\n".repeat(4);
+        assert_eq!(
+            pairs(&[a, ("src/b.rs", &one)]),
+            pair("src/a.rs", "src/b.rs")
+        );
+    }
+
+    /// A Go import names a package, so all of its files, however many.
+    #[test]
+    fn a_go_import_relates_every_file_of_the_package() {
+        let mut files = vec![(
+            "cmd/a.go",
+            "package main\n\nimport \"x/limits\"\n\nvar X = limits.Max\n",
+        )];
+        for f in ["limits/a.go", "limits/b.go", "limits/c.go", "limits/d.go"] {
+            files.push((f, "package limits\n"));
+        }
+        assert_eq!(pairs(&files).len(), 4);
+    }
+
+    /// A call of a function the change removed relates to the file that had
+    /// it, a method's too, though its `impl` is not among the lines.
+    #[test]
+    fn a_call_of_a_removed_function_relates_the_files() {
+        let removed = "pub fn old_total() {\n}\n    pub fn old_method(&self) {\n    }\n";
+        for call in [
+            "crate::b::old_total()",
+            "s.old_method()",
+            "Store::old_method(&s)",
+        ] {
+            let source = format!("fn go(s: S) {{\n    {call};\n}}\n");
+            let a = SourceFile {
+                path: Path::new("src/a.rs"),
+                source: &source,
+                removed: "",
+            };
+            let b = |removed| SourceFile {
+                path: Path::new("src/b.rs"),
+                source: "pub struct Other;\n",
+                removed,
+            };
+            assert!(related_files(&[a, b(removed)])[0].contains(&1), "{call}");
+            let a = SourceFile {
+                path: Path::new("src/a.rs"),
+                source: &source,
+                removed: "",
+            };
+            assert!(related_files(&[a, b("")])[0].is_empty(), "{call}");
+        }
     }
 }

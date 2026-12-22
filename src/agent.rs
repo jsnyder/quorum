@@ -52,7 +52,7 @@ pub struct AgentConfig {
     pub max_code_bytes: usize,
     /// The run's section (#800, #815: the PR description and the whole
     /// diff), before the system prompt; the same bytes as every other call
-    /// of the run carries.
+    /// of the run carries (with the related diff, #928, of the file).
     pub whole_diff: Option<std::sync::Arc<str>>,
     /// Keep the model's notes beside its tool calls in the history, and end
     /// the loop with a candidates turn and a verify turn instead of one
@@ -1587,7 +1587,7 @@ fn view_preamble(view: Option<&crate::skill_prompt_defense::ViewMeta>, diff_whol
 
 /// The `--deep` system message. #800: the run's whole diff comes first,
 /// before the prompt that names the file, so every file's loop shares it
-/// as a prefix the provider can cache.
+/// as a prefix the provider can cache (not with the related diff, #928).
 fn deep_system_message(file_path: &str, config: &AgentConfig) -> String {
     let mut prompt = agent_system_prompt_for(file_path, config.candidates);
     if config.candidates {
