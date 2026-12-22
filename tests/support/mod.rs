@@ -91,6 +91,8 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_FORCE_THRESHOLD",
     "QUORUM_NO_RRF",
     "QUORUM_REASONING_EFFORT",
+    // #939: adds a field to every request.
+    "QUORUM_SERVICE_TIER",
     "QUORUM_RUBRIC_GATE",
     "QUORUM_TRACE",
     "QUORUM_ALLOWED_AGENTS",

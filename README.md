@@ -354,6 +354,8 @@ QUORUM_BASE_URL=https://api.openai.com/v1  # any OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                       # enables LLM review
 QUORUM_MODEL=gpt-6.1-terra                  # default review model
 QUORUM_REASONING_EFFORT=low                 # none|minimal|low|medium|high|xhigh|max|ultra (default low)
+QUORUM_SERVICE_TIER=flex                    # flex (OpenAI: half price, slower) or default; unset asks for none.
+                                            # With flex, raise both HTTP timeouts below to 900
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,claude       # for --ensemble mode
 CONTEXT7_API_KEY=...                         # enables framework doc injection
 

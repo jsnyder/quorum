@@ -164,6 +164,8 @@ pub struct StatsReport {
     /// 7-day edge) this can cover a review the other totals do not, or the
     /// reverse; nothing clamps it to `tokens_in_7d`. `cost_7d` does not use it.
     pub tokens_cache_read_7d: u64,
+    /// An estimate at the model's standard price: a review sent at another
+    /// service tier (#939) cost less or more, and every output says so.
     pub cost_7d: f64,
     pub tokens_per_finding: f64,
     pub model: String,
@@ -797,7 +799,7 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
             String::new()
         };
         out.push_str(&format!(
-            "  Tokens: {} in{cached} / {} out  Cost: {}  Tokens/finding: {}\n",
+            "  Tokens: {} in{cached} / {} out  Cost: {} (standard price)  Tokens/finding: {}\n",
             formatting::format_count(report.tokens_in_7d),
             formatting::format_count(report.tokens_out_7d),
             formatting::format_cost(report.cost_7d),
@@ -1029,7 +1031,10 @@ pub fn format_compact(report: &StatsReport) -> String {
             "tokens_out:{}",
             formatting::format_count(report.tokens_out_7d)
         ));
-        parts.push(format!("cost:{}", formatting::format_cost(report.cost_7d)));
+        parts.push(format!(
+            "cost:{}@standard",
+            formatting::format_cost(report.cost_7d)
+        ));
     }
     // From the review log, not telemetry, so not gated on `tokens_in_7d`.
     if report.tokens_cache_read_7d > 0 {
@@ -1262,6 +1267,7 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
         "tokens_out_7d": report.tokens_out_7d,
         "tokens_cache_read_7d": report.tokens_cache_read_7d,
         "cost_7d": report.cost_7d,
+        "cost_7d_basis": "standard price",
         "tokens_per_finding": report.tokens_per_finding,
         "model": report.model,
         "top_repos": report.top_repos,
@@ -2753,6 +2759,7 @@ mod tests {
         assert!(out.contains("Spend (last 7 days)"));
         assert!(out.contains("2.0k")); // feedback count
         assert!(out.contains("74%")); // precision
+        assert!(out.contains("Cost: $1.50 (standard price)"), "{out}");
     }
 
     fn slice(key: &str, n: u32, findings: u32, files: u64, low_sample: bool) -> DimensionSlice {

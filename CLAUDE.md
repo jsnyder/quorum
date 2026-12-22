@@ -81,6 +81,12 @@ QUORUM_BYPASS_PROXY_CACHE=1                    # (or `--no-cache`) bypass the pr
                                                # 1|true|yes|on or 0|false|no|off, any case; anything else is exit 3
                                                # naming the variable. Read by review, the daemon and the MCP server
                                                # through `llm_client::review_client` (the MCP server ignored it, #873).
+QUORUM_SERVICE_TIER=flex                       # the service tier every model request asks for (#939): flex (OpenAI: half
+                                               # price, slower) or default. Unset or empty names none (requests unchanged);
+                                               # anything else is exit 3. Added in `OpenAiClient::post_json`. An answer that
+                                               # names another tier is one stderr note. Raise both HTTP timeouts below with
+                                               # it (CI: 900): an answer over the read timeout is cut off and sent again.
+                                               # `stats` prices at standard. This repo's CI review sets flex.
 GITHUB_TOKEN=ghp_...                           # GitHub API token for PR comments
 
 # Embedding model (#565)

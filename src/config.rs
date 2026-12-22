@@ -44,6 +44,11 @@ pub fn check_reasoning_effort(s: &str) -> Result<String, String> {
     }
 }
 
+/// The service tiers a review can ask for (#939), as OpenAI names them:
+/// `flex` is slower and cheaper, `default` is standard processing whatever
+/// the provider project is set to.
+pub const SERVICE_TIERS: &[&str] = &["default", "flex"];
+
 /// An on/off environment value, case-insensitive; `None` when it is neither.
 fn parse_switch(v: &str) -> Option<bool> {
     match v.to_ascii_lowercase().as_str() {
@@ -62,6 +67,9 @@ pub struct Config {
     /// `QUORUM_BYPASS_PROXY_CACHE`, checked at load: ask the proxy to skip
     /// its response cache. `false` when unset or empty.
     pub bypass_proxy_cache: bool,
+    /// `QUORUM_SERVICE_TIER`, checked at load. `None` when unset or empty:
+    /// requests then name no tier.
+    pub service_tier: Option<String>,
 }
 
 impl Config {
@@ -111,12 +119,23 @@ impl Config {
             })?,
         };
 
+        let service_tier = Self::get_trimmed(source, "QUORUM_SERVICE_TIER");
+        if let Some(v) = &service_tier
+            && !SERVICE_TIERS.contains(&v.as_str())
+        {
+            anyhow::bail!(
+                "QUORUM_SERVICE_TIER must be one of: {} (got '{v}')",
+                SERVICE_TIERS.join(", ")
+            );
+        }
+
         Ok(Config {
             base_url,
             api_key,
             model,
             reasoning_effort,
             bypass_proxy_cache,
+            service_tier,
         })
     }
 

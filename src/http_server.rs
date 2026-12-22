@@ -370,6 +370,7 @@ mod tests {
                 model: "test".into(),
                 reasoning_effort: None,
                 bypass_proxy_cache: false,
+                service_tier: None,
             },
             feedback_store: FeedbackStore::new(private_store_path("quorum-http-test.jsonl")),
             llm_reviewer: None,
