@@ -161,8 +161,8 @@ pub struct SkillExecutorConfig {
     pub max_calls_per_review: u64,
     pub audit_writer: Option<Arc<AuditWriter<SkillInvocationRecord>>>,
     /// The run's section (`pipeline::run_section`: the PR description,
-    /// #815, and the whole diff, #800), the same for every cell of the run;
-    /// `None` without one.
+    /// #815, and the whole diff, #800), the same for every cell of the run
+    /// (with the related diff, #928, of the file); `None` without one.
     pub whole_diff: Option<Arc<str>>,
     /// Shared by every `execute_matrix` call of one run, so the run's first
     /// cell goes alone (#847). A fresh one per call warms nothing.
@@ -177,8 +177,9 @@ pub struct SkillExecutorConfig {
 /// only when a request finishes. When every file's first call went out at
 /// once, none could read the prefix another was writing: measured, those
 /// first calls were 1.73M of ~2.0M uncached input tokens. One call's
-/// latency buys the rest a cache hit. With one cell, or one file reviewed
-/// sequentially, nothing ever waits.
+/// latency buys the rest a cache hit. With the related diff (#928) the
+/// shared prefix is only the base prompt and the PR description. With one
+/// cell, or one file reviewed sequentially, nothing ever waits.
 #[derive(Debug)]
 pub struct CacheWarmup(std::sync::Once);
 
@@ -328,7 +329,7 @@ pub struct CellSpec {
     pub context: Option<String>,
     /// The run's section (the PR description, #815, and the whole diff,
     /// #800), shown before the context and the code: the same bytes in
-    /// every cell of the run.
+    /// every cell of the run (with the related diff, #928, of the file).
     pub whole_diff: Option<Arc<str>>,
     /// This axis's Context7 docs (#843), rendered after its instructions in
     /// the user message, so the system message stays axis-independent.
@@ -573,7 +574,8 @@ pub(crate) fn execute_cell(
     };
     // #800: the whole diff comes first, right after the base prompt, so the
     // base prompt and this section are one prefix every cell of the run
-    // shares, which the provider caches.
+    // shares (with the related diff, #928, every cell of the file), which
+    // the provider caches.
     let code_section = match cell.whole_diff.as_deref() {
         Some(whole) => format!("{whole}\n{code_section}"),
         None => code_section,

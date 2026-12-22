@@ -2058,13 +2058,7 @@ fn whole_diff_for_run(
     let Some(first) = files.first() else {
         return Ok(None);
     };
-    let root = pipeline::diff_root(first);
-    if files.iter().any(|f| pipeline::diff_root(f) != root) {
-        eprintln!(
-            "Note: the reviewed files are in more than one repository; the whole diff reads the changed files under {} only",
-            redact::for_log(&root.display().to_string(), 1024)
-        );
-    }
+    let root = announced_diff_root(first, files);
     let Some(whole) = pipeline::whole_diff(diff, &root, files, exclude)? else {
         return Ok(None);
     };
@@ -2078,9 +2072,30 @@ fn whole_diff_for_run(
     } else {
         eprintln!("Note: no whole diff is sent: none of the changed files could be shown");
     }
-    if !whole.not_shown.is_empty() {
-        let list: Vec<String> = whole
-            .not_shown
+    announce_not_shown(&whole.not_shown);
+    Ok(whole.section)
+}
+
+/// The root the change's files are read under: the first reviewed file's.
+/// Said on stderr when the reviewed files have more than one.
+fn announced_diff_root(
+    first: &std::path::Path,
+    files: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    let root = pipeline::diff_root(first);
+    if files.iter().any(|f| pipeline::diff_root(f) != root) {
+        eprintln!(
+            "Note: the reviewed files are in more than one repository; the whole diff reads the changed files under {} only",
+            redact::for_log(&root.display().to_string(), 1024)
+        );
+    }
+    root
+}
+
+/// The stderr note naming the changed files a run cannot show in full.
+fn announce_not_shown(not_shown: &[(String, String)]) {
+    if !not_shown.is_empty() {
+        let list: Vec<String> = not_shown
             .iter()
             .map(|(p, why)| format!("{} ({why})", redact::for_log(p, 512)))
             .collect();
@@ -2090,7 +2105,57 @@ fn whole_diff_for_run(
             list.join(", ")
         );
     }
-    Ok(whole.section)
+}
+
+/// The run's related diff (#928), in place of [`whole_diff_for_run`]: the
+/// same files under the same `exclude`, read and compared once. Announced
+/// on stderr with the range over the reviewed files, the related hunks that
+/// did not fit, and the files no section shows.
+fn related_diff_for_run(
+    diff: &quorum::diff::ParsedDiff,
+    files: &[std::path::PathBuf],
+    exclude: &dyn Fn(&std::path::Path, &str) -> bool,
+) -> anyhow::Result<Option<pipeline::RelatedDiff>> {
+    let Some(first) = files.first() else {
+        return Ok(None);
+    };
+    let root = announced_diff_root(first, files);
+    let Some(related) = pipeline::RelatedDiff::build(diff, &root, files, exclude)? else {
+        return Ok(None);
+    };
+    let sections: Vec<_> = files.iter().map(|f| (f, related.section_for(f))).collect();
+    let range = |of: &dyn Fn(&pipeline::RelatedSection) -> usize| {
+        let all = || sections.iter().map(|(_, s)| of(s));
+        let (low, high) = (all().min().unwrap_or(0), all().max().unwrap_or(0));
+        if low == high {
+            low.to_string()
+        } else {
+            format!("{low} to {high}")
+        }
+    };
+    eprintln!(
+        "Related diff: each file's model calls get the hunks of {} of the {} changed file(s) and the rest by name, {} bytes (--no-whole-diff turns it off)",
+        range(&|s| s.shown),
+        related.changed(),
+        range(&|s| s.section.len())
+    );
+    for (file, section) in &sections {
+        if !section.over_cap.is_empty() {
+            let over: Vec<String> = section
+                .over_cap
+                .iter()
+                .map(|p| redact::for_log(p, 512))
+                .collect();
+            eprintln!(
+                "Note: the related diff for {} names {} related file(s) without their hunks, over the size cap: {}",
+                redact::for_log(&file.display().to_string(), 512),
+                over.len(),
+                over.join(", ")
+            );
+        }
+    }
+    announce_not_shown(&related.not_shown());
+    Ok(Some(related))
 }
 
 /// The PR's title and description for the run's section (#815): read from
@@ -3926,6 +3991,15 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             return 3;
         }
     };
+    // The related diff (#928): QUORUM_RELATED_DIFF=1, every mode. Read once
+    // per run; a value other than 0 or 1 is exit 3.
+    let related_diff = match pipeline::related_diff(env_lossy) {
+        Ok(on) => on,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
     // How many tool calls `--deep` runs per file: --deep-tool-calls, else
     // QUORUM_DEEP_TOOL_CALLS, else 10. Read once per run; an invalid value
     // is exit 3 before any file is reviewed.
@@ -4295,13 +4369,29 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let scopes = repo_scopes.clone();
         let exclude =
             move |file: &std::path::Path, source: &str| scopes.whole_diff_excludes(file, source);
-        match whole_diff_for_run(&diff, &opts.files, &exclude) {
+        // #928: with the related diff there is no section shared by every
+        // file; `PipelineConfig::section_for` renders each file's.
+        let built = if related_diff {
+            related_diff_for_run(&diff, &opts.files, &exclude).map(|related| {
+                pipeline_cfg.related_diff = related.map(std::sync::Arc::new);
+                None
+            })
+        } else {
+            whole_diff_for_run(&diff, &opts.files, &exclude)
+        };
+        match built {
             Ok(section) => whole = section,
             Err(e) => {
                 eprintln!("Error: whole diff: {e}. Pass --no-whole-diff to review without it.");
                 return 3;
             }
         }
+    }
+    if related_diff && opts.no_whole_diff && pipeline_cfg.parsed_diff.is_some() {
+        eprintln!(
+            "Note: --no-whole-diff outranks {}: no other file's hunks are sent.",
+            pipeline::ENV_RELATED_DIFF
+        );
     }
     pipeline_cfg.whole_diff = pipeline::run_section(pr_description.as_ref(), whole.as_deref());
 
@@ -4465,7 +4555,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let hydration =
                     deep_hydration(file_path, &source, lang, &parse_cache, &pipeline_cfg);
                 let agent_cfg = agent::AgentConfig {
-                    whole_diff: pipeline_cfg.whole_diff.clone(),
+                    whole_diff: pipeline_cfg.section_for(file_path),
                     candidates: deep_candidates,
                     max_tool_calls: deep_tool_calls,
                     project_notes: repo_scopes.with_notes(file_path, None),
@@ -4645,7 +4735,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             max_tokens_per_review: 500_000,
                             max_calls_per_review: 50,
                             audit_writer: skill_audit_writer.clone(),
-                            whole_diff: pipeline_cfg.whole_diff.clone(),
+                            whole_diff: pipeline_cfg.section_for(file_path),
                             warmup: cache_warmup.clone(),
                         };
                         let mut axes_fc = if file_skills.is_empty() {
@@ -4906,7 +4996,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     let hydration =
                         deep_hydration(&file_path, &source, lang, &parse_cache, &pipeline_cfg);
                     let agent_cfg = agent::AgentConfig {
-                        whole_diff: pipeline_cfg.whole_diff.clone(),
+                        whole_diff: pipeline_cfg.section_for(&file_path),
                         candidates: deep_candidates,
                         max_tool_calls: deep_tool_calls,
                         project_notes: repo_scopes.with_notes(&file_path, None),
@@ -5060,7 +5150,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     max_tokens_per_review: 500_000,
                                     max_calls_per_review: 50,
                                     audit_writer: skill_audit_writer.clone(),
-                                    whole_diff: pipeline_cfg.whole_diff.clone(),
+                                    whole_diff: pipeline_cfg.section_for(&file_path),
                                     warmup: cache_warmup.clone(),
                                 };
                                 let mut axes_fc = if file_skills.is_empty() {
