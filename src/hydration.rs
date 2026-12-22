@@ -237,10 +237,10 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
             .collect();
         for (text, removed) in [(f.source, false), (f.removed, true), (&closed, true)] {
             let found = crate::symbol_index::outline_named(f.path, text, |n| used.contains(n));
-            // An indented value on a line of its own is a function's local,
-            // `    const r = old(`, which no other file can name.
+            // An indented value that is one only once closed is a function's
+            // local, `    const r = old(`, which no other file can name.
             let local = |d: &crate::symbol_index::Definition| {
-                removed
+                std::ptr::eq(text, closed.as_str())
                     && d.body.starts_with(char::is_whitespace)
                     && !is_function_kind(&d.kind)
                     && !is_type_kind(&d.kind)
@@ -3149,6 +3149,8 @@ mod related_files_tests {
             ("    const r = old_total(", false),
             ("    const r = old_total({", false),
             ("export const r = old_total(", true),
+            // Whole as removed: it may be inside a module.
+            ("    export const r = 1;", true),
         ] {
             let files = [
                 ("src/a.ts", "export const q = 1;\n", removed),
