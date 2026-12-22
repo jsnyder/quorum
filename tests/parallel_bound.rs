@@ -115,6 +115,37 @@ fn deep_parallel_two_over_four_files_never_has_more_than_two_model_calls_in_flig
     assert!(peak >= 2, "--deep files ran one at a time");
 }
 
+/// The staged standard review (#938) sends its requests through the same
+/// bound: two per file, at most two in flight.
+#[test]
+fn staged_parallel_two_over_four_files_never_has_more_than_two_model_calls_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let files = small_files(tmp.path(), 4);
+    let home = tempfile::tempdir().unwrap();
+
+    let (out, stub) =
+        support::with_cassette_in_flight(home.path(), "staged_lenses", HOLD, |mut cmd| {
+            cmd.env("QUORUM_STAGED", "1")
+                .args(["review", "--json", "--skip-context7"])
+                .args(["--parallel", "2"])
+                .args(&files)
+                .output()
+                .unwrap()
+        });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "review failed: {stderr}"
+    );
+    assert_eq!(stub.total(), 8, "two requests per file: {stderr}");
+    let peak = stub.max_in_flight();
+    assert!(
+        peak <= 2,
+        "--parallel 2 had {peak} staged calls in flight at once"
+    );
+    assert!(peak >= 2, "staged files ran one at a time");
+}
+
 #[test]
 fn a_single_file_parallel_one_run_sends_its_context7_searches_one_at_a_time() {
     let proj = tempfile::tempdir().unwrap();

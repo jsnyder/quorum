@@ -1487,9 +1487,13 @@ impl OpenAiClient {
     ) -> anyhow::Result<ChatTurn> {
         let mut body = serde_json::json!({
             "model": model,
-            "messages": messages,
-            "tools": tools
+            "messages": messages
         });
+        // A request that offers none has no `tools` (the stages, #938); the
+        // turn that ends the `--deep` loop sends the empty list it always has.
+        if !tools.is_null() {
+            body["tools"] = tools.clone();
+        }
         if supports_temperature(model) {
             body["temperature"] = serde_json::json!(0.3);
         }

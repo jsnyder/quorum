@@ -151,6 +151,28 @@ fn staged_deep_review_sends_no_secret_a_lookup_returned() {
     );
 }
 
+/// The staged standard review (#938) shows the file in both of its requests.
+#[test]
+fn staged_standard_review_sends_no_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let subject = write_leaky_source(tmp.path());
+    let (_out, sent) = support::with_cassette(tmp.path(), "staged_lenses", |mut cmd| {
+        cmd.env("QUORUM_STAGED", "1")
+            .args(["review", "--no-cache", "--skip-context7"])
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+    assert_no_canary("staged", &bodies);
+    let shown = bodies.iter().filter(|b| b.contains("let api_key"));
+    assert_eq!(
+        shown.count(),
+        2,
+        "both show the line, or this proves little"
+    );
+}
+
 /// The Responses API is a wholly different body shape -- `instructions` and
 /// `input` rather than `messages` -- reached only by codex models. A
 /// key-based redactor that only knew about `messages` would leak here.
