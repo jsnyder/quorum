@@ -879,7 +879,8 @@ fn tag_findings(
 // Helper: sanitize_finding_fields
 // ---------------------------------------------------------------------------
 
-fn sanitize_finding_fields(findings: &mut [Finding]) {
+/// Model text as the outputs may show it. Also the stages' (#938).
+pub fn sanitize_finding_fields(findings: &mut [Finding]) {
     for f in findings.iter_mut() {
         f.title = sanitize_output(&f.title);
         f.description = sanitize_output(&f.description);

@@ -1,0 +1,24 @@
+{
+  "id": "chatcmpl-quorum-test-cassette-staged-lenses",
+  "object": "chat.completion",
+  "created": 1746000000,
+  "model": "gpt-5.6",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "{\"candidates\": [{\"line\": 2, \"mechanism\": \"the result of fs::write is dropped\", \"evidence\": \"line 2\", \"category\": \"reliability\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 4, \"mechanism\": \"nothing asserts the returned size\", \"evidence\": \"line 4\", \"category\": \"Testing Antipatterns\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 3, \"mechanism\": \"the length is computed on every call\", \"evidence\": \"line 3\", \"category\": \"performance\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 1, \"mechanism\": \"save() does two things\", \"evidence\": \"line 1\", \"category\": \"readability\", \"lookups\": [{\"definition\": \"save\"}]}], \"verdicts\": [{\"candidate\": 1, \"verdict\": \"confirmed\", \"reason\": \"r\", \"finding\": {\"title\": \"Result of fs::write is discarded, so a failed write goes unnoticed\", \"description\": \"Synthetic: the result of fs::write is dropped.\", \"severity\": \"high\", \"category\": \"logic\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9}}, {\"candidate\": 2, \"verdict\": \"confirmed\", \"reason\": \"r\", \"finding\": {\"title\": \"The returned size is never asserted\", \"description\": \"Synthetic: nothing asserts the returned size.\", \"severity\": \"critical\", \"category\": \"logic\", \"line_start\": 4, \"line_end\": 4, \"confidence\": 0.9}}, {\"candidate\": 3, \"verdict\": \"confirmed\", \"reason\": \"r\", \"finding\": {\"title\": \"Length recomputed on every call\", \"description\": \"Synthetic: the length is computed on every call.\", \"severity\": \"critical\", \"category\": \"logic\", \"line_start\": 3, \"line_end\": 3, \"confidence\": 0.9}}, {\"candidate\": 4, \"verdict\": \"unconfirmed\", \"reason\": \"r\", \"finding\": {\"title\": \"save() does two things\", \"description\": \"Synthetic: save() does two things.\", \"severity\": \"high\", \"category\": \"logic\", \"line_start\": 1, \"line_end\": 1, \"confidence\": 0.9}}]}"
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 412,
+    "completion_tokens": 87,
+    "total_tokens": 499,
+    "prompt_tokens_details": {
+      "cached_tokens": 300
+    }
+  }
+}

@@ -749,7 +749,10 @@ pub struct ReviewOpts {
     /// named set: `default` (the code-mode set: correctness, security,
     /// testing-antipatterns) or `audit` (all six). Names mix with axes:
     /// `default,performance`. Overrides the mode-based axis resolution, so
-    /// `--mode plan --axes default` runs the code axes on prose.
+    /// `--mode plan --axes default` runs the code axes on prose. With
+    /// QUORUM_STAGED=1 the axes are not requests of their own: one request
+    /// lists suspected defects under them and one checks those, and --deep
+    /// takes --axes too.
     #[arg(long, value_delimiter = ',')]
     pub axes: Vec<String>,
 

@@ -151,6 +151,8 @@ def test_a_run_without_verify_turns_records_no_verdicts():
               '{"line_start": 11, "line_end": 11, "title": "Unconfirmed: x", "reasoning": "confirmed: y"}]}]')
     single = run_cases.result_from_run(CASE, WT, proc(1, stdout=stdout), "audit")
     assert [f["verdict"] for f in single["all"]] == [None]
-    deep = run_cases.result_from_run(
-        CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 1; ..."), "audit")
-    assert [f["verdict"] for f in deep["all"]] == ["unconfirmed"]
+    # The stages (QUORUM_STAGED=1, #938) name their line after themselves.
+    for flow in ("Deep", "Staged"):
+        run = run_cases.result_from_run(
+            CASE, WT, proc(1, stdout=stdout, stderr=f"{flow} candidates: src/a.rs: candidates 1; ..."), "audit")
+        assert [f["verdict"] for f in run["all"]] == ["unconfirmed"], flow

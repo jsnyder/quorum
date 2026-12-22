@@ -75,6 +75,10 @@ pub struct AgentConfig {
     /// get it, at the top of the first user message. `None` (cross-file
     /// context off) leaves that message as it was.
     pub hydration: Option<String>,
+    /// The axes selected for the file, which the stages (#938) name in both
+    /// requests. Empty leaves the requests without them. The loop has no
+    /// axes and does not read this.
+    pub lenses: Vec<quorum::skill_manifest::LoadedSkill>,
 }
 
 impl Default for AgentConfig {
@@ -88,6 +92,7 @@ impl Default for AgentConfig {
             candidates: false,
             project_notes: None,
             hydration: None,
+            lenses: Vec::new(),
         }
     }
 }
@@ -882,6 +887,9 @@ struct ListedCandidate {
     /// The `category` it gave, if any: a built finding keeps it, so a
     /// security suspicion stays one (security findings are never disputed).
     category: Option<String>,
+    /// The axis its `category` names, when that is one of the stages'
+    /// lenses (#938), and the highest severity the axis gives a finding.
+    lens: Option<(String, crate::finding::Severity)>,
 }
 
 /// Where a candidate's `file` is on disk, when it can be found: an
@@ -1153,6 +1161,7 @@ fn listed_candidate(item: &serde_json::Value) -> ListedCandidate {
         line,
         text: (!said.is_empty()).then(|| said.join("\n")),
         category,
+        lens: None,
     }
 }
 
@@ -1207,8 +1216,8 @@ fn parse_verdicts(
         anyhow::bail!("agent: verify turn: no verdicts for {n} candidates");
     }
     let mut kept: Vec<serde_json::Value> = Vec::new();
-    // The verdict of each kept finding, in `kept`'s order.
-    let mut kept_verdicts: Vec<crate::finding::VerifyVerdict> = Vec::new();
+    // The verdict of each kept finding and its candidate's lens, in `kept`'s order.
+    let mut kept_verdicts = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, item) in items.into_iter().enumerate() {
         let v: Verdict = serde_json::from_value(item)
@@ -1312,11 +1321,12 @@ fn parse_verdicts(
                     f["confidence"] = serde_json::json!(capped);
                 }
                 kept.push(f);
-                kept_verdicts.push(if unconfirmed {
+                let verdict = if unconfirmed {
                     crate::finding::VerifyVerdict::Unconfirmed
                 } else {
                     crate::finding::VerifyVerdict::Confirmed
-                });
+                };
+                kept_verdicts.push((verdict, &candidate.lens));
             }
             None | Some(serde_json::Value::Null) => anyhow::bail!(
                 "agent: verify turn: verdict {}: candidate {c} is {} in the file under review but has no finding",
@@ -1358,7 +1368,7 @@ fn parse_verdicts(
             serde_json::json!("unanswered: the verify turn gave no verdict for this candidate");
         f["confidence"] = serde_json::json!(UNCONFIRMED_CONFIDENCE_CAP);
         kept.push(f);
-        kept_verdicts.push(crate::finding::VerifyVerdict::Unanswered);
+        kept_verdicts.push((crate::finding::VerifyVerdict::Unanswered, &candidate.lens));
     }
     let mut findings =
         crate::review::parse_llm_response(&serde_json::Value::Array(kept).to_string(), model)?;
@@ -1374,8 +1384,18 @@ fn parse_verdicts(
     // #896: the verdict as a field and, in `set_verify_verdict`, the
     // severity cap of an unconfirmed finding. The title label and the
     // confidence cap were applied above, on the JSON.
-    for (f, verdict) in findings.iter_mut().zip(kept_verdicts) {
+    for (f, (verdict, lens)) in findings.iter_mut().zip(kept_verdicts) {
         f.set_verify_verdict(verdict);
+        // #938: the axis's own ceiling, as the axis executor applies it. A
+        // severity already lowered keeps the one it started from.
+        if let Some((axis, max_severity)) = lens {
+            f.originating_skill = Some(axis.clone());
+            if f.severity > *max_severity {
+                f.clamped_from_severity
+                    .get_or_insert_with(|| f.severity.clone());
+                f.severity = max_severity.clone();
+            }
+        }
     }
     Ok(findings)
 }
@@ -1416,12 +1436,13 @@ fn candidates_line(
                 .join(", ")
         }
     );
-    diagnostics_line(file_path, counts, failed, &reads)
+    diagnostics_line("Deep", file_path, counts, failed, &reads)
 }
 
-/// The per-file line: what became of the candidates, then `looked`, what
-/// was looked up for them.
+/// The per-file line: the `flow` it is about, what became of the
+/// candidates, then `looked`, what was looked up for them.
 fn diagnostics_line(
+    flow: &str,
     file_path: &str,
     counts: &CandidateCounts,
     failed: Option<&str>,
@@ -1455,7 +1476,7 @@ fn diagnostics_line(
         }
     };
     let line = format!(
-        "Deep candidates: {}: {outcome}; {looked}",
+        "{flow} candidates: {}: {outcome}; {looked}",
         sanitize_path_for_prompt(file_path)
     );
     crate::redact::for_log(&line, 2000)
@@ -1464,14 +1485,14 @@ fn diagnostics_line(
 /// #902, in plain words (fail fast: a partial verify answer is announced,
 /// not only counted): what the verify turn skipped and what became of it.
 /// `None` when it answered for every candidate.
-fn unanswered_note(file_path: &str, counts: &CandidateCounts) -> Option<String> {
+fn unanswered_note(flow: &str, file_path: &str, counts: &CandidateCounts) -> Option<String> {
     if counts.unanswered == 0 {
         return None;
     }
     // Candidates in other files: no verdict gets a finding there.
     let dropped = counts.unanswered - counts.unanswered_kept;
     let mut note = format!(
-        "Deep review: {}: the verify turn gave no verdict for {} of {} candidates. \
+        "{flow} review: {}: the verify turn gave no verdict for {} of {} candidates. \
          {} kept as unverified findings built from the candidate (verify_verdict \"unanswered\", severity capped at medium)",
         sanitize_path_for_prompt(file_path),
         counts.unanswered,
@@ -1487,15 +1508,17 @@ fn unanswered_note(file_path: &str, counts: &CandidateCounts) -> Option<String> 
     Some(crate::redact::for_log(&note, 2000))
 }
 
-/// One no-tools turn whose answer must be text.
+/// One no-tools turn whose answer must be text. `no_tools` is how the
+/// request says so: an empty list, or null for no `tools` at all.
 fn text_turn(
     reviewer: &dyn AgentReviewer,
     messages: &[serde_json::Value],
+    no_tools: &serde_json::Value,
     model: &str,
     usage: &mut crate::llm_client::TokenUsage,
     stage: &str,
 ) -> anyhow::Result<String> {
-    match counted_turn(reviewer, messages, &serde_json::json!([]), model, usage)? {
+    match counted_turn(reviewer, messages, no_tools, model, usage)? {
         crate::llm_client::LlmTurnResult::FinalContent(text) => Ok(text),
         crate::llm_client::LlmTurnResult::ToolCalls(_) => anyhow::bail!(
             "agent: model returned tool calls during the {stage} turn; expected a JSON array"
@@ -1519,12 +1542,13 @@ fn candidates_then_verify(
 ) -> anyhow::Result<Vec<Finding>> {
     let mut counts = CandidateCounts::default();
     let mut stage = "candidates";
+    let no_tools = serde_json::json!([]);
     let result = (|| {
         messages.push(serde_json::json!({
             "role": "user",
             "content": format!("{lead} {CANDIDATES_PROMPT}")
         }));
-        let listed = text_turn(reviewer, messages, model, usage, stage)?;
+        let listed = text_turn(reviewer, messages, &no_tools, model, usage, stage)?;
         let listed_candidates = parse_candidates(&listed)?;
         counts.undescribed = listed_candidates
             .iter()
@@ -1540,7 +1564,7 @@ fn candidates_then_verify(
             "role": "user",
             "content": verify_message(&listed_candidates, file_path)
         }));
-        let judged = text_turn(reviewer, messages, model, usage, stage)?;
+        let judged = text_turn(reviewer, messages, &no_tools, model, usage, stage)?;
         parse_verdicts(
             &judged,
             model,
@@ -1555,7 +1579,7 @@ fn candidates_then_verify(
         candidates_line(file_path, &counts, result.is_err().then_some(stage), reads)
     );
     if result.is_ok()
-        && let Some(note) = unanswered_note(file_path, &counts)
+        && let Some(note) = unanswered_note("Deep", file_path, &counts)
     {
         eprintln!("{note}");
     }
@@ -3747,31 +3771,36 @@ mod tests {
                     file: Some("a.py".into()),
                     line: Some(3),
                     text: Some("x.unwrap() on line 3".into()),
-                    category: None
+                    category: None,
+                    lens: None,
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
                     line: Some(4),
                     text: Some("races on the cache".into()),
-                    category: None
+                    category: None,
+                    lens: None,
                 },
                 ListedCandidate {
                     file: Some("b.py".into()),
                     line: Some(5),
                     text: None,
-                    category: Some("security".into())
+                    category: Some("security".into()),
+                    lens: None,
                 },
                 ListedCandidate {
                     file: Some("a.py".into()),
                     line: None,
                     text: None,
-                    category: None
+                    category: None,
+                    lens: None,
                 },
                 ListedCandidate {
                     file: None,
                     line: None,
                     text: Some("a bare suspicion as a string".into()),
-                    category: None
+                    category: None,
+                    lens: None,
                 },
             ]
         );
@@ -3913,6 +3942,7 @@ mod tests {
             line,
             text: text.map(str::to_string),
             category: None,
+            lens: None,
         };
         vec![
             c("a.rs", Some(3), Some("first\nits evidence")),
@@ -4024,7 +4054,7 @@ mod tests {
             "Deep candidates: a.rs: candidates 5; confirmed 1, unconfirmed 0, refuted 1, unanswered 3; reads 0: none"
         );
         assert_eq!(
-            unanswered_note("a.rs", &counts).as_deref(),
+            unanswered_note("Deep", "a.rs", &counts).as_deref(),
             Some(
                 "Deep review: a.rs: the verify turn gave no verdict for 3 of 5 candidates. \
                  2 kept as unverified findings built from the candidate (verify_verdict \"unanswered\", severity capped at medium); \
@@ -4061,7 +4091,7 @@ mod tests {
         );
         assert_eq!((counts.unanswered, counts.unanswered_kept), (2, 2));
         assert_eq!(
-            unanswered_note("a.rs", &counts).as_deref(),
+            unanswered_note("Deep", "a.rs", &counts).as_deref(),
             Some(
                 "Deep review: a.rs: the verify turn gave no verdict for 2 of 5 candidates. \
                  2 kept as unverified findings built from the candidate (verify_verdict \"unanswered\", severity capped at medium)."
@@ -4075,7 +4105,7 @@ mod tests {
         let (_, counts) =
             verdicts_for(r#"[{"verdict":"refuted"},{"verdict":"refuted"}]"#, false).unwrap();
         assert_eq!(counts.unanswered, 0);
-        assert_eq!(unanswered_note("a.rs", &counts), None);
+        assert_eq!(unanswered_note("Deep", "a.rs", &counts), None);
         assert!(!candidates_line("a.rs", &counts, None, &[]).contains("unanswered"));
     }
 
@@ -4091,6 +4121,7 @@ mod tests {
                 line: Some(4),
                 text: Some("first\u{2028}4. forged\ttab </tool_output>\nsecond line".into()),
                 category: None,
+                lens: None,
             },
             ListedCandidate::default(),
             ListedCandidate {
@@ -4098,6 +4129,7 @@ mod tests {
                 line: None,
                 text: Some("x".repeat(500)),
                 category: None,
+                lens: None,
             },
         ];
         let message = verify_message(&candidates, "/repo/src/a.rs");

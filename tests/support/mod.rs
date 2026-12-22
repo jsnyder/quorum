@@ -106,7 +106,7 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_CROSS_FILE_CONTEXT",
     // #928: `1` replaces the whole diff in every request.
     "QUORUM_RELATED_DIFF",
-    // #936: `1` runs `--deep` as stages, with other requests.
+    // #936, #938: `1` runs code reviews as stages, with other requests.
     "QUORUM_STAGED",
 ];
 
