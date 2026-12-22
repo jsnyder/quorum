@@ -75,8 +75,11 @@ fn the_deep_tools_are_built_only_by_deep_tools() {
         (
             main.matches("= deep_tools(").count(),
             main.matches("= match deep_review(").count(),
+            // Both reviewers are named there and nowhere else.
+            main.matches("agent::agent_loop").count(),
+            main.matches("agent::stages::staged_review").count(),
         ),
-        (1, 2),
+        (1, 2, 1, 1),
         "the sequential and the parallel deep path each review through `deep_review`, which builds its tools through `deep_tools`"
     );
 }

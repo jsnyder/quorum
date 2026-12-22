@@ -159,7 +159,9 @@ impl Candidates {
 }
 
 /// Read the candidates answer. The candidates are read as the loop reads
-/// them; a lookup that cannot be read is kept as text, never an error.
+/// them, but with each mechanism on one line: the roster shows a candidate's
+/// first line, and the verifier has no conversation above it to find the rest
+/// in. A lookup that cannot be read is kept as text, never an error.
 pub(crate) fn read_candidates(answer: &str) -> anyhow::Result<Candidates> {
     let mut items = candidate_items(answer)?;
     let asked = items
@@ -172,6 +174,15 @@ pub(crate) fn read_candidates(answer: &str) -> anyhow::Result<Candidates> {
             },
         )
         .collect();
+    for item in &mut items {
+        let claim = match item {
+            serde_json::Value::Object(o) => o.get_mut("mechanism"),
+            bare => Some(bare),
+        };
+        if let Some(serde_json::Value::String(claim)) = claim {
+            *claim = claim.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
     Ok(Candidates {
         listed: items.iter().map(listed_candidate).collect(),
         asked,
@@ -296,7 +307,7 @@ pub(crate) fn run_lookups(
                     match tools.look_up(lookup.tool, &lookup.args, share) {
                         Ok(text) => {
                             bytes = bytes.saturating_sub(text.len());
-                            if crate::tools::found_nothing(&text) {
+                            if crate::tools::found_nothing(lookup.tool, &text) {
                                 Outcome::Empty(text)
                             } else {
                                 Outcome::Returned(text)
@@ -763,6 +774,24 @@ mod tests {
             1,
             "a lone lookup is a list of one"
         );
+    }
+
+    /// The verifier has only the roster line, so all of a claim is on it.
+    #[test]
+    fn a_claim_of_several_lines_reaches_the_verifier_whole() {
+        let answer = json!([
+            {"line": 3, "mechanism": "The cache is stale.\nRefresh never clears it.", "evidence": "line 9 says so"},
+            "Bare claim.\n\nIts reason.",
+        ]);
+        let candidates = read_candidates(&answer.to_string()).unwrap();
+        let sent = verify_request("S", "src/a.rs", &candidates, &Evidence::default());
+        for claim in [
+            "The cache is stale. Refresh never clears it.\n",
+            "Bare claim. Its reason.\n",
+        ] {
+            assert!(user(&sent).contains(claim), "{}", user(&sent));
+        }
+        assert!(!user(&sent).contains("line 9 says so"));
     }
 
     /// With no lookups to run the answer is not asked for any: the setting

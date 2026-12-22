@@ -237,7 +237,15 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
             .collect();
         for (text, removed) in [(f.source, false), (f.removed, true), (&closed, true)] {
             let found = crate::symbol_index::outline_named(f.path, text, |n| used.contains(n));
-            for d in found.unwrap_or_default() {
+            // An indented value on a line of its own is a function's local,
+            // `    const r = old(`, which no other file can name.
+            let local = |d: &crate::symbol_index::Definition| {
+                removed
+                    && d.body.starts_with(char::is_whitespace)
+                    && !is_function_kind(&d.kind)
+                    && !is_type_kind(&d.kind)
+            };
+            for d in found.unwrap_or_default().into_iter().filter(|d| !local(d)) {
                 let all = defined.entry(d.name.clone()).or_default();
                 all.push((i, d, removed));
             }
@@ -3129,6 +3137,29 @@ mod related_files_tests {
                     removed,
                 });
             assert!(related_files(&files)[0].contains(&1), "{removed}");
+        }
+    }
+
+    /// A removed line alone does not say it was inside a function; its
+    /// indentation does.
+    #[test]
+    fn a_removed_local_variable_is_no_definition() {
+        let user = "import { r } from \"./elsewhere\";\nr();\n";
+        for (removed, related) in [
+            ("    const r = old_total(", false),
+            ("    const r = old_total({", false),
+            ("export const r = old_total(", true),
+        ] {
+            let files = [
+                ("src/a.ts", "export const q = 1;\n", removed),
+                ("src/b.ts", user, ""),
+            ]
+            .map(|(p, source, removed)| SourceFile {
+                path: Path::new(p),
+                source,
+                removed,
+            });
+            assert_eq!(related_files(&files)[0].contains(&1), related, "{removed}");
         }
     }
 

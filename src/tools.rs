@@ -137,26 +137,34 @@ impl ModelExclusions {
 const NO_MATCHES: &str = "No matches found.";
 /// `grep`'s `path_glob` selected no file.
 const NO_FILES_IN_GLOB: &str = "No files match path_glob";
+/// How that notice ends.
+const IN_GLOB_HELP: &str = "('src/**' is everything under src).";
 /// How `find_definition` ends the notice before its literal fallback.
 const NOT_DEFINITIONS: &str = "not definitions:";
 
 /// Whether a tool's output says it ran and there was nothing to show: no
 /// match (for `find_definition`, no literal match either), an empty file, a
 /// range outside the file. Lines the scan limit kept it from reaching are not
-/// nothing. File content cannot look like it: a line read
-/// starts with its number and a match with its path.
-pub fn found_nothing(output: &str) -> bool {
-    [
-        NO_MATCHES,
-        NO_FILES_IN_GLOB,
-        "[file is empty]",
-        "[end_line ",
-    ]
-    .iter()
-    .any(|says| output.starts_with(says))
-        || (output.starts_with("[start_line ") && output.contains(" is past end of file "))
-        || (output.starts_with("No definition of ")
-            && output.contains(&format!("{NOT_DEFINITIONS}\n{NO_MATCHES}")))
+/// nothing. `output` is `tool`'s, since a match starts with its file's path,
+/// which can be any text; a line read starts with its number.
+pub fn found_nothing(tool: &str, output: &str) -> bool {
+    let first = output.lines().next().unwrap_or_default();
+    match tool {
+        "grep" => {
+            first == NO_MATCHES
+                || (first.starts_with(NO_FILES_IN_GLOB) && first.ends_with(IN_GLOB_HELP))
+        }
+        "read_file" => {
+            first == "[file is empty]"
+                || first.starts_with("[end_line ")
+                || (first.starts_with("[start_line ") && first.contains(" is past end of file "))
+        }
+        "find_definition" => {
+            first.starts_with("No definition of ")
+                && output.contains(&format!("{NOT_DEFINITIONS}\n{NO_MATCHES}"))
+        }
+        _ => false,
+    }
 }
 
 /// What the model is told when it asks for a file the repository keeps from
@@ -729,7 +737,7 @@ impl ToolRegistry {
             let raw = args["path_glob"].as_str().unwrap_or_default();
             return Ok(truncate(
                 &format!(
-                    "{NO_FILES_IN_GLOB} '{raw}'. With no '/' it is matched against the file name in any directory; with one, against the path from the tool root ('src/**' is everything under src)."
+                    "{NO_FILES_IN_GLOB} '{raw}'. With no '/' it is matched against the file name in any directory; with one, against the path from the tool root {IN_GLOB_HELP}"
                 ),
                 max_output_bytes,
             ));
@@ -1197,9 +1205,23 @@ mod tests {
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("a.rs"), "// No matches found.\nfn a() {}\n").unwrap();
         std::fs::write(dir.path().join("empty.rs"), "").unwrap();
+        // A match starts with its file's name, whatever that is.
+        for name in ["No matches found.rs", "No files match path_glob.rs"] {
+            std::fs::write(dir.path().join(name), format!("let {} = 1;\n", &name[3..5])).unwrap();
+        }
+        for name in [
+            "[file is empty].rs",
+            "[end_line 1.rs",
+            "[start_line 1 is past end of file .rs",
+        ] {
+            std::fs::write(dir.path().join(name), "in_brackets\n").unwrap();
+        }
         let tools = ToolRegistry::new(dir.path());
         for (tool, args, nothing) in [
             ("grep", serde_json::json!({"pattern": "zz"}), true),
+            ("grep", serde_json::json!({"pattern": "let ma"}), false),
+            ("grep", serde_json::json!({"pattern": "let fi"}), false),
+            ("grep", serde_json::json!({"pattern": "in_brackets"}), false),
             (
                 "grep",
                 serde_json::json!({"pattern": "fn", "path_glob": "*.py"}),
@@ -1228,7 +1250,11 @@ mod tests {
             ("find_definition", serde_json::json!({"name": "a"}), false),
         ] {
             let output = tools.look_up(tool, &args, 5000).unwrap();
-            assert_eq!(found_nothing(&output), nothing, "{tool} {args}: {output}");
+            assert_eq!(
+                found_nothing(tool, &output),
+                nothing,
+                "{tool} {args}: {output}"
+            );
         }
         // Not reached is not nothing there.
         std::fs::write(dir.path().join("big.rs"), "let x = 1;\n".repeat(5000)).unwrap();
@@ -1236,7 +1262,7 @@ mod tests {
         let args = serde_json::json!({"path": "big.rs", "start_line": 4800});
         let output = tools.look_up("read_file", &args, 5000).unwrap();
         assert!(
-            output.contains("not reached") && !found_nothing(&output),
+            output.contains("not reached") && !found_nothing("read_file", &output),
             "{output}"
         );
     }
