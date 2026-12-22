@@ -2408,9 +2408,9 @@ struct DeepSettings {
 
 /// One file's `--deep` or staged review, on the sequential and the parallel
 /// path: what the agent is given, then the loop or the stages (#936), which
-/// look through `lenses` (#938). Returns the hydration context it was given
-/// too, which its findings are grounded in.
-/// An error is a file whose diff view cannot be built; nothing was sent.
+/// look through `lenses` (#938). The findings are grounded, stamped and
+/// calibrated like the axes' (#693, #838); returned with them, how many the
+/// calibrator suppressed. An error is a file whose diff view cannot be built; nothing was sent.
 #[allow(clippy::too_many_arguments)]
 fn deep_review(
     file_path: &std::path::Path,
@@ -2423,10 +2423,7 @@ fn deep_review(
     settings: DeepSettings,
     lenses: Vec<crate::skill_manifest::LoadedSkill>,
     client: &dyn agent::AgentReviewer,
-) -> anyhow::Result<(
-    agent::AgentOutcome,
-    Option<quorum::hydration::HydrationContext>,
-)> {
+) -> anyhow::Result<(agent::AgentOutcome, usize)> {
     let tools = deep_tools(file_path, exclusions, settings.find_definition);
     let hydration = deep_hydration(file_path, source, lang, parse_cache, pipeline_cfg);
     let config = agent::AgentConfig {
@@ -2446,21 +2443,43 @@ fn deep_review(
     } else {
         agent::agent_loop
     };
-    let outcome = review(
+    let file_display = file_path.to_string_lossy();
+    let mut outcome = review(
         code,
-        &file_path.to_string_lossy(),
+        &file_display,
         view.as_ref(),
         client,
         deep_model(&pipeline_cfg.models),
         &tools,
         &config,
     );
-    Ok((outcome, hydration))
+    let mut suppressed = 0;
+    outcome.findings = outcome.findings.map(|findings| {
+        let (mut findings, dropped) = pipeline::finish_integrated_findings(
+            findings,
+            source,
+            hydration.as_ref(),
+            pipeline_cfg,
+            &file_display,
+        );
+        suppressed = dropped;
+        // Precedent can raise a severity; an axis's ceiling still holds.
+        for f in &mut findings {
+            let lens = config
+                .lenses
+                .iter()
+                .find(|l| Some(&l.manifest.name) == f.originating_skill.as_ref());
+            if let Some(lens) = lens {
+                f.cap_severity(&lens.manifest.max_severity);
+            }
+        }
+        findings
+    });
+    Ok((outcome, suppressed))
 }
 
 /// The model's part of a staged standard review (#938), added to `result`,
-/// which holds the rules' part: [`deep_review`], its findings finished as
-/// `--deep`'s are. A failure is said on stderr once, with the provider's
+/// which holds the rules' part. A failure is said on stderr once, with the provider's
 /// reason, and left in `failed_model_calls`, so the file is a failed one
 /// (exit 3) whose rule findings are still shown. The tokens count either way.
 #[allow(clippy::too_many_arguments)]
@@ -2489,19 +2508,12 @@ fn add_staged_review(
         lenses,
         client,
     )
-    .and_then(|(outcome, hydration)| {
+    .and_then(|(outcome, suppressed)| {
         result.usage.accumulate(&outcome.usage);
-        Ok((outcome.findings?, hydration))
+        Ok((outcome.findings?, suppressed))
     });
     match reviewed {
-        Ok((findings, hydration)) => {
-            let (findings, suppressed) = pipeline::finish_integrated_findings(
-                findings,
-                source,
-                hydration.as_ref(),
-                pipeline_cfg,
-                &result.file_path,
-            );
+        Ok((findings, suppressed)) => {
             result.findings.extend(findings);
             result.suppressed += suppressed;
         }
@@ -3901,20 +3913,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         false
     };
     // Whether the review runs as stages (#936, #938): QUORUM_STAGED=1. Read
-    // once per run, on every review; another value, or a `--deep` setting it
-    // contradicts, is exit 3. Where the stages cannot stand in, the run is
-    // as without it, and says so.
-    let staged = match agent::stages::staged(
-        opts.deep_single_pass,
-        deep_candidates || !opts.deep,
-        env_lossy,
-    ) {
-        Ok(on) => on,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 3;
-        }
-    };
+    // once per run, on every review; another value is exit 3. Where the
+    // stages cannot stand in, the run is as without it, and says so; where
+    // they can, a `--deep` setting they contradict is exit 3 too.
     let several_models = opts.model.iter().filter(|m| !m.trim().is_empty()).count() > 1;
     let not_staged = [
         (opts.daemon, "--daemon"),
@@ -3924,6 +3925,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     ]
     .into_iter()
     .find_map(|(set, what)| set.then_some(what));
+    let staged = match agent::stages::staged(
+        opts.deep_single_pass && not_staged.is_none(),
+        deep_candidates || !opts.deep || not_staged.is_some(),
+        env_lossy,
+    ) {
+        Ok(on) => on,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 3;
+        }
+    };
     if staged && let Some(what) = not_staged {
         eprintln!(
             "Note: {}=1 does not apply with {what}; the review runs as without it.",
@@ -4740,7 +4752,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && !not_sent
                 && let Some(client) = skill_adapter.as_ref()
             {
-                let (outcome, hydration) = match deep_review(
+                let (outcome, cal_suppressed) = match deep_review(
                     file_path,
                     &source,
                     lang,
@@ -4763,16 +4775,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 };
                 match outcome.findings {
                     Ok(findings) => {
-                        // #693, #838: the agent's findings are grounded,
-                        // stamped and calibrated like the axes'. It builds no
-                        // hydration context, so only the file itself counts.
-                        let (findings, cal_suppressed) = pipeline::finish_integrated_findings(
-                            findings,
-                            &source,
-                            hydration.as_ref(),
-                            &pipeline_cfg,
-                            &file_display,
-                        );
                         let mut result = file_result_from_findings(
                             findings,
                             &file_display,
@@ -5197,7 +5199,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg);
-                    let (outcome, hydration) = match deep_review(
+                    let (outcome, cal_suppressed) = match deep_review(
                         &file_path,
                         &source,
                         lang,
@@ -5214,15 +5216,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     };
                     match outcome.findings {
                         Ok(findings) => {
-                            // #693, #838: as on the sequential path.
-                            let (findings, cal_suppressed) =
-                                pipeline::finish_integrated_findings(
-                                    findings,
-                                    &source,
-                                    hydration.as_ref(),
-                                    &pipeline_cfg,
-                                    &file_display,
-                                );
                             let mut result = file_result_from_findings(
                                 findings,
                                 &file_display,

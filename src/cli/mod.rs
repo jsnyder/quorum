@@ -752,7 +752,8 @@ pub struct ReviewOpts {
     /// `--mode plan --axes default` runs the code axes on prose. With
     /// QUORUM_STAGED=1 the axes are not requests of their own: one request
     /// lists suspected defects under them and one checks those, and --deep
-    /// takes --axes too.
+    /// takes --axes too (not with --ensemble, --daemon, --mode plan|docs or
+    /// several --model values).
     #[arg(long, value_delimiter = ',')]
     pub axes: Vec<String>,
 

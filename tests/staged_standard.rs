@@ -72,7 +72,24 @@ fn review_off(
     args: &[&str],
     files: &[&str],
 ) -> Run {
-    let home = tempfile::tempdir().unwrap();
+    review_at_home(
+        tempfile::tempdir().unwrap(),
+        cassette,
+        dir,
+        env,
+        args,
+        files,
+    )
+}
+
+fn review_at_home(
+    home: tempfile::TempDir,
+    cassette: &str,
+    dir: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+    files: &[&str],
+) -> Run {
     let (out, sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
         cmd.envs(env.iter().copied())
             .args(["review", "--json", "--skip-context7"])
@@ -282,6 +299,39 @@ fn a_selected_axis_caps_the_severity_of_its_candidates_and_no_others() {
     }
 }
 
+/// Verdicts on earlier findings can raise a severity, but not past the axis's
+/// ceiling.
+#[test]
+fn precedent_does_not_lift_a_finding_past_its_axis() {
+    let dir = project("");
+    for args in [
+        &["--parallel", "1"][..],
+        &["--parallel", "4"],
+        &["--deep", "--parallel", "1"],
+    ] {
+        let severity = |axes: &str| {
+            let home = tempfile::tempdir().unwrap();
+            for n in 0..6 {
+                support::quorum(home.path())
+                    .args(["feedback", "--file", &format!("src/f{n}.rs")])
+                    .args(["--finding", "Length recomputed on every call"])
+                    .args(["--verdict", "tp", "--category", "logic"])
+                    .args(["--reason", "fixed", "--provenance", "post_fix"])
+                    .assert()
+                    .success();
+            }
+            let args = [args, &["--axes", axes]].concat();
+            let run = review_at_home(home, "staged_medium", dir.path(), ON, &args, &["src/a.rs"]);
+            let findings = run.findings();
+            let f = findings.iter().find(|f| f["line_start"] == 3).unwrap();
+            f["severity"].as_str().unwrap().to_string()
+        };
+        // Not capped, the precedents do raise it.
+        assert_eq!(severity("security"), "high", "{args:?}");
+        assert_eq!(severity("performance"), "medium", "{args:?}");
+    }
+}
+
 /// The rule findings are still there, and the model's finding about the same
 /// defect is folded into the rule's, whatever lens it named; the others go
 /// through grounding.
@@ -362,12 +412,17 @@ fn only_a_test_axis_on_a_file_with_no_tests_sends_nothing() {
 #[test]
 fn a_failed_request_fails_the_file_and_its_tokens_are_counted() {
     let dir = project("");
-    for cassette in ["malformed_response", "truncated_response"] {
+    for (cassette, requests) in [
+        ("malformed_response", 1),
+        ("truncated_response", 1),
+        // The candidates can be read, the verdicts cannot.
+        ("staged_verify_unreadable", 2),
+    ] {
         for (parallel, files) in [("1", &["src/a.rs"][..]), ("4", &["src/a.rs", "src/c.rs"])] {
             let args = ["--parallel", parallel];
             let run = review_off(cassette, dir.path(), ON, &args, files);
             assert_eq!(run.code, Some(3), "{cassette}: {}", run.stderr);
-            assert_eq!(run.sent.len(), files.len(), "{cassette}");
+            assert_eq!(run.sent.len(), requests * files.len(), "{cassette}");
             let incomplete = run.incomplete();
             let failed = incomplete["files_failed"].as_array().unwrap();
             assert_eq!(failed.len(), files.len(), "{failed:?}");
@@ -390,6 +445,9 @@ fn a_failed_request_fails_the_file_and_its_tokens_are_counted() {
                 .query_row("SELECT tokens_in FROM reviews", [], |r| r.get(0))
                 .unwrap();
             assert!(logged > 0, "{cassette}");
+            if cassette == "staged_verify_unreadable" {
+                assert_eq!(logged, 412 * run.sent.len() as i64, "both requests");
+            }
         }
     }
 }
@@ -439,6 +497,8 @@ fn where_the_setting_cannot_apply_the_run_says_so_once() {
     for args in [
         &["--ensemble", "--model", "m1,m2"][..],
         &["--ensemble", "--deep"],
+        // Contradicts the stages, which do not run here.
+        &["--ensemble", "--deep", "--deep-single-pass"],
         &["--model", "m1,m2"],
         &["--mode", "plan"],
         &["--mode", "docs", "--axes", "security"],

@@ -112,8 +112,10 @@ fn lens_lines(config: &AgentConfig) -> String {
     out
 }
 
-/// The lens a candidate's category names, by the name the requests show or
-/// the axis's own; case and punctuation aside.
+/// The lens a candidate's category names: by the axis's own name, else by
+/// that or the name the requests show, case and punctuation aside. A user's
+/// manifests can share a name in that looser sense; then it is none of them,
+/// rather than whichever came first.
 fn lens_named<'a>(
     category: &str,
     lenses: &'a [quorum::skill_manifest::LoadedSkill],
@@ -125,10 +127,13 @@ fn lens_named<'a>(
             .collect()
     };
     let named = key(category);
-    lenses
-        .iter()
-        .map(|l| &l.manifest)
-        .find(|m| key(&m.display_name) == named || key(&m.name) == named)
+    let manifests = || lenses.iter().map(|l| &l.manifest);
+    if let Some(exact) = manifests().find(|m| m.name == category) {
+        return Some(exact);
+    }
+    let mut matching =
+        manifests().filter(|m| key(&m.display_name) == named || key(&m.name) == named);
+    matching.next().filter(|_| matching.next().is_none())
 }
 
 /// The candidates request. The run's section and the project notes come
@@ -238,7 +243,11 @@ pub(crate) fn read_candidates(answer: &str, config: &AgentConfig) -> anyhow::Res
             .category
             .as_deref()
             .and_then(|c| lens_named(c, &config.lenses))
-            .map(|m| (m.name.clone(), m.max_severity.clone()));
+            .map(|m| Lens {
+                name: m.name.clone(),
+                max_severity: m.max_severity.clone(),
+                security: m.axis == quorum::skill_manifest::Axis::Security,
+            });
     }
     Ok(Candidates { listed, asked })
 }
@@ -1007,6 +1016,62 @@ mod tests {
         }
         assert_eq!(severity("House Rules", "unconfirmed"), capped);
         assert_eq!(severity("House", "confirmed"), ("critical", None, None));
+    }
+
+    /// Two manifests can show the same name. The axis's own name still tells
+    /// them apart; the shared one is neither's, so nothing is capped by it.
+    #[test]
+    fn a_name_two_lenses_share_is_neither() {
+        let config = looking_through(
+            0,
+            &[
+                ("house-a", "House Rules", "d", "low"),
+                ("house-b", "House rules!", "d", "high"),
+                ("house-c", "House A", "d", "high"),
+            ],
+        );
+        let named = |category: &str| lens_named(category, &config.lenses).map(|m| m.name.as_str());
+        assert_eq!(named("house-b"), Some("house-b"));
+        assert_eq!(named("house-a"), Some("house-a"));
+        assert_eq!(named("House A"), None);
+        assert_eq!(named("House Rules"), None);
+    }
+
+    /// The verifier is not told the lens and may file the finding elsewhere;
+    /// one listed under a security axis is a security finding all the same.
+    #[test]
+    fn a_finding_listed_under_security_stays_a_security_finding() {
+        let mut config = looking_through(0, &[("house-a", "Our Auth", "d", "critical")]);
+        let category = |config: &AgentConfig| {
+            let listed = json!([{"line": 1, "mechanism": "m", "category": "Our Auth"}]);
+            let candidates = read_candidates(&listed.to_string(), config).unwrap();
+            let answer = json!([{"candidate": 1, "verdict": "confirmed", "finding": {
+                "title": "t", "description": "d", "severity": "high", "category": "logic",
+                "line_start": 1, "line_end": 1}}]);
+            let root = std::path::Path::new("/");
+            let counts = &mut CandidateCounts::default();
+            read_verdicts(
+                &answer.to_string(),
+                "m",
+                &candidates,
+                "src/a.rs",
+                root,
+                counts,
+            )
+            .unwrap()[0]
+                .category
+                .as_str()
+        };
+        assert_eq!(category(&config), "logic");
+        config.lenses[0].manifest.axis = quorum::skill_manifest::Axis::Security;
+        assert_eq!(category(&config), "security");
+    }
+
+    /// Text that names no lens is kept, uncapped.
+    #[test]
+    fn a_category_that_names_no_lens_is_kept() {
+        let config = looking_through(0, &[("house-a", "House Rules", "d", "low")]);
+        assert!(lens_named("House", &config.lenses).is_none());
     }
 
     /// As the axes' findings: model text that would steer a reader of the

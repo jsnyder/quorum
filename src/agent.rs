@@ -888,8 +888,18 @@ struct ListedCandidate {
     /// security suspicion stays one (security findings are never disputed).
     category: Option<String>,
     /// The axis its `category` names, when that is one of the stages'
-    /// lenses (#938), and the highest severity the axis gives a finding.
-    lens: Option<(String, crate::finding::Severity)>,
+    /// lenses (#938).
+    lens: Option<Lens>,
+}
+
+/// What a finding takes from the axis its candidate was listed under.
+#[derive(Debug, Clone, PartialEq)]
+struct Lens {
+    name: String,
+    max_severity: crate::finding::Severity,
+    /// Security findings are never disputed, so one stays a security finding
+    /// whatever category the verifier, who is not told the lens, gave it.
+    security: bool,
 }
 
 /// Where a candidate's `file` is on disk, when it can be found: an
@@ -1386,14 +1396,12 @@ fn parse_verdicts(
     // confidence cap were applied above, on the JSON.
     for (f, (verdict, lens)) in findings.iter_mut().zip(kept_verdicts) {
         f.set_verify_verdict(verdict);
-        // #938: the axis's own ceiling, as the axis executor applies it. A
-        // severity already lowered keeps the one it started from.
-        if let Some((axis, max_severity)) = lens {
-            f.originating_skill = Some(axis.clone());
-            if f.severity > *max_severity {
-                f.clamped_from_severity
-                    .get_or_insert_with(|| f.severity.clone());
-                f.severity = max_severity.clone();
+        // #938: the axis's own ceiling, as the axis executor applies it.
+        if let Some(lens) = lens {
+            f.originating_skill = Some(lens.name.clone());
+            f.cap_severity(&lens.max_severity);
+            if lens.security {
+                f.category = crate::category::Category::Security;
             }
         }
     }
