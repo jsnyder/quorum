@@ -1659,6 +1659,12 @@ fn deep_system_message(file_path: &str, config: &AgentConfig) -> String {
 /// `prompt` after what every file of the run shares: the run's section, then
 /// the project notes.
 fn system_message(config: &AgentConfig, prompt: &str) -> String {
+    after_run_sections(config.whole_diff.as_deref(), config, prompt)
+}
+
+/// `prompt` after `section` (the run's PR description and diff) and
+/// `config`'s project notes with their rule.
+fn after_run_sections(section: Option<&str>, config: &AgentConfig, prompt: &str) -> String {
     // The prompt's untrusted-data rule names the sections it knew of before
     // #890, and its text is pinned byte for byte when there are no notes;
     // so the notes carry their own rule (quorum on #892).
@@ -1666,7 +1672,7 @@ fn system_message(config: &AgentConfig, prompt: &str) -> String {
         .project_notes
         .as_deref()
         .map(|n| format!("{}\n{PROJECT_NOTES_RULE}", n.trim_end()));
-    [config.whole_diff.as_deref(), notes.as_deref()]
+    [section, notes.as_deref()]
         .into_iter()
         .flatten()
         .chain([prompt])

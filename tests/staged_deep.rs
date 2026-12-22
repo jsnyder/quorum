@@ -83,15 +83,6 @@ fn message(req: &serde_json::Value, role: &str) -> String {
     of_role[0].to_string()
 }
 
-/// The part of a message from the note on the diff view to the end of the
-/// code: what a request shows of the file under review.
-fn view(user: &str) -> &str {
-    const END: &str = "</code_under_review>";
-    let start = user.find("The code below is this file's view").expect(user);
-    let end = user.find(END).expect(user) + END.len();
-    &user[start..end]
-}
-
 fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -127,9 +118,10 @@ fn on_a_file_costs_two_requests_and_the_second_starts_fresh() {
         assert_eq!((first.len(), verify.len()), (1, 1), "{stderr}");
         let (first, verify) = (first[0], verify[0]);
 
-        assert!(message(first, "system").contains("+pub fn elsewhere_in_the_change()"));
+        assert!(message(first, "user").contains("+pub fn elsewhere_in_the_change()"));
         let user = message(verify, "user");
-        assert_eq!(view(&user), view(&message(first, "user")));
+        assert_eq!(message(verify, "system"), message(first, "system"));
+        assert!(message(verify, "system").contains("2|     checked_total("));
         assert!(user.contains("xs.iter().sum()"), "the definition: {user}");
         assert!(
             user.contains("\n1. src/a.rs:2: checked_total() may not check anything\n"),
