@@ -210,22 +210,42 @@ pub fn related_files(files: &[SourceFile<'_>]) -> Vec<std::collections::BTreeSet
         .filter(|(i, _)| family[*i].is_some())
     {
         // Also with each open line closed: a change that renames a function
-        // and keeps its body removes `fn old() {` alone, which is no
-        // function to the Rust outline.
+        // and keeps its body removes `fn old() {` alone, or `fn old(` when
+        // the parameters are on lines of their own, which is no function to
+        // the Rust outline.
+        let body = match family[i] {
+            Some("python") => ": pass",
+            _ => " {}",
+        };
         let closed: String = f
             .removed
             .lines()
             .map(|l| {
-                if l.trim_end().ends_with('{') {
-                    format!("{l}}}\n")
-                } else {
-                    format!("{l}\n")
+                let mut open = Vec::new();
+                for c in l.chars() {
+                    match c {
+                        '(' => open.push(')'),
+                        '{' => open.push('}'),
+                        c if open.last() == Some(&c) => _ = open.pop(),
+                        _ => {}
+                    }
                 }
+                let body = if open.contains(&')') { body } else { "" };
+                let close: String = open.iter().rev().collect();
+                format!("{l}{close}{body}\n")
             })
             .collect();
         for (text, removed) in [(f.source, false), (f.removed, true), (&closed, true)] {
             let found = crate::symbol_index::outline_named(f.path, text, |n| used.contains(n));
-            for d in found.unwrap_or_default() {
+            // An indented value that is one only once closed is a function's
+            // local, `    const r = old(`, which no other file can name.
+            let local = |d: &crate::symbol_index::Definition| {
+                std::ptr::eq(text, closed.as_str())
+                    && d.body.starts_with(char::is_whitespace)
+                    && !is_function_kind(&d.kind)
+                    && !is_type_kind(&d.kind)
+            };
+            for d in found.unwrap_or_default().into_iter().filter(|d| !local(d)) {
                 let all = defined.entry(d.name.clone()).or_default();
                 all.push((i, d, removed));
             }
@@ -398,14 +418,10 @@ fn import_segments_of(text: &str, lang: Language) -> Vec<String> {
     if quoted.is_empty() {
         return words(text).map(str::to_owned).collect();
     }
-    let is_version = |s: &str| {
-        s.strip_prefix('v')
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
     let named = |path: &'_ str| -> Vec<String> {
         let mut segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
         if lang == Language::Go {
-            if segments.len() > 1 && segments.last().is_some_and(|s| is_version(s)) {
+            if segments.len() > 1 && segments.last().is_some_and(|s| is_go_version(s)) {
                 segments.pop();
             }
             segments.drain(..segments.len().saturating_sub(1));
@@ -420,11 +436,26 @@ fn import_segments_of(text: &str, lang: Language) -> Vec<String> {
     quoted.into_iter().flat_map(named).collect()
 }
 
+/// Whether a segment of a Go path is a version, `v2`, which is not part of
+/// the package's name.
+fn is_go_version(segment: &str) -> bool {
+    segment
+        .strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The name an import gives a file: its module, or for Go its package,
-/// which by convention is its directory's name.
+/// which by convention is its directory's name, or that directory's parent's
+/// for a version kept in a `v2/` of its own.
 fn imported_as(path: &std::path::Path) -> Option<&str> {
     if language_family(path) == Some("go") {
-        return path.parent()?.file_name()?.to_str();
+        let mut names = path
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.file_name()?.to_str());
+        let dir = names.next()??;
+        let versioned = names.next().flatten().filter(|_| is_go_version(dir));
+        return Some(versioned.unwrap_or(dir));
     }
     module_name(path)
 }
@@ -3066,11 +3097,31 @@ mod related_files_tests {
                 "pub fn old_total(\n    x: u32,\n) -> u32 {",
                 "fn go() {\n    old_total(1);\n}\n",
             ),
+            // Only its first line: the new name keeps the parameters.
+            (
+                "rs",
+                "pub fn old_total(",
+                "fn go() {\n    old_total(1);\n}\n",
+            ),
+            (
+                "rs",
+                "pub fn old_total(x: (u32, u32),",
+                "fn go() {\n    old_total(1);\n}\n",
+            ),
             ("py", "def old_total(x):", "old_total(1)\n"),
+            ("py", "def old_total(", "old_total(1)\n"),
             (
                 "ts",
                 "export function old_total(x: number) {",
                 "old_total(1);\n",
+            ),
+            ("ts", "export function old_total(", "old_total(1);\n"),
+            ("ts", "export function old_total({", "old_total({});\n"),
+            ("py", "def old_total(x={", "old_total(1)\n"),
+            (
+                "go",
+                "func old_total(",
+                "package a\n\nfunc run() {\n\told_total(1)\n}\n",
             ),
             (
                 "go",
@@ -3089,6 +3140,31 @@ mod related_files_tests {
         }
     }
 
+    /// A removed line alone does not say it was inside a function; its
+    /// indentation does.
+    #[test]
+    fn a_removed_local_variable_is_no_definition() {
+        let user = "import { r } from \"./elsewhere\";\nr();\n";
+        for (removed, related) in [
+            ("    const r = old_total(", false),
+            ("    const r = old_total({", false),
+            ("export const r = old_total(", true),
+            // Whole as removed: it may be inside a module.
+            ("    export const r = 1;", true),
+        ] {
+            let files = [
+                ("src/a.ts", "export const q = 1;\n", removed),
+                ("src/b.ts", user, ""),
+            ]
+            .map(|(p, source, removed)| SourceFile {
+                path: Path::new(p),
+                source,
+                removed,
+            });
+            assert_eq!(related_files(&files)[0].contains(&1), related, "{removed}");
+        }
+    }
+
     /// Only the last part of a Go import path names the package, before a
     /// version suffix.
     #[test]
@@ -3099,6 +3175,12 @@ mod related_files_tests {
             let named = ("limits/a.go", "package limits\n");
             let other = ("team/b.go", "package team\n");
             assert_eq!(pairs(&[a, named, other]), pair("cmd/a.go", "limits/a.go"));
+            // Kept in a directory of its own, a version has the same name.
+            let named = ("limits/v2/a.go", "package limits\n");
+            assert_eq!(
+                pairs(&[a, named, other]),
+                pair("cmd/a.go", "limits/v2/a.go")
+            );
         }
     }
 

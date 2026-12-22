@@ -667,7 +667,8 @@ pub struct ReviewOpts {
 
     /// With --deep, the tool calls the model may make per file: 1 to 50
     /// (default 10; also: QUORUM_DEEP_TOOL_CALLS, which this outranks).
-    /// After call N the next request ends the investigation
+    /// After call N the next request ends the investigation. With
+    /// QUORUM_STAGED=1, the lookups quorum runs per file
     #[arg(long, requires = "deep", value_name = "N", value_parser = validate_deep_tool_calls)]
     pub deep_tool_calls: Option<usize>,
 

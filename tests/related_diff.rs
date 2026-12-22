@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 
 const SETTING: &str = "QUORUM_RELATED_DIFF";
 
-/// A line in the hunks of `src/callee.rs` (called by `src/a.rs`) and of
-/// `src/other.rs` (related to nothing).
+/// A line in the hunks of `src/a.rs`, of `src/callee.rs` (which it calls)
+/// and of `src/other.rs` (related to nothing).
+const CALLER_HUNK: &str = "+pub fn report(";
 const CALLEE_HUNK: &str = "+pub fn checked_total(";
 const OTHER_HUNK: &str = "+pub fn far_away(";
 
@@ -122,19 +123,21 @@ fn every_mode_sends_the_related_hunks_and_names_the_rest() {
         let mut seen = [0, 0];
         for p in &prompts {
             let (section, rest) = split(p);
-            let (own, related, hunk) = if rest.contains("pub fn report(") {
+            let (own, own_hunk, related, hunk) = if rest.contains("pub fn report(") {
                 seen[0] += 1;
-                ("src/a.rs", "src/callee.rs", CALLEE_HUNK)
+                ("src/a.rs", CALLER_HUNK, "src/callee.rs", CALLEE_HUNK)
             } else {
                 assert!(rest.contains("pub fn checked_total("), "{args:?}: {p}");
                 seen[1] += 1;
-                ("src/callee.rs", "src/a.rs", "+pub fn report(")
+                ("src/callee.rs", CALLEE_HUNK, "src/a.rs", CALLER_HUNK)
             };
             assert!(
                 section.contains(&format!("===== {related} (new file) =====\n")),
                 "{args:?}: {section}"
             );
             assert!(section.contains(hunk), "{args:?}: {section}");
+            // Its own come with its code, after the section.
+            assert!(!section.contains(own_hunk), "{args:?}: {section}");
             assert!(!section.contains(OTHER_HUNK), "{args:?}: {section}");
             assert!(
                 section.contains("\nsrc/other.rs: +100 -0\n"),
@@ -164,7 +167,7 @@ fn unset_empty_or_0_sends_the_whole_diff() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(prompts.len() >= 4, "{setting:?}: {stderr}");
         let first = split(&prompts[0]).0;
-        for hunk in ["+pub fn report(", CALLEE_HUNK, OTHER_HUNK] {
+        for hunk in [CALLER_HUNK, CALLEE_HUNK, OTHER_HUNK] {
             assert!(first.contains(hunk), "{setting:?}: {first}");
         }
         for p in &prompts {

@@ -106,6 +106,8 @@ const DETERMINISM_ENV_VARS: &[&str] = &[
     "QUORUM_CROSS_FILE_CONTEXT",
     // #928: `1` replaces the whole diff in every request.
     "QUORUM_RELATED_DIFF",
+    // #936: `1` runs `--deep` as stages, with other requests.
+    "QUORUM_STAGED",
 ];
 
 /// Env vars that `invoked_from` auto-detection keys on.

@@ -67,11 +67,19 @@ fn the_deep_tools_are_built_only_by_deep_tools() {
         "a ToolRegistry built outside `deep_tools` (or without the run's exclusions) can read files the repository keeps from the model"
     );
 
-    // And both deep paths, sequential and --parallel, go through it.
+    // And both deep paths, sequential and --parallel, go through it: each
+    // calls `deep_review`, which builds the tools for the loop and for the
+    // stages (#936) alike.
     let main = without_tests(&std::fs::read_to_string(root.join("main.rs")).unwrap());
     assert_eq!(
-        main.matches("= deep_tools(").count(),
-        2,
-        "the sequential and the parallel deep path each build their tools through `deep_tools`"
+        (
+            main.matches("= deep_tools(").count(),
+            main.matches("= match deep_review(").count(),
+            // Both reviewers are named there and nowhere else.
+            main.matches("agent::agent_loop").count(),
+            main.matches("agent::stages::staged_review").count(),
+        ),
+        (1, 2, 1, 1),
+        "the sequential and the parallel deep path each review through `deep_review`, which builds its tools through `deep_tools`"
     );
 }
