@@ -2901,6 +2901,9 @@ mod related_files_tests {
         let a = ("src/a.rs", "use std::path::Path;\nfn go(p: &u8) {}\n");
         let b = ("src/path.rs", "pub fn join() {}\n");
         assert_eq!(pairs(&[a, b]), []);
+        // Nor a changed file's own `Path`, by the name it brings in.
+        let b = ("src/route.rs", "pub struct Path;\n");
+        assert_eq!(pairs(&[a, b]), []);
     }
 
     /// The rules `trace_across_files` matches by: the definition must fit
