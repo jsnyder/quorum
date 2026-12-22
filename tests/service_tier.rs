@@ -146,8 +146,9 @@ fn a_provider_that_refuses_the_tier_fails_the_review() {
     }
 }
 
-/// `stats` prices tokens from a table of standard prices and does not know
-/// the tier a review was sent at, so each form of its cost says so.
+/// `stats` prices tokens from a table of standard prices, cached input at
+/// full price, and does not know the tier a review was sent at, so each form
+/// of its cost says so.
 #[test]
 fn the_cost_stats_shows_is_labelled_as_standard_price() {
     let dir = tempfile::tempdir().unwrap();
@@ -169,7 +170,10 @@ fn the_cost_stats_shows_is_labelled_as_standard_price() {
     };
     let json: serde_json::Value = serde_json::from_str(&stats("--json")).unwrap();
     assert!(json["cost_7d"].as_f64().unwrap() > 0.0);
-    assert_eq!(json["cost_7d_basis"], "standard price");
+    assert_eq!(json["cost_7d_basis"], "standard-uncached");
     let compact = stats("--compact");
-    assert!(compact.contains("cost:$0.00@standard"), "{compact}");
+    assert!(
+        compact.contains("cost:$0.00@standard-uncached"),
+        "{compact}"
+    );
 }

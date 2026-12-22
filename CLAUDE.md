@@ -85,8 +85,9 @@ QUORUM_SERVICE_TIER=flex                       # the service tier every model re
                                                # price, slower) or default. Unset or empty names none (requests unchanged);
                                                # anything else is exit 3. Added in `OpenAiClient::post_json`. An answer that
                                                # names another tier is one stderr note. Raise both HTTP timeouts below with
-                                               # it (CI: 900): an answer over the read timeout is cut off and sent again.
-                                               # `stats` prices at standard. This repo's CI review sets flex.
+                                               # it (CI: 900): an answer over the read timeout is cut off, and sent again
+                                               # while the 600 s for retries lasts. `stats` prices at standard, uncached.
+                                               # This repo's CI review sets flex.
 GITHUB_TOKEN=ghp_...                           # GitHub API token for PR comments
 
 # Embedding model (#565)
