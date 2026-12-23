@@ -2,8 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Claude models use Anthropic's prompt cache.** It stores only what a request marks, and quorum marked nothing, so every `--deep` turn paid full price for the whole conversation again. Chat requests to a model with `claude` in its name now carry the automatic marker, plus one after the PR's shared diff and one at the end of the system message. Measured on 2 PRs (5 files, `--deep`, claude-sonnet-5-6, one run each): $0.58, against about $0.78 for the same tokens at full price; $0.41 against $0.83 with `--parallel 1`, where later files can read the first one's copy of the shared diff.
+
 ### Fixed
 
+- **Reviews with Claude 4.7 and later failed on Anthropic's API.** They answer `temperature` with a 400, and quorum sent it to every Claude model; a route through OpenRouter hid it. No Claude model is sent it now.
+- **Prices for claude-opus-5-5, claude-opus-5-6 and claude-fable-5-2** were those of the models before them, so `stats` overstated their cost.
 - **`--no-cache` (and `QUORUM_BYPASS_PROXY_CACHE=1`) failed every request sent directly to OpenAI.** It adds a `cache` field that only a LiteLLM-style proxy understands, and OpenAI rejects unknown fields. The field is no longer sent to a provider's own API (OpenAI, including its regional and Azure hosts, Anthropic, Gemini), where there is no proxy cache to bypass.
 
 ## [0.40.0] - 2026-12-23
