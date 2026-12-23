@@ -762,6 +762,8 @@ pub struct ReviewOpts {
     /// provider (also: QUORUM_BYPASS_PROXY_CACHE=1). Use when A/B-ing models
     /// or validating a build against a fixture -- otherwise a cached replay of
     /// a previous run's answers is indistinguishable from a fresh review.
+    /// Has no effect when QUORUM_BASE_URL is a provider's own API (such as
+    /// api.openai.com): there is no proxy cache to bypass.
     #[arg(long)]
     pub no_cache: bool,
 

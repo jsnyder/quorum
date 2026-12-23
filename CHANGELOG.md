@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`--no-cache` (and `QUORUM_BYPASS_PROXY_CACHE=1`) failed every request sent directly to OpenAI.** It adds a `cache` field that only a LiteLLM-style proxy understands, and OpenAI rejects unknown fields. The field is no longer sent to a provider's own API (OpenAI, including its regional and Azure hosts, Anthropic, Gemini), where there is no proxy cache to bypass.
+
 ## [0.40.0] - 2026-12-23
 
 **Reviews find more and cost less to run, and posting them to a pull request is less likely to fail.** The default model is asked for no reasoning, which found 26 known defects of 64 in the standard review (23 at the old setting) and 41 with `--deep` (38), one run each, at about the same cost. `QUORUM_SERVICE_TIER=flex` halves the price for reviews that can wait. A PR review now posts at most 5 inline comments, each with its suggested fix and evidence, lists the rest in its body, and is retried when GitHub's rate limit refuses it. The rule engine moves to ast-grep 0.51.4. `--deep-tool-calls`, `find_definition` and the related diff are new settings for `--deep` and large PRs; the last two are off by default. Measured and not shipped: a two-request review in place of the axes or the `--deep` loop, and definitions from other files in the prompt (docs/ARCHITECTURE.md, "Tried and removed").
