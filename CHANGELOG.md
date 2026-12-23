@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-23
+
+**Reviews find more and cost less to run, and posting them to a pull request no longer loses them.** The default model is asked for no reasoning, which found 26 known defects of 64 in the standard review (23 at the old setting) and 41 with `--deep` (38), one run each, at about the same cost. `QUORUM_SERVICE_TIER=flex` halves the price for reviews that can wait. A PR review now posts at most 5 inline comments, each with its suggested fix and evidence, lists the rest in its body, and survives GitHub's rate limit. The rule engine moves to ast-grep 0.51.4. `--deep-tool-calls`, `find_definition` and the related diff are new settings for `--deep` and large PRs; the last two are off by default. Measured and not shipped: a two-request review in place of the axes or the `--deep` loop, and definitions from other files in the prompt (docs/ARCHITECTURE.md, "Tried and removed").
+
 ### Behaviour changes
 
 - **gpt-6.1-terra, the default model, is now asked for no reasoning by default.** The reasoning effort sent when neither `--reasoning-effort` nor `QUORUM_REASONING_EFFORT` is set was `low` for every model. It is now `none` for gpt-6.1-terra and still `low` for the others: OpenAI refuses `none` with HTTP 400 for some (gpt-6.1-sol, gpt-6-astra), and only gpt-6.1-terra was measured. Set `QUORUM_REASONING_EFFORT=low` for the old behaviour. Known defects found of 64 (`eval/real` 39, `eval/crossfile` 25), at flex prices:
