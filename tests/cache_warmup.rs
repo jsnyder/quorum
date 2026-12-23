@@ -16,16 +16,17 @@ const DELAY: Duration = Duration::from_millis(1500);
 
 #[test]
 fn the_first_axis_call_completes_before_the_rest_fan_out_in_parallel() {
-    the_first_call_goes_alone("rust_unwrap_finding", &["--axes", "correctness"]);
+    the_first_call_goes_alone("rust_unwrap_finding", &["--axes", "correctness"], 1);
 }
 
-/// The files of a `--deep` run share the same prefix.
+/// The files of a `--deep` run share the same prefix. Each takes three calls
+/// here: the loop, the candidates turn and the verify turn.
 #[test]
 fn the_first_deep_call_completes_before_the_rest_fan_out_in_parallel() {
-    the_first_call_goes_alone("deep_unwrap_candidates", &["--deep"]);
+    the_first_call_goes_alone("deep_unwrap_candidates", &["--deep"], 3);
 }
 
-fn the_first_call_goes_alone(cassette: &str, mode: &[&str]) {
+fn the_first_call_goes_alone(cassette: &str, mode: &[&str], calls_per_file: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let files: Vec<_> = ["a.rs", "b.rs", "c.rs", "d.rs"]
         .iter()
@@ -54,7 +55,7 @@ fn the_first_call_goes_alone(cassette: &str, mode: &[&str]) {
         matches!(out.status.code(), Some(0..=2)),
         "review failed: {stderr}"
     );
-    assert!(sent.len() >= 4, "at least one call per file: {stderr}");
+    assert_eq!(sent.len(), files.len() * calls_per_file, "{stderr}");
 
     let at: Vec<Duration> = sent.iter().map(|(t, _)| *t).collect();
     // The warm-up completed (left the mock at at[0] + DELAY) before any
