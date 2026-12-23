@@ -50,15 +50,17 @@ fn review(status: u16, cassette: &str, env: &[(&str, &str)], args: &[&str]) -> R
 /// changes nothing else; unset and empty send the same bytes.
 #[test]
 fn a_tier_adds_one_field_to_every_request_and_unset_adds_none() {
-    for (cassette, args) in [
-        (REVIEWED, &[][..]),
+    for (cassette, args, requests) in [
+        // One per file and axis; there are two files.
+        (REVIEWED, &[][..], 4),
         // Served by the responses API.
-        (REVIEWED, &["--model", "gpt-5-codex"]),
-        ("deep_unwrap_candidates", &["--deep"]),
+        (REVIEWED, &["--model", "gpt-5-codex"], 4),
+        // Per file: the first turn, the candidates and the verify turn.
+        ("deep_unwrap_candidates", &["--deep"], 6),
     ] {
         let send = |tier: &[(&str, &str)]| review(200, cassette, tier, args);
         let unset = send(&[]);
-        assert!(!unset.sent.is_empty(), "{args:?}: {}", unset.stderr);
+        assert_eq!(unset.sent.len(), requests, "{args:?}: {}", unset.stderr);
         assert!(unset.sent.iter().all(|r| r.get("service_tier").is_none()));
         assert_eq!(unset.sent, send(&[(SETTING, "")]).sent, "{args:?}");
         for tier in ["flex", "default"] {
