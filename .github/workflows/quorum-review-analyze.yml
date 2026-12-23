@@ -55,7 +55,7 @@ jobs:
         # change to switch -- just add the secrets.
         run: |
           # A deleted file cannot be opened, so passing it failed the review
-          # (exit 3). Its removed lines are still in pr.diff.
+          # (exit 3). What it contained is not reviewed.
           files=$(git diff --name-only --diff-filter=d ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
             | grep -vE '(^|/)docs/|\.(md|markdown|txt|lock)$' || true)
           if [ -z "$files" ]; then
