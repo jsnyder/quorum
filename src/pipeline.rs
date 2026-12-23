@@ -395,11 +395,6 @@ pub struct PipelineConfig {
     /// read and verdicts are not written. Set by the CLI to
     /// `<state dir>/judge_cache.jsonl` (#716, #558).
     pub judge_cache_path: Option<std::path::PathBuf>,
-    /// Cross-file context (#927, `QUORUM_CROSS_FILE_CONTEXT=1`): when set,
-    /// [`hydration_for`] also resolves the changed region's calls and types
-    /// in other files, leaving out the files these exclusions keep from the
-    /// model. `None` (the default, the daemon and MCP) adds nothing.
-    pub cross_file: Option<std::sync::Arc<crate::tools::ModelExclusions>>,
 }
 
 impl Default for PipelineConfig {
@@ -434,7 +429,6 @@ impl Default for PipelineConfig {
             framework_versions: None,
             user_rules_dir: None,
             judge_cache_path: None,
-            cross_file: None,
         }
     }
 }
@@ -471,28 +465,6 @@ pub fn related_diff(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, Str
         )),
     }
 }
-
-/// The environment switch for cross-file context (#927): off unless `1`,
-/// until the combined benchmark of #922 decides the default.
-pub const ENV_CROSS_FILE_CONTEXT: &str = "QUORUM_CROSS_FILE_CONTEXT";
-
-/// Whether hydration resolves names in other files: `1` is on; unset,
-/// empty or `0` is off; any other value is an error naming the variable.
-pub fn cross_file_context(lookup: impl Fn(&str) -> Option<String>) -> Result<bool, String> {
-    match lookup(ENV_CROSS_FILE_CONTEXT).as_deref() {
-        None | Some("" | "0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!(
-            "{ENV_CROSS_FILE_CONTEXT}={other:?}: expected 0 or 1 (1 adds definitions from other files to each file's context)"
-        )),
-    }
-}
-
-/// Bytes of other files' definitions one file's context carries at most
-/// (#927). On five files of this repository with small diffs the block
-/// was 0 to 300 bytes; 4 KiB (about 1k tokens) leaves room for a few
-/// short type bodies and dozens of signatures while bounding an outlier.
-pub const CROSS_FILE_BUDGET: usize = 4 * 1024;
 
 /// Reasons Context7 enrichment may be skipped at the pipeline level.
 /// Returns `Some(reason)` when the per-file enrichment block must NOT run.
@@ -1484,97 +1456,6 @@ fn render_hydration_for_grounding(ctx: &crate::hydration::HydrationContext) -> S
         .join("\n")
 }
 
-/// The hydration context of one file: the calls and types in its changed
-/// region (the whole file without a diff), resolved in the file and, when
-/// `pipeline_config.cross_file` is set (#927), in other files of its
-/// project; redacted. The gather step every mode shares: the axes and the
-/// single-prompt review through [`build_file_context`], `--deep` directly.
-pub fn hydration_for(
-    file_path: &Path,
-    source: &str,
-    ast_ctx: &AstContext<'_>,
-    pipeline_config: &PipelineConfig,
-) -> crate::hydration::HydrationContext {
-    let file_str = file_path.to_string_lossy().to_string();
-    let (changed_lines, path_resolved) = if let Some(ref diff_ranges) = pipeline_config.diff_ranges
-    {
-        let resolver = ReviewPathResolver::for_diff(&file_str);
-        let lines: Vec<(u32, u32)> = diff_ranges
-            .iter()
-            .filter(|(path, _)| resolver.matches(path))
-            .flat_map(|(_, ranges)| ranges.clone())
-            .collect();
-        (lines, resolver.resolved())
-    } else {
-        (Vec::new(), true)
-    };
-    let hydration_ranges = if changed_lines.is_empty() {
-        if pipeline_config.diff_ranges.is_some() && !path_resolved {
-            tracing::warn!(
-                file = %file_str,
-                "diff-file provided but file path could not be \
-                 resolved relative to the repository root; \
-                 falling back to full-file hydration"
-            );
-        }
-        let total_lines = source.lines().count() as u32;
-        vec![(1, total_lines.max(1))]
-    } else {
-        changed_lines
-    };
-    let hydrate_t0 = std::time::Instant::now();
-    let mut ctx = {
-        let _span = tracing::info_span!("phase.hydrate", file = %file_str).entered();
-        let c = hydration::hydrate(ast_ctx.tree, source, ast_ctx.language, &hydration_ranges);
-        tracing::info!(
-            phase = "hydrate",
-            duration_ms = hydrate_t0.elapsed().as_millis() as u64,
-            callees = c.callee_signatures.len(),
-            types = c.type_definitions.len(),
-            imports = c.import_targets.len(),
-            "phase complete"
-        );
-        c
-    };
-
-    if let Some(exclusions) = &pipeline_config.cross_file {
-        let _span = tracing::info_span!("phase.cross_file", file = %file_str).entered();
-        let skip = |abs: &Path| exclusions.keeps_from_context(abs);
-        crate::hydration::trace_across_files(
-            &mut ctx,
-            &crate::hydration::CrossFile {
-                root: &find_project_root(file_path),
-                reviewing: file_path,
-                skip: &skip,
-                budget: CROSS_FILE_BUDGET,
-            },
-        );
-    }
-
-    // Redact hydration context for parity with redacted code
-    crate::hydration::HydrationContext {
-        callee_signatures: ctx
-            .callee_signatures
-            .iter()
-            .map(|s| redact::redact_secrets(s))
-            .collect(),
-        type_definitions: ctx
-            .type_definitions
-            .iter()
-            .map(|s| redact::redact_secrets(s))
-            .collect(),
-        callers: ctx.callers.clone(),
-        import_targets: ctx
-            .import_targets
-            .iter()
-            .map(|s| redact::redact_secrets(s))
-            .collect(),
-        qualified_names: ctx.qualified_names.clone(),
-        unresolved_calls: ctx.unresolved_calls,
-        unresolved_types: ctx.unresolved_types,
-    }
-}
-
 /// Build shared file context (redaction, hydration, enrichment, feedback,
 /// context injection) for a single file. This is the unified extraction of
 /// the pre-prompt assembly logic previously duplicated in `review_file`.
@@ -1604,7 +1485,68 @@ pub async fn build_file_context(
         if pipeline_config.mode.is_prose() {
             Some(crate::hydration::HydrationContext::default())
         } else {
-            Some(hydration_for(file_path, source, ast_ctx, pipeline_config))
+            let (changed_lines, path_resolved) =
+                if let Some(ref diff_ranges) = pipeline_config.diff_ranges {
+                    let resolver = ReviewPathResolver::for_diff(&file_str);
+                    let lines: Vec<(u32, u32)> = diff_ranges
+                        .iter()
+                        .filter(|(path, _)| resolver.matches(path))
+                        .flat_map(|(_, ranges)| ranges.clone())
+                        .collect();
+                    (lines, resolver.resolved())
+                } else {
+                    (Vec::new(), true)
+                };
+            let hydration_ranges = if changed_lines.is_empty() {
+                if pipeline_config.diff_ranges.is_some() && !path_resolved {
+                    tracing::warn!(
+                        file = %file_str,
+                        "diff-file provided but file path could not be \
+                         resolved relative to the repository root; \
+                         falling back to full-file hydration"
+                    );
+                }
+                let total_lines = source.lines().count() as u32;
+                vec![(1, total_lines.max(1))]
+            } else {
+                changed_lines
+            };
+            let hydrate_t0 = std::time::Instant::now();
+            let ctx = {
+                let _span = tracing::info_span!("phase.hydrate", file = %file_str).entered();
+                let c =
+                    hydration::hydrate(ast_ctx.tree, source, ast_ctx.language, &hydration_ranges);
+                tracing::info!(
+                    phase = "hydrate",
+                    duration_ms = hydrate_t0.elapsed().as_millis() as u64,
+                    callees = c.callee_signatures.len(),
+                    types = c.type_definitions.len(),
+                    imports = c.import_targets.len(),
+                    "phase complete"
+                );
+                c
+            };
+
+            // Redact hydration context for parity with redacted code
+            Some(crate::hydration::HydrationContext {
+                callee_signatures: ctx
+                    .callee_signatures
+                    .iter()
+                    .map(|s| redact::redact_secrets(s))
+                    .collect(),
+                type_definitions: ctx
+                    .type_definitions
+                    .iter()
+                    .map(|s| redact::redact_secrets(s))
+                    .collect(),
+                callers: ctx.callers.clone(),
+                import_targets: ctx
+                    .import_targets
+                    .iter()
+                    .map(|s| redact::redact_secrets(s))
+                    .collect(),
+                qualified_names: ctx.qualified_names.clone(),
+            })
         }
     } else {
         None

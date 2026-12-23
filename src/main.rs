@@ -1113,45 +1113,6 @@ fn deep_tools(
         .with_reviewed_file(file_path)
 }
 
-/// The hydration context `--deep` and the stages are given (#927): the one
-/// the axes build, through the same [`pipeline::hydration_for`], when
-/// cross-file context is on. Off, there is none.
-fn deep_hydration(
-    file_path: &std::path::Path,
-    source: &str,
-    lang: Option<parser::Language>,
-    parse_cache: &cache::ParseCache,
-    pipeline_cfg: &PipelineConfig,
-) -> Option<quorum::hydration::HydrationContext> {
-    if pipeline_cfg.cross_file.is_none() || pipeline_cfg.mode.is_prose() {
-        return None;
-    }
-    let language = lang?;
-    // A file in a supported language that does not parse gets no block,
-    // and the run says so rather than drop the setting quietly.
-    let tree = match parse_cache.get_or_parse(source, language) {
-        Ok(tree) => tree,
-        Err(e) => {
-            eprintln!(
-                "Note: {} did not parse ({}), so its review gets no cross-file context.",
-                file_path.display(),
-                quorum::redact::for_log(&e.to_string(), 200)
-            );
-            return None;
-        }
-    };
-    let ast = pipeline::AstContext {
-        tree: &tree,
-        language,
-    };
-    Some(pipeline::hydration_for(
-        file_path,
-        source,
-        &ast,
-        pipeline_cfg,
-    ))
-}
-
 /// The stderr note for what the deep tools withheld in a run (#891), or
 /// `None` when they withheld nothing. An exclusion is announced, not hidden.
 fn deep_tools_withheld_note(exclusions: &tools::ModelExclusions) -> Option<String> {
@@ -1543,16 +1504,6 @@ impl RepoScopes {
         if !self.apply {
             return None;
         }
-        self.scope_skills(file)
-    }
-
-    /// The axes a scope gives `file`, whether or not the run applies
-    /// scopes: [`Self::skills_for`] when it does, and the cross-file context
-    /// trust boundary (#927) always.
-    fn scope_skills(
-        &self,
-        file: &std::path::Path,
-    ) -> Option<Vec<crate::skill_manifest::LoadedSkill>> {
         let (root, cfg) = self.config_for(file)?;
         let rel = review_config::relative_to_root(file, &root)?;
         let scope = cfg.scope_for(&rel)?;
@@ -1638,33 +1589,9 @@ impl RepoScopes {
         })
     }
 
-    /// The axes the stages look through for `file` (#938): its scope's, else
-    /// the `run`'s, without a test-only axis on a file that is no test. None
-    /// left means nothing is sent, which is recorded when a scope says so.
-    fn lenses_for(
-        &self,
-        file: &std::path::Path,
-        source: &str,
-        run: &ResolvedAxes,
-    ) -> Vec<crate::skill_manifest::LoadedSkill> {
-        let path = file.to_string_lossy();
-        let is_test = quorum::skill_executor::ReviewFile::is_test_source(&path, source);
-        let scoped = self.skills_for(file);
-        let by_scope = scoped.is_some();
-        let mut lenses = scoped.unwrap_or_else(|| run.skills.clone());
-        lenses.retain(|s| is_test || !s.manifest.test_files_only);
-        if by_scope && lenses.is_empty() {
-            self.note_excluded(&path);
-        }
-        lenses
-    }
-
-    /// Whether a review of another file must keep `file` from the model: the
-    /// deep agent's tools and the stages' lookups (#891), and cross-file
-    /// context (#927). The same decision that keeps it from review
-    /// ([`Self::asks_nothing`]), taken in every mode: `--axes` and the legacy
-    /// paths bypass scopes for the files they review; they do not open a file
-    /// the repository keeps from the model to the prompts of other files.
+    /// Whether the deep agent's tools keep `file` from the model (#891): the
+    /// same decision that keeps it from review ([`Self::asks_nothing`]),
+    /// asked about a file the agent reaches for while reviewing another one.
     ///
     /// Whether it is a test is asked of the file's name and content only,
     /// never of the directories above it. The review asks about the path as
@@ -1710,7 +1637,7 @@ impl RepoScopes {
             return true;
         };
         let is_test = std::cell::OnceCell::new();
-        Self::asks_nothing_of(self.scope_skills(file), || {
+        Self::asks_nothing_of(self.skills_for(file), || {
             *is_test.get_or_init(|| {
                 use quorum::skill_executor::ReviewFile;
                 ReviewFile::is_test_source(&name, "")
@@ -2322,13 +2249,12 @@ fn settle_file_findings(
     // #829: fold each axis finding into the rule finding it duplicates, once
     // every finding has been hidden or suppressed on its own terms: a
     // suppression naming only one of the two must not reach the other.
-    // The skill executor sets `originating_skill` on all of its findings, and
-    // the stages (#938) a verdict on all of theirs, so this folds those and
-    // nothing else (the `--deep` loop's have verdicts, and no rule findings).
+    // Only the skill executor sets `originating_skill`, so this folds axis
+    // findings and nothing else.
     let (axis, mut kept): (Vec<_>, Vec<_>) = sup
         .kept
         .into_iter()
-        .partition(|f| f.originating_skill.is_some() || f.verify_verdict.is_some());
+        .partition(|f| f.originating_skill.is_some());
     quorum::skill_integrator::fold_axes_into_rule_findings(&mut kept, axis);
     result.findings = kept;
     result.suppressed += sup.suppressed.len();
@@ -2345,16 +2271,10 @@ fn deep_model(models: &[String]) -> &str {
 /// Why `--deep` cannot run with these models, if it cannot (#776). The agent
 /// loop calls tools over `/chat/completions` only; a Responses-only model is
 /// not served there, so every turn of every file would fail. Checked with the
-/// predicate the single-turn path routes by, before any model call. The
-/// stages of a standard review (`deep` false, #938) call it there too.
-fn deep_model_refusal(models: &[String], deep: bool) -> Option<String> {
+/// predicate the single-turn path routes by, before any model call.
+fn deep_model_refusal(models: &[String]) -> Option<String> {
     let model = deep_model(models);
     llm_client::is_responses_only_model(model).then(|| {
-        if !deep {
-            return format!(
-                "QUORUM_STAGED=1 cannot use model '{model}': it is served only by the Responses API, and the stages use chat completions. Use a chat-completions model (--model), or unset QUORUM_STAGED."
-            );
-        }
         format!(
             "--deep cannot use model '{model}': it is served only by the Responses API, and --deep's tool-calling loop uses chat completions. Use a chat-completions model for --deep (--model), or drop --deep."
         )
@@ -2391,26 +2311,22 @@ fn deep_input<'a>(
     }
 }
 
-/// How a run's `--deep` and staged reviews work: read once per run, before
-/// any file.
+/// How a run's `--deep` reviews work: read once per run, before any file.
 #[derive(Clone, Copy)]
 struct DeepSettings {
     /// [`agent::deep_candidates`]
     candidates: bool,
     /// [`agent::deep_find_definition`]
     find_definition: bool,
-    /// [`agent::stages::staged`], where the run can use it
-    staged: bool,
-    /// [`agent::deep_tool_calls`]; 0 without `--deep`, which is all that sets
-    /// a staged standard review apart from a staged `--deep` (#938)
+    /// [`agent::deep_tool_calls`]; 0 without `--deep`
     tool_calls: usize,
 }
 
-/// One file's `--deep` or staged review, on the sequential and the parallel
-/// path: what the agent is given, then the loop or the stages (#936), which
-/// look through `lenses` (#938). The findings are grounded, stamped and
+/// One file's `--deep` review, on the sequential and the parallel path: what
+/// the agent is given, then the loop. The findings are grounded, stamped and
 /// calibrated like the axes' (#693, #838); returned with them, how many the
-/// calibrator suppressed. An error is a file whose diff view cannot be built; nothing was sent.
+/// calibrator suppressed. An error is a file whose diff view cannot be built;
+/// nothing was sent.
 #[allow(clippy::too_many_arguments)]
 fn deep_review(
     file_path: &std::path::Path,
@@ -2421,30 +2337,21 @@ fn deep_review(
     repo_scopes: &RepoScopes,
     exclusions: &std::sync::Arc<tools::ModelExclusions>,
     settings: DeepSettings,
-    lenses: Vec<crate::skill_manifest::LoadedSkill>,
     client: &dyn agent::AgentReviewer,
 ) -> anyhow::Result<(agent::AgentOutcome, usize)> {
     let tools = deep_tools(file_path, exclusions, settings.find_definition);
-    let hydration = deep_hydration(file_path, source, lang, parse_cache, pipeline_cfg);
     let config = agent::AgentConfig {
         whole_diff: pipeline_cfg.section_for(file_path),
         candidates: settings.candidates,
         max_tool_calls: settings.tool_calls,
         project_notes: repo_scopes.with_notes(file_path, None),
-        hydration: hydration.as_ref().map(review::render_hydration_section),
-        lenses,
         ..agent::AgentConfig::default()
     };
     // #767: the agent gets the same diff view the axes do.
     let view = review_view_for(file_path, source, lang, parse_cache, pipeline_cfg)?;
     let (code, view) = deep_input(view.as_ref(), source);
-    let review = if settings.staged {
-        agent::stages::staged_review
-    } else {
-        agent::agent_loop
-    };
     let file_display = file_path.to_string_lossy();
-    let mut outcome = review(
+    let mut outcome = agent::agent_loop(
         code,
         &file_display,
         view.as_ref(),
@@ -2455,77 +2362,18 @@ fn deep_review(
     );
     let mut suppressed = 0;
     outcome.findings = outcome.findings.map(|findings| {
-        let (mut findings, dropped) = pipeline::finish_integrated_findings(
+        // It builds no hydration context, so only the file itself counts.
+        let (findings, dropped) = pipeline::finish_integrated_findings(
             findings,
             source,
-            hydration.as_ref(),
+            None,
             pipeline_cfg,
             &file_display,
         );
         suppressed = dropped;
-        // Precedent can raise a severity; an axis's ceiling still holds.
-        for f in &mut findings {
-            let lens = config
-                .lenses
-                .iter()
-                .find(|l| Some(&l.manifest.name) == f.originating_skill.as_ref());
-            if let Some(lens) = lens {
-                f.cap_severity(&lens.manifest.max_severity);
-            }
-        }
         findings
     });
     Ok((outcome, suppressed))
-}
-
-/// The model's part of a staged standard review (#938), added to `result`,
-/// which holds the rules' part. A failure is said on stderr once, with the provider's
-/// reason, and left in `failed_model_calls`, so the file is a failed one
-/// (exit 3) whose rule findings are still shown. The tokens count either way.
-#[allow(clippy::too_many_arguments)]
-fn add_staged_review(
-    result: &mut pipeline::FileReviewResult,
-    file_path: &std::path::Path,
-    source: &str,
-    lang: Option<parser::Language>,
-    parse_cache: &cache::ParseCache,
-    pipeline_cfg: &PipelineConfig,
-    repo_scopes: &RepoScopes,
-    exclusions: &std::sync::Arc<tools::ModelExclusions>,
-    settings: DeepSettings,
-    lenses: Vec<crate::skill_manifest::LoadedSkill>,
-    client: &dyn agent::AgentReviewer,
-) {
-    let reviewed = deep_review(
-        file_path,
-        source,
-        lang,
-        parse_cache,
-        pipeline_cfg,
-        repo_scopes,
-        exclusions,
-        settings,
-        lenses,
-        client,
-    )
-    .and_then(|(outcome, suppressed)| {
-        result.usage.accumulate(&outcome.usage);
-        Ok((outcome.findings?, suppressed))
-    });
-    match reviewed {
-        Ok((findings, suppressed)) => {
-            result.findings.extend(findings);
-            result.suppressed += suppressed;
-        }
-        Err(e) => {
-            let (kind, detail) = quorum::skill_executor::describe_call_failure(&e);
-            let file = redact::for_log(&result.file_path, 1024);
-            eprintln!("Error: staged review of {file} failed ({kind}): {detail}");
-            result
-                .failed_model_calls
-                .push(format!("{file}: staged review failed ({kind})"));
-        }
-    }
 }
 
 /// #810: a `--deep` review that failed is a failed file. It used to fall
@@ -3879,7 +3727,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // `#[arg(required = true, num_args = 1..)]` on `ReviewOpts.files`
     // (issue #89). The redundant handler-level guard was removed.
 
-    // The `--deep` and stages settings, checked before anything slow or
+    // The `--deep` settings, checked before anything slow or
     // remote: the feedback index (which can wait on an embedding-model
     // download) and the PR description fetch (quorum on #924). Their view of
     // the environment: a value that is not Unicode is read lossily, so it is
@@ -3912,38 +3760,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     } else {
         false
     };
-    // Whether the review runs as stages (#936, #938): QUORUM_STAGED=1. Read
-    // once per run, on every review; another value is exit 3. Where the
-    // stages cannot stand in, the run is as without it, and says so; where
-    // they can, a `--deep` setting they contradict is exit 3 too.
-    let several_models = opts.model.iter().filter(|m| !m.trim().is_empty()).count() > 1;
-    let not_staged = [
-        (opts.daemon, "--daemon"),
-        (opts.ensemble, "--ensemble"),
-        (opts.mode.is_prose(), "--mode plan|docs"),
-        (several_models && !opts.deep, "more than one --model"),
-    ]
-    .into_iter()
-    .find_map(|(set, what)| set.then_some(what));
-    let staged = match agent::stages::staged(
-        opts.deep_single_pass && not_staged.is_none(),
-        deep_candidates || !opts.deep || not_staged.is_some(),
-        env_lossy,
-    ) {
-        Ok(on) => on,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 3;
-        }
-    };
-    if staged && let Some(what) = not_staged {
-        eprintln!(
-            "Note: {}=1 does not apply with {what}; the review runs as without it.",
-            agent::stages::ENV_STAGED
-        );
-    }
-    let staged = staged && not_staged.is_none();
-
     // If --daemon flag is set, send requests to running daemon. First, before
     // tracing is set up: every flag the daemon does not honour (`--trace`,
     // `--mode plan|docs` and `--axes` among them) is refused there (#792).
@@ -4078,8 +3894,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let resolved_axes = match resolve_axes(
         &opts.axes,
         opts.mode,
-        // The stages take the axes as lenses, with --deep too (#938).
-        opts.deep && !staged,
+        opts.deep,
         opts.daemon,
         opts.ensemble,
         &available_skills,
@@ -4144,9 +3959,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
 
     // #776: a model `--deep` cannot call fails the run here, before any
     // request, rather than once per turn of every file.
-    if (opts.deep || staged)
+    if opts.deep
         && llm_client.is_some()
-        && let Some(reason) = deep_model_refusal(&models, opts.deep)
+        && let Some(reason) = deep_model_refusal(&models)
     {
         eprintln!("error: {reason}");
         return 3;
@@ -4165,15 +3980,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         quorum::storage::in_memory_handle()
     });
     let feedback_path = qhome.join("feedback.jsonl");
-    // Cross-file context (#927): QUORUM_CROSS_FILE_CONTEXT=1, every mode.
-    // Read once per run; a value other than 0 or 1 is exit 3.
-    let cross_file_context = match pipeline::cross_file_context(env_lossy) {
-        Ok(on) => on,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 3;
-        }
-    };
     // The related diff (#928): QUORUM_RELATED_DIFF=1, every mode. Read once
     // per run; a value other than 0 or 1 is exit 3.
     let related_diff = match pipeline::related_diff(env_lossy) {
@@ -4200,7 +4006,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let deep_settings = DeepSettings {
         candidates: deep_candidates,
         find_definition: deep_find_definition,
-        staged,
         tool_calls: deep_tool_calls,
     };
 
@@ -4485,11 +4290,11 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // #632: `.quorum/review.toml` -- per-path axes, project notes, and
     // suppressions, found per file. Scopes narrow the default set; an
     // explicit --axes outranks them, and the legacy paths (no resolved
-    // axes) do not consult them, except the `--deep` loop (#890), where a
+    // axes) do not consult them, except `--deep` (#890), where a
     // scope decides only whether the file goes to the agent.
     let repo_scopes = std::sync::Arc::new(RepoScopes::new(
         available_skills.clone(),
-        (resolved_axes.is_some() && opts.axes.is_empty()) || (opts.deep && !staged),
+        (resolved_axes.is_some() && opts.axes.is_empty()) || opts.deep,
     ));
     pipeline_cfg.judge_skip = Some({
         let scopes = repo_scopes.clone();
@@ -4502,14 +4307,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         let scopes = repo_scopes.clone();
         move |file: &std::path::Path| scopes.keeps_from_tools(file)
     }));
-    // #927: a file review.toml keeps from the model is kept from other
-    // files' context in every mode, whatever selected the axes.
-    if cross_file_context {
-        pipeline_cfg.cross_file = Some(std::sync::Arc::new(tools::ModelExclusions::new({
-            let scopes = repo_scopes.clone();
-            move |file: &std::path::Path| scopes.keeps_from_tools(file)
-        })));
-    }
     // #845: the framework versions each file's repository states, for
     // Context7. Not a scope: applied whatever selected the axes.
     pipeline_cfg.framework_versions = Some({
@@ -4731,25 +4528,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             // #890: a file a scope keeps from the model is not sent to the
             // agent. It takes the pipeline below with no model, as a file
             // the axes are not asked about does.
-            // With the stages (#938) that is a file with no lenses.
-            let lenses = match (&resolved_axes, &skill_adapter) {
-                (Some(ra), Some(_)) if deep_settings.staged => {
-                    Some(repo_scopes.lenses_for(file_path, &source, ra))
-                }
-                _ => None,
-            };
-            let not_sent = match &lenses {
-                Some(lenses) => lenses.is_empty(),
-                None => {
-                    opts.deep
-                        && skill_adapter.is_some()
-                        && repo_scopes.excludes_from_deep(file_path, &source)
-                }
-            };
+            let deep_excluded = opts.deep
+                && skill_adapter.is_some()
+                && repo_scopes.excludes_from_deep(file_path, &source);
 
-            // Deep review: agent loop with tool calling, or the stages
+            // Deep review: agent loop with tool calling
             if opts.deep
-                && !not_sent
+                && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
                 let (outcome, cal_suppressed) = match deep_review(
@@ -4761,7 +4546,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     &repo_scopes,
                     &deep_exclusions,
                     deep_settings,
-                    lenses.unwrap_or_default(),
                     client,
                 ) {
                     Ok(reviewed) => reviewed,
@@ -4840,13 +4624,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             // Run pipeline: full (AST + LLM) for supported languages, LLM-only for others.
             // When skills are active, suppress the single-prompt LLM in the pipeline
             // (AST-only), then run the skill matrix executor + integrator after.
-            let use_skills = resolved_axes.is_some() && skill_adapter.is_some() && lenses.is_none();
-            let llm_for_pipeline: Option<&dyn LlmReviewer> =
-                if use_skills || lenses.is_some() || not_sent {
-                    None
-                } else {
-                    llm_reviewer
-                };
+            let use_skills = resolved_axes.is_some() && skill_adapter.is_some();
+            let llm_for_pipeline: Option<&dyn LlmReviewer> = if use_skills || deep_excluded {
+                None
+            } else {
+                llm_reviewer
+            };
 
             let review_result = if let Some(l) = lang {
                 pipeline::review_source(
@@ -4859,7 +4642,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 )
                 .await
             } else {
-                if !use_skills && lenses.is_none() && !not_sent {
+                if !use_skills && !deep_excluded {
                     eprintln!(
                         "Note: No AST support for {}, using LLM-only review",
                         file_path.display()
@@ -4870,23 +4653,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             };
             match pipeline::keep_partial(review_result) {
                 Ok(mut result) => {
-                    // #938: the stages in place of the axes' own requests.
-                    if let (Some(lenses), Some(client), false) = (lenses, &skill_adapter, not_sent)
-                    {
-                        add_staged_review(
-                            &mut result,
-                            file_path,
-                            &source,
-                            lang,
-                            &parse_cache,
-                            &pipeline_cfg,
-                            &repo_scopes,
-                            &deep_exclusions,
-                            deep_settings,
-                            lenses,
-                            client,
-                        );
-                    }
                     record_failed_model_calls(
                         &result,
                         &mut had_errors,
@@ -5177,24 +4943,13 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 let parse_cache = cache::ParseCache::new(128);
 
                 // #890: as on the sequential path.
-                let lenses = match (&resolved_axes, &llm_client) {
-                    (Some(ra), Some(_)) if deep_settings.staged => {
-                        Some(repo_scopes.lenses_for(&file_path, &source, ra))
-                    }
-                    _ => None,
-                };
-                let not_sent = match &lenses {
-                    Some(lenses) => lenses.is_empty(),
-                    None => {
-                        deep
-                            && llm_client.is_some()
-                            && repo_scopes.excludes_from_deep(&file_path, &source)
-                    }
-                };
+                let deep_excluded = deep
+                    && llm_client.is_some()
+                    && repo_scopes.excludes_from_deep(&file_path, &source);
 
                 // Deep review path
                 if deep
-                    && !not_sent
+                    && !deep_excluded
                     && let Some(ref client) = llm_client
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
@@ -5208,7 +4963,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         &repo_scopes,
                         &deep_exclusions,
                         deep_settings,
-                        lenses.unwrap_or_default(),
                         &client,
                     ) {
                         Ok(reviewed) => reviewed,
@@ -5253,8 +5007,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 }
 
                 // Standard review path. When skills are active, suppress single-prompt LLM.
-                let use_skills = resolved_axes.is_some() && llm_client.is_some() && lenses.is_none();
-                let llm_reviewer: Option<&dyn pipeline::LlmReviewer> = if use_skills || lenses.is_some() || not_sent {
+                let use_skills = resolved_axes.is_some() && llm_client.is_some();
+                let llm_reviewer: Option<&dyn pipeline::LlmReviewer> = if use_skills || deep_excluded {
                     None
                 } else {
                     llm_client.as_deref().map(|c| c as _)
@@ -5292,22 +5046,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 // when the results are collected below.
                 match pipeline::keep_partial(review_result) {
                     Ok(mut result) => {
-                        // #938: as on the sequential path.
-                        if let (Some(lenses), Some(client), false) = (lenses, &llm_client, not_sent) {
-                            add_staged_review(
-                                &mut result,
-                                &file_path,
-                                &source,
-                                lang,
-                                &parse_cache,
-                                &pipeline_cfg,
-                                &repo_scopes,
-                                &deep_exclusions,
-                                deep_settings,
-                                lenses,
-                                &BoundedClient::new(client.clone(), &pipeline_cfg),
-                            );
-                        }
                         // If skills active, run executor + integrator.
                         if use_skills
                             && let (Some(ra), Some(client)) = (&resolved_axes, &llm_client)
@@ -5572,15 +5310,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     let review_duration = review_start.elapsed();
     if let Some(note) = deep_tools_withheld_note(&deep_exclusions) {
         eprintln!("{note}");
-    }
-    let context_skipped = pipeline_cfg
-        .cross_file
-        .as_ref()
-        .map_or(0, |x| x.context_skipped());
-    if context_skipped > 0 {
-        eprintln!(
-            "Note: .quorum/review.toml keeps some files from the model, so cross-file context did not search {context_skipped} file(s)."
-        );
     }
     // #891: a config the agent's tools met that startup validation did not
     // (no reviewed file is under it). Its files were kept from the model;

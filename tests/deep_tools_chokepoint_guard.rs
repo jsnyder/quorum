@@ -68,22 +68,16 @@ fn the_deep_tools_are_built_only_by_deep_tools() {
     );
 
     // And both deep paths, sequential and --parallel, go through it: each
-    // calls `deep_review`, which builds the tools for the loop and for the
-    // stages (#936) alike.
+    // calls `deep_review`, which builds the tools and is the one caller of
+    // the loop.
     let main = without_tests(&std::fs::read_to_string(root.join("main.rs")).unwrap());
     assert_eq!(
         (
             main.matches("= deep_tools(").count(),
             main.matches("= match deep_review(").count(),
-            // The staged standard review (#938): defined once, and called
-            // on both of its paths too.
-            main.matches("= deep_review(").count(),
-            main.matches(" add_staged_review(").count(),
-            // Both reviewers are named there and nowhere else.
             main.matches("agent::agent_loop").count(),
-            main.matches("agent::stages::staged_review").count(),
         ),
-        (1, 2, 1, 3, 1, 1),
-        "the sequential and the parallel path each review through `deep_review`, which builds its tools through `deep_tools`"
+        (1, 2, 1),
+        "the sequential and the parallel deep path each review through `deep_review`, which builds its tools through `deep_tools`"
     );
 }

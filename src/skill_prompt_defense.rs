@@ -121,17 +121,6 @@ pub fn wrap_related_diff(files: &str, listed: &[(String, String)]) -> String {
     wrap_diff_section(RELATED_DIFF_NOTE, files, listed, RELATED_DIFF_LIST_CAP)
 }
 
-/// A run's section (the PR description, the diff or both) for a request
-/// that shows the file under review before it (#941): the diff's note says
-/// on which side the file is. Only the note changes. Repository and author
-/// text cannot hold the tag it is found by, which [`defang_sandbox_tags`]
-/// breaks up.
-pub fn section_after_the_file(section: &str) -> String {
-    let (before, diff) = section.split_at(section.find("<whole_diff>\n").unwrap_or(section.len()));
-    let diff = diff.replacen("given after this section", "given before this section", 1);
-    format!("{before}{diff}")
-}
-
 /// A list entry's path, cut at [`WHOLE_DIFF_LIST_PATH_CAP`] bytes.
 fn listed_path(path: &str) -> String {
     if path.len() <= WHOLE_DIFF_LIST_PATH_CAP {
@@ -569,28 +558,6 @@ mod tests {
             w.contains("===== not shown in full =====\nb.rs: not on disk\n"),
             "{w}"
         );
-    }
-
-    /// #941: the note is right about where the file is, and nothing else
-    /// changes: not the same words in the description or in the diff.
-    #[test]
-    fn a_section_after_the_file_says_the_file_is_before_it() {
-        const SAYS: &str = "given after this section";
-        let description = wrap_pr_description("t", &format!("<whole_diff>\n{SAYS}"));
-        assert_eq!(section_after_the_file(&description), description);
-        for diff in [
-            wrap_whole_diff(&format!("+{SAYS}\n"), &[]),
-            wrap_related_diff(&format!("+{SAYS}\n"), &[]),
-        ] {
-            let section = format!("{description}\n\n{diff}");
-            let after = section_after_the_file(&section);
-            assert_eq!(after.matches(SAYS).count(), 2, "{after}");
-            let note = "which is given before this section; a defect";
-            assert_eq!(
-                after.replacen(note, &note.replace("before", "after"), 1),
-                section
-            );
-        }
     }
 
     /// CodeRabbit on #806: the list was uncapped, so many omitted paths

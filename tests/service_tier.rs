@@ -50,16 +50,13 @@ fn review(status: u16, cassette: &str, env: &[(&str, &str)], args: &[&str]) -> R
 /// changes nothing else; unset and empty send the same bytes.
 #[test]
 fn a_tier_adds_one_field_to_every_request_and_unset_adds_none() {
-    let staged = &[("QUORUM_STAGED", "1")][..];
-    for (cassette, mode, args) in [
-        (REVIEWED, &[][..], &[][..]),
+    for (cassette, args) in [
+        (REVIEWED, &[][..]),
         // Served by the responses API.
-        (REVIEWED, &[], &["--model", "gpt-5-codex"]),
-        ("staged_deep", &[], &["--deep"]),
-        ("staged_deep", staged, &["--deep"]),
-        ("staged_deep", staged, &[]),
+        (REVIEWED, &["--model", "gpt-5-codex"]),
+        ("deep_unwrap_candidates", &["--deep"]),
     ] {
-        let send = |tier: &[(&str, &str)]| review(200, cassette, &[mode, tier].concat(), args);
+        let send = |tier: &[(&str, &str)]| review(200, cassette, tier, args);
         let unset = send(&[]);
         assert!(!unset.sent.is_empty(), "{args:?}: {}", unset.stderr);
         assert!(unset.sent.iter().all(|r| r.get("service_tier").is_none()));
@@ -68,9 +65,9 @@ fn a_tier_adds_one_field_to_every_request_and_unset_adds_none() {
             let mut run = send(&[(SETTING, tier)]);
             for req in &mut run.sent {
                 let asked = req.as_object_mut().unwrap().remove("service_tier");
-                assert_eq!(asked, Some(tier.into()), "{mode:?} {args:?}");
+                assert_eq!(asked, Some(tier.into()), "{args:?}");
             }
-            assert_eq!(unset.sent, run.sent, "{mode:?} {args:?}");
+            assert_eq!(unset.sent, run.sent, "{args:?}");
         }
     }
 }

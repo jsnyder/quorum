@@ -456,3 +456,35 @@ fn a_verify_answer_that_skips_candidates_keeps_them_as_unanswered_findings() {
         String::from_utf8_lossy(&out.stdout)
     );
 }
+
+/// What the verifier refuted is in the trace with its reason, since no output
+/// shows it. `deep_refuted` is hand-written: its one candidate is in
+/// `src/b.rs`, so the trace has to say where, beside the file under review.
+#[test]
+fn a_refuted_candidate_is_in_the_trace() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (out, _) = support::with_cassette(home.path(), "deep_refuted", |mut cmd| {
+        cmd.args(["review", "--json", "--skip-context7", "--deep", "--trace"])
+            .arg(subject(dir.path()))
+            .output()
+            .unwrap()
+    });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("refuted 1;"), "{stderr}");
+    let trace = std::fs::read_to_string(home.path().join(".quorum/trace.jsonl")).unwrap();
+    let line = trace
+        .lines()
+        .find(|l| l.contains("candidate refuted"))
+        .unwrap_or_else(|| panic!("{trace}"));
+    let fields = &serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"];
+    assert_eq!(fields["line"], 2);
+    for (field, says) in [
+        ("file", "a.rs"),
+        ("candidate_file", "src/b.rs"),
+        ("candidate", "checked_total() may not check anything"),
+        ("reason", "src/b.rs:2 sums every element"),
+    ] {
+        assert!(fields[field].as_str().unwrap().contains(says), "{line}");
+    }
+}
