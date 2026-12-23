@@ -1,6 +1,6 @@
 //! The reviewer client is built in one place, `llm_client::review_client`,
 //! which resolves the reasoning effort (`--reasoning-effort`, else
-//! `QUORUM_REASONING_EFFORT`, else `low`) and the proxy-cache bypass
+//! `QUORUM_REASONING_EFFORT`, else the model's default) and the proxy-cache bypass
 //! (`--no-cache` or `QUORUM_BYPASS_PROXY_CACHE`). The daemon and the MCP
 //! server each called `OpenAiClient::new` themselves and sent no effort at
 //! all, and the MCP server never read the bypass variable.
