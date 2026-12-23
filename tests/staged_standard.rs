@@ -204,9 +204,9 @@ fn standard_and_deep_candidates_requests_differ_only_in_the_lookup_text() {
     for axes in [&[][..], &["--axes", "performance,security"]] {
         let standard = first(axes);
         let deep = first(&[axes, &["--deep"]].concat());
-        let system = message(&standard, "system");
-        assert!(system.contains("NOTED") && system.contains("src/c.rs"));
-        assert_eq!(system, message(&deep, "system"));
+        let shown = message(&standard, "user");
+        assert!(shown.contains("NOTED") && shown.contains("src/c.rs"));
+        assert_eq!(message(&standard, "system"), message(&deep, "system"));
 
         let mut rest = message(&deep, "user").to_string();
         for (from, to) in [
@@ -221,6 +221,33 @@ fn standard_and_deep_candidates_requests_differ_only_in_the_lookup_text() {
             rest.replace_range(start..end, "");
         }
         assert_eq!(message(&standard, "user"), rest);
+    }
+}
+
+/// The two requests of a file start with the same system message, and the
+/// whole view of the file is in it, its change included, so the provider's
+/// prompt cache can serve it to the second (#941).
+#[test]
+fn the_two_requests_of_a_file_share_a_system_message_that_holds_its_view() {
+    for config in ["", "[project]\nnotes = [\"NOTED\"]\n"] {
+        let dir = project(config);
+        let patch = dir.path().join("change.patch");
+        let hunk = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -2,1 +2,1 @@\n-    old();\n+    std::fs::write(path, data);\n";
+        std::fs::write(&patch, hunk).unwrap();
+        for mode in [&[][..], &["--deep"], &["--axes", "audit"]] {
+            let args = [mode, &["--diff-file", patch.to_str().unwrap()]].concat();
+            let run = review(dir.path(), ON, &args, &["src/a.rs"]);
+            assert_eq!(run.sent.len(), 2, "{args:?}: {}", run.stderr);
+            let shared = &run.sent[0]["messages"][0];
+            assert_eq!(shared["role"], "system");
+            assert_eq!(shared, &run.sent[1]["messages"][0], "{args:?}");
+            let shown = message(&run.sent[0], "system");
+            assert!(shown.ends_with("</code_under_review>"), "{shown}");
+            assert!(shown.contains("n * 2") && shown.contains("-    old();"));
+            for req in &run.sent {
+                assert!(!message(req, "user").contains("<code_under_review>"));
+            }
+        }
     }
 }
 

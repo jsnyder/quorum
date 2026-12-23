@@ -1,0 +1,8 @@
+{
+  "error": {
+    "message": "Invalid service_tier argument",
+    "type": "invalid_request_error",
+    "param": "service_tier",
+    "code": null
+  }
+}

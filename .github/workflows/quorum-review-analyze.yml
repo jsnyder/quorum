@@ -7,6 +7,10 @@ permissions:
 jobs:
   analyze:
     runs-on: ubuntu-latest
+    env:
+      # #939: OpenAI's flex processing, half the price of standard and slower.
+      # Remove this line to go back to standard processing.
+      QUORUM_SERVICE_TIER: flex
     steps:
       # The PR head, not the default merge commit with main: the diff below
       # is head against base, and since #767 quorum refuses (exit 3) a diff
@@ -34,7 +38,10 @@ jobs:
       - name: Run review
         # A deep review is a tool-calling loop per file; this bounds a runaway
         # one. On the step, not the job, so the cost line below still runs.
-        timeout-minutes: 40
+        # A review of 17 files took under 2 minutes at the standard tier; a
+        # flex request was measured at about 4 times as long, and can wait
+        # much longer (the HTTP timeouts below).
+        timeout-minutes: 90
         # Generate findings.json for the companion "report" workflow to post as PR
         # comments. This job must SUCCEED regardless of what the review finds:
         #   - quorum exits 1 (warnings) / 2 (critical) when it finds issues; those
@@ -88,22 +95,31 @@ jobs:
           QUORUM_REVIEW_MODE: ${{ vars.QUORUM_REVIEW_MODE }}
           # Tool calls --deep may make per file (1 to 50); unset is empty here, which quorum reads as the default, 10.
           QUORUM_DEEP_TOOL_CALLS: ${{ vars.QUORUM_DEEP_TOOL_CALLS }}
+          # Seconds a request may take: 15 minutes, as in OpenAI's flex guide.
+          # Both, because an answer arrives in one piece: until it does, the
+          # read timeout (120 by default) runs too, and a request it cuts off
+          # is sent again while quorum's 600 s for retries lasts.
+          QUORUM_HTTP_TIMEOUT: "900"
+          QUORUM_HTTP_READ_TIMEOUT: "900"
       # One line per run, in the log and the run summary, so the trial's cost
       # can be added up with `gh run view --log | grep quorum-cost`. The runner
       # starts with no state, so the 7-day totals are this run's. tokens_cached
       # is the part of tokens_in the provider served from its prompt cache
       # (`// 0`: a quorum release without the field prints 0, not null). usd is
-      # an estimate from quorum's price table and still counts cached input at
-      # full price, so the real bill is lower when tokens_cached is not 0.
+      # an estimate from quorum's price table: the standard tier's prices, with
+      # cached input at full price. So the real bill is lower when
+      # tokens_cached is not 0, and half of that at tier=flex, unless the
+      # review's log says a request was served at another tier.
       - name: Review cost
         if: always()
         # Bookkeeping: a failure here must not fail the job the report waits on.
         continue-on-error: true
         run: |
           quorum stats --json | jq -r --arg mode "${QUORUM_COST_MODE:-none}" \
+            --arg tier "${QUORUM_SERVICE_TIER:-unset}" \
             --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
-            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d)"' \
+            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d) usd_basis=standard-uncached tier=\($tier)"' \
             | tee -a "$GITHUB_STEP_SUMMARY"
       # #496: record the PR number here, where it is known.
       #

@@ -179,6 +179,7 @@ The agent can read additional files, search the codebase, and follow call chains
 | `QUORUM_API_KEY` | API key for LLM review | -- (local-only mode) |
 | `QUORUM_MODEL` | Review model | gpt-6.1-terra |
 | `QUORUM_REASONING_EFFORT` | Reasoning depth: none, minimal, low, medium, high, xhigh, max, ultra. `--reasoning-effort` outranks it; the daemon and MCP server read it at start. An unknown value fails the run (exit 3) | low |
+| `QUORUM_SERVICE_TIER` | Service tier every model request asks for: `flex` (OpenAI's flex processing: half price, slower, not on every model) or `default`. With `flex`, set `QUORUM_HTTP_TIMEOUT=900` and `QUORUM_HTTP_READ_TIMEOUT=900`: an answer that takes longer than the read timeout (120 s by default) is cut off, and requested again while the 600 s for retries lasts. A proxy's own request timeout must be as long. An answer that names another tier is noted once on stderr. `stats` shows cost at standard price. Read by review, the daemon and the MCP server at start; an unknown value fails the run (exit 3) | -- (requests name no tier) |
 | `QUORUM_ENSEMBLE_MODELS` | Comma-separated models for --ensemble | -- |
 | `CONTEXT7_API_KEY` | Framework doc injection via Context7 | -- |
 

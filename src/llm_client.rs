@@ -371,6 +371,10 @@ pub struct OpenAiClient {
     /// telemetry. Off by default so production reviews keep the proxy's
     /// fast replay behavior.
     bypass_proxy_cache: bool,
+    /// The service tier every request asks for (#939); `None` names none.
+    service_tier: Option<String>,
+    /// Whether the run was told that a request was served at another tier.
+    other_tier_noted: std::sync::atomic::AtomicBool,
     /// #117: Bounds the retry-loop wall-clock — separate from the per-call
     /// total timeout. Production default = OVERALL_RETRY_DEADLINE_SECS (600s).
     /// Test code can shrink via `set_overall_retry_deadline_for_test`.
@@ -390,6 +394,8 @@ pub struct OpenAiClient {
 /// [`Config::resolve_bypass_proxy_cache`](crate::config::Config::resolve_bypass_proxy_cache):
 /// `no_cache_flag` (`--no-cache`; `false` from the daemon and MCP server) or
 /// `QUORUM_BYPASS_PROXY_CACHE`. The MCP server used to ignore the variable.
+///
+/// So is the service tier, from `QUORUM_SERVICE_TIER` alone (#939).
 pub fn review_client(
     cfg: &crate::config::Config,
     effort_flag: Option<&str>,
@@ -401,7 +407,8 @@ pub fn review_client(
     Ok(Some(
         OpenAiClient::new(&cfg.base_url, api_key)?
             .with_reasoning_effort(Some(cfg.resolve_reasoning_effort(effort_flag)))
-            .with_bypass_proxy_cache(cfg.resolve_bypass_proxy_cache(no_cache_flag)),
+            .with_bypass_proxy_cache(cfg.resolve_bypass_proxy_cache(no_cache_flag))
+            .with_service_tier(cfg.service_tier.clone()),
     ))
 }
 
@@ -1057,6 +1064,8 @@ impl OpenAiClient {
             api_key: api_key.to_string(),
             reasoning_effort: None,
             bypass_proxy_cache: false,
+            service_tier: None,
+            other_tier_noted: std::sync::atomic::AtomicBool::new(false),
             overall_retry_deadline: std::time::Duration::from_secs(OVERALL_RETRY_DEADLINE_SECS),
         })
     }
@@ -1076,6 +1085,11 @@ impl OpenAiClient {
 
     pub fn with_bypass_proxy_cache(mut self, bypass: bool) -> Self {
         self.bypass_proxy_cache = bypass;
+        self
+    }
+
+    pub fn with_service_tier(mut self, tier: Option<String>) -> Self {
+        self.service_tier = tier;
         self
     }
 
@@ -1129,19 +1143,7 @@ impl OpenAiClient {
         }
 
         let url = format!("{}/chat/completions", self.base_url);
-        let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req, "Judge API Error").await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let error_text = read_capped_error_body(resp).await;
-            return Err(http_error("Judge API Error", status, &error_text));
-        }
-
-        let json = read_json(resp).await?;
-        if let Some(e) = error_in_ok_body("Judge API Error", status, &json) {
-            return Err(e);
-        }
+        let json = self.exchange(&url, body, "Judge API Error").await?;
         let usage = parse_usage(&json);
 
         let finish_reason = json["choices"][0]["finish_reason"]
@@ -1196,6 +1198,11 @@ impl OpenAiClient {
             // shape as #530's redaction: a property that must hold for every
             // outbound request belongs at the one place they all cross.
             body["cache"] = serde_json::json!({ "no-cache": true });
+        }
+        if let Some(tier) = &self.service_tier {
+            // #939: here for the reason above. Chat completions and the
+            // responses API, the only endpoints a body goes to, both take it.
+            body["service_tier"] = serde_json::json!(tier);
         }
         self.http
             .post(url)
@@ -1334,6 +1341,53 @@ impl OpenAiClient {
         unreachable!("send_with_retry loop invariant violated")
     }
 
+    /// Send `body` and return the provider's answer as JSON. Every request
+    /// goes out and comes back through here, so an error status, an error in
+    /// a 2xx body and the tier it was served at are read in one place.
+    async fn exchange(
+        &self,
+        url: &str,
+        body: serde_json::Value,
+        context: &'static str,
+    ) -> anyhow::Result<serde_json::Value> {
+        let resp = self
+            .send_with_retry(self.post_json(url, body), context)
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let error_text = read_capped_error_body(resp).await;
+            return Err(http_error(context, status, &error_text));
+        }
+        let json = read_json(resp).await?;
+        if let Some(e) = error_in_ok_body(context, status, &json) {
+            return Err(e);
+        }
+        if let Some(note) = self.other_tier_note(&json) {
+            eprintln!("{note}");
+        }
+        Ok(json)
+    }
+
+    /// Said once per client: an answer names a tier that is not the one
+    /// asked for, so that request has the other tier's price (#939). An
+    /// answer that names none says nothing either way.
+    fn other_tier_note(&self, answer: &serde_json::Value) -> Option<String> {
+        let asked = self.service_tier.as_deref()?;
+        let served = answer.get("service_tier")?.as_str()?;
+        if served == asked
+            || self
+                .other_tier_noted
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        Some(format!(
+            "Note: QUORUM_SERVICE_TIER={asked}, but the provider served a request at tier '{}': \
+             that request is billed at that tier's price. Said once; others may be too.",
+            crate::redact::for_log(served, 40)
+        ))
+    }
+
     async fn chat_completion(
         &self,
         model: &str,
@@ -1356,19 +1410,7 @@ impl OpenAiClient {
         body["max_completion_tokens"] = serde_json::json!(REVIEW_MAX_COMPLETION_TOKENS);
 
         let url = format!("{}/chat/completions", self.base_url);
-        let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req, "API Error").await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let error_text = read_capped_error_body(resp).await;
-            return Err(http_error("API Error", status, &error_text));
-        }
-
-        let json = read_json(resp).await?;
-        if let Some(e) = error_in_ok_body("API Error", status, &json) {
-            return Err(e);
-        }
+        let json = self.exchange(&url, body, "API Error").await?;
         let usage = parse_usage(&json);
 
         let finish_reason = json["choices"][0]["finish_reason"]
@@ -1417,19 +1459,7 @@ impl OpenAiClient {
         }
 
         let url = format!("{}/responses", self.base_url);
-        let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req, "Responses API Error").await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let error_text = read_capped_error_body(resp).await;
-            return Err(http_error("Responses API Error", status, &error_text));
-        }
-
-        let json = read_json(resp).await?;
-        if let Some(e) = error_in_ok_body("Responses API Error", status, &json) {
-            return Err(e);
-        }
+        let json = self.exchange(&url, body, "Responses API Error").await?;
         let usage = parse_usage(&json);
 
         if json["status"].as_str() == Some("incomplete") {
@@ -1503,19 +1533,7 @@ impl OpenAiClient {
         body["max_completion_tokens"] = serde_json::json!(REVIEW_MAX_COMPLETION_TOKENS);
 
         let url = format!("{}/chat/completions", self.base_url);
-        let req = self.post_json(&url, body);
-        let resp = self.send_with_retry(req, "API Error").await?;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let error_text = read_capped_error_body(resp).await;
-            return Err(http_error("API Error", status, &error_text));
-        }
-
-        let json = read_json(resp).await?;
-        if let Some(e) = error_in_ok_body("API Error", status, &json) {
-            return Err(e);
-        }
+        let json = self.exchange(&url, body, "API Error").await?;
         // A body the parser refuses (truncated at `finish_reason=length`,
         // no message) was still billed: the parse error travels inside the
         // turn, beside its usage, so the agent counts it before failing.
@@ -1780,6 +1798,7 @@ mod tests {
             model: "m".into(),
             reasoning_effort: env_effort.map(Into::into),
             bypass_proxy_cache: false,
+            service_tier: None,
         }
     }
 
@@ -4009,6 +4028,68 @@ mod tests {
                  builds its own body can silently skip it -- put it in \
                  post_json, not at the call site"
             );
+        }
+    }
+
+    /// #939: every outbound path asks for the tier; without one, none names it.
+    #[tokio::test]
+    async fn every_request_path_asks_for_the_service_tier() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        for tier in [Some("flex"), None] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(mock_response_200())
+                .mount(&server)
+                .await;
+            let client =
+                build_test_client(&server.uri()).with_service_tier(tier.map(str::to_string));
+            let (user, none) = (serde_json::json!({"role": "user"}), serde_json::Value::Null);
+            let _ = client.chat_completion("gpt-4o", "p", "s").await;
+            let _ = client
+                .responses_api(RESPONSES_API_MODELS[0], "p", "s")
+                .await;
+            let _ = client.chat_with_tools(&[user], &none, "gpt-4o").await;
+            let _ = client.judge_completion("gpt-4o", "p", "s").await;
+
+            let sent = server.received_requests().await.unwrap();
+            assert_eq!(sent.len(), 4, "one request per path");
+            for req in &sent {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let named = body.get("service_tier").map(|t| t.as_str().unwrap());
+                assert_eq!(named, tier, "{}", req.url);
+            }
+        }
+    }
+
+    /// #939: no flex capacity is a 429 that costs nothing. It is retried
+    /// like any other, still asking for flex.
+    #[tokio::test]
+    async fn a_429_for_flex_capacity_is_retried_at_the_same_tier() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let busy = serde_json::json!({"error": {
+            "message": "Flex capacity is temporarily unavailable.", "code": "flex_unavailable"}});
+        let busy = ResponseTemplate::new(429).set_body_json(busy);
+        Mock::given(method("POST"))
+            .respond_with(busy.insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(mock_response_200())
+            .mount(&server)
+            .await;
+        let client = build_test_client(&server.uri()).with_service_tier(Some("flex".into()));
+        client.chat_completion("gpt-5.4", "p", "s").await.unwrap();
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 2);
+        for req in &sent {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(body["service_tier"], "flex");
         }
     }
 
