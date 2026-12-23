@@ -339,10 +339,14 @@ const REVIEW_MAX_COMPLETION_TOKENS: u32 = 16_384;
 /// Reasoning models spend part of this on reasoning tokens.
 const JUDGE_MAX_COMPLETION_TOKENS: u32 = 4096;
 
-/// Returns `false` for reasoning models that reject the `temperature` parameter.
+/// Returns `false` for models that reject the `temperature` parameter: every
+/// Claude (removed from Anthropic's API), and OpenAI's reasoning models.
 /// OpenAI o-series and gpt-5 and later models return HTTP 400 when temperature is included.
 fn supports_temperature(model: &str) -> bool {
     let m = model.to_ascii_lowercase();
+    if m.contains("claude") {
+        return false;
+    }
     if let Some(rest) = m.strip_prefix("gpt-") {
         let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
         if major.parse::<u32>().is_ok_and(|n| n >= 5) {
@@ -423,6 +427,55 @@ pub(crate) const DEFAULT_ALLOWED_BASE_URL_HOSTS: &[&str] = &[
     "api.anthropic.com",
     "generativelanguage.googleapis.com",
 ];
+
+/// Mark a chat request to a Claude model for Anthropic's prompt cache, which
+/// stores nothing it is not asked to: the last message, so the marker moves on
+/// as a `--deep` conversation grows, and in the system message the part every
+/// file of a run shares and the part every call for one file shares. (The
+/// automatic, top-level marker caches the same, but Amazon Bedrock's older API
+/// refuses it.)
+///
+/// The shared part ends at the first `</whole_diff>`: `wrap_whole_diff`
+/// defangs the tag in the diff's own text. A wrong split would cost a cache
+/// read, never change what the model is told.
+fn mark_claude_cache(body: &mut serde_json::Value) {
+    const SHARED_END: &str = "</whole_diff>";
+    let is_claude = body["model"]
+        .as_str()
+        .is_some_and(|m| m.to_ascii_lowercase().contains("claude"));
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    if !is_claude {
+        return;
+    }
+    let last = messages.len().saturating_sub(1);
+    for (i, message) in messages.iter_mut().enumerate() {
+        let is_system = i == 0 && message["role"] == "system";
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        let split = match text.find(SHARED_END) {
+            Some(at) if is_system => at + SHARED_END.len(),
+            _ if is_system || i == last => text.len(),
+            _ => continue,
+        };
+        let (shared, own) = text.split_at(split);
+        // Claude refuses an empty text block.
+        let blocks: Vec<_> = [shared, own]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| {
+                serde_json::json!({
+                    "type": "text", "text": text, "cache_control": {"type": "ephemeral"}
+                })
+            })
+            .collect();
+        if !blocks.is_empty() {
+            message["content"] = blocks.into();
+        }
+    }
+}
 
 /// Whether `url` is a model provider's own API, with no proxy in between: the
 /// built-in hosts above, OpenAI's regional hosts, or an Azure OpenAI resource.
@@ -1223,6 +1276,7 @@ impl OpenAiClient {
             // outbound request belongs at the one place they all cross.
             body["cache"] = serde_json::json!({ "no-cache": true });
         }
+        mark_claude_cache(&mut body);
         if let Some(tier) = &self.service_tier {
             // #939: here for the reason above. Chat completions and the
             // responses API, the only endpoints a body goes to, both take it.
@@ -3989,6 +4043,107 @@ mod tests {
         );
     }
 
+    fn sent_body(body: serde_json::Value) -> serde_json::Value {
+        let req = build_test_client("http://127.0.0.1:1")
+            .post_json("http://127.0.0.1:1/chat/completions", body)
+            .build()
+            .unwrap();
+        serde_json::from_slice(req.body().and_then(|b| b.as_bytes()).unwrap()).unwrap()
+    }
+
+    /// Claude caches only what a request marks: the growing conversation
+    /// (its last message), and the opening every file of a run shares.
+    #[test]
+    fn a_claude_request_marks_the_shared_opening_and_the_conversation() {
+        let mark = serde_json::json!({"type": "ephemeral"});
+        let shared = "base\n\n<whole_diff>\n+ x\n</whole_diff>";
+        let own = "\n\nReview src/a.rs";
+        let sent = sent_body(serde_json::json!({
+            "model": "claude-sonnet-5-6",
+            "messages": [
+                {"role": "system", "content": format!("{shared}{own}")},
+                {"role": "user", "content": "code"}
+            ]
+        }));
+        // Amazon Bedrock's older API refuses the automatic, top-level marker.
+        assert!(sent.get("cache_control").is_none());
+        assert_eq!(
+            sent["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": shared, "cache_control": mark},
+                {"type": "text", "text": own, "cache_control": mark}
+            ])
+        );
+        assert_eq!(
+            sent["messages"][1]["content"],
+            serde_json::json!([{"type": "text", "text": "code", "cache_control": mark}])
+        );
+    }
+
+    /// Only the last message is marked, so the marker moves on with a
+    /// `--deep` conversation; a tool result is marked like any other.
+    #[test]
+    fn only_the_newest_claude_message_is_marked() {
+        let sent = sent_body(serde_json::json!({
+            "model": "claude-sonnet-5-6",
+            "messages": [
+                {"role": "user", "content": "code"},
+                {"role": "tool", "tool_call_id": "1", "content": "result"}
+            ]
+        }));
+        assert_eq!(sent["messages"][0]["content"], "code");
+        assert_eq!(
+            sent["messages"][1]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "result", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    /// Nothing to mark is left as it was, never an empty block or a panic.
+    #[test]
+    fn a_claude_request_with_nothing_to_mark_is_unchanged() {
+        for messages in [
+            serde_json::json!([]),
+            serde_json::json!([{"role": "system", "content": " "}]),
+            serde_json::json!([{"role": "tool", "tool_call_id": "1", "content": ""}]),
+        ] {
+            let body = serde_json::json!({"model": "claude-sonnet-5-6", "messages": messages});
+            assert_eq!(sent_body(body.clone()), body);
+        }
+    }
+
+    /// Claude refuses an empty text block, so a system message that ends with
+    /// the shared part, or has none, is one block.
+    #[test]
+    fn a_claude_system_message_never_gets_an_empty_block() {
+        for system in ["rules", "rules <whole_diff>d</whole_diff>"] {
+            let sent = sent_body(serde_json::json!({
+                "model": "anthropic/Claude-Opus-5-6",
+                "messages": [{"role": "system", "content": system}]
+            }));
+            assert_eq!(
+                sent["messages"][0]["content"],
+                serde_json::json!([
+                    {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}
+                ])
+            );
+        }
+    }
+
+    /// OpenAI caches by itself and rejects unknown fields, and only a chat
+    /// request has messages to mark.
+    #[test]
+    fn no_other_request_is_marked_for_caching() {
+        for body in [
+            serde_json::json!({"model": "gpt-6.1-terra", "messages": [
+                {"role": "system", "content": "a <whole_diff>d</whole_diff> b"}]}),
+            serde_json::json!({"model": "claude-sonnet-5-6", "input": "x"}),
+        ] {
+            assert_eq!(sent_body(body.clone()), body);
+        }
+    }
+
     /// OpenAI answers an unknown body field with a 400, so `--no-cache` failed
     /// every request sent to it directly. The field is for a proxy.
     #[test]
@@ -4236,9 +4391,21 @@ mod tests {
 
     #[test]
     fn supports_temperature_non_openai_models() {
-        assert!(super::supports_temperature("claude-sonnet-4-5-20250514"));
         assert!(super::supports_temperature("gemini-2.5-pro"));
         assert!(super::supports_temperature("deepseek-r1"));
+    }
+
+    /// Claude 4.7 and later answer it with a 400, and Anthropic's 2026-10-21
+    /// API version refuses it for every model.
+    #[test]
+    fn no_claude_model_is_sent_a_temperature() {
+        for model in [
+            "claude-sonnet-5-6",
+            "anthropic/claude-opus-5-6",
+            "Claude-Sonnet-4-6",
+        ] {
+            assert!(!super::supports_temperature(model), "{model}");
+        }
     }
 
     #[test]
