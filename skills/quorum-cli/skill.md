@@ -45,11 +45,17 @@ A review can take several minutes, more with the flex tier, so start it in the b
 cd "$(git rev-parse --show-toplevel)"
 out=$(mktemp -d); base=$(git merge-base origin/main HEAD)
 git diff "$base" > "$out/change.patch"
+cat > "$out/intent.txt" <<'INTENT'
+<one-line title of the change>
+<what it should do, and what must stay the same>
+INTENT
 quorum review $(git diff --name-only --diff-filter=d "$base") \
-  --diff-file "$out/change.patch" --json > "$out/findings.json" 2> "$out/quorum.err"
+  --diff-file "$out/change.patch" --pr-description-file "$out/intent.txt" --json > "$out/findings.json" 2> "$out/quorum.err"
 echo "exit $? $out"
 ```
 
+- **Say what the change is for.** Before the review, write `intent.txt` from what you were asked to do: the goal, and the behaviour that must stay the same. Quorum checks the code against it. If the branch has a PR with a good description, use that: `gh pr view --json title,body --jq '.title, .body' > "$out/intent.txt"`.
+- Write the goal, not your doubts: suspected bugs and issues others already found stay out, so the reviewer reads the code fresh. Compare its findings with those afterwards.
 - `git diff` leaves out untracked files: `git add` (or `git add -N`) new ones first.
 - Quorum reads the files while it runs, so work on other files until it exits. To keep editing the same ones, commit and run the review from a second worktree.
 - Exit 0 to 2 are results. Exit 3 means the review failed or is incomplete, and `quorum.err` says why.
