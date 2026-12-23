@@ -107,15 +107,13 @@ QUORUM_DEEP_CANDIDATES=0       # end --deep with one findings turn (as --deep-si
 QUORUM_DEEP_TOOL_CALLS=4       # tool calls --deep may make per file (as --deep-tool-calls, which outranks it): 1 to 50,
                                # default 10. Unset or empty is the default; with --deep anything else (0, 51, "ten")
                                # is exit 3 (not read without --deep). After call N the next request is the turn that
-                               # ends the investigation; calls past N are not run. With QUORUM_STAGED=1 it is the
-                               # lookups quorum runs per file in each of two rounds.
+                               # ends the investigation; calls past N are not run.
 QUORUM_DEEP_FIND_DEFINITION=1  # offer --deep the find_definition tool (#917; src/symbol_index.rs). Unset, empty or 0
                                # is off (the default; requests unchanged); anything else is exit 3 (read only with --deep).
-QUORUM_STAGED=1                # run code reviews as stages (#936, #938, #943; src/agent/stages.rs): one request lists candidates,
-                               # one in a fresh conversation gives the verdicts. With --deep, a request before them names
-                               # what to read first, and quorum runs those lookups and the ones the candidates name, up to
-                               # --deep-tool-calls per round; the standard review has none. The file's axes are named as lenses in
-                               # the last two requests. Unset, empty or 0 is off; anything else is exit 3 on every review. Not
+QUORUM_STAGED=1                # run code reviews as stages (#936, #938; src/agent/stages.rs): one request lists candidates, one
+                               # in a fresh conversation gives the verdicts. With --deep, quorum runs the lookups the
+                               # candidates name in between; the standard review has none. The file's axes are named in both
+                               # requests as lenses. Unset, empty or 0 is off; anything else is exit 3 on every review. Not
                                # with --ensemble, --daemon, --mode plan|docs or several --model values (one stderr note).
 QUORUM_CROSS_FILE_CONTEXT=1    # cross-file context (#927): the changed region's calls and types the file does not define
                                # are looked up in other files of its project (same language, one walk per file; files

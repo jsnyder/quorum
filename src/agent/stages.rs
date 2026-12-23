@@ -1,31 +1,24 @@
-//! The review as stages (#936, part of #922): read, candidates, verify, with
-//! lookups run by quorum after each of the first two.
+//! The review as stages (#936, part of #922): candidates, lookups, verify.
 //!
-//! 1. **Read** (#943): one request, no tools. The file as the `--deep` loop
-//!    opens on it; the answer names the lookups worth having before the
-//!    review: a defect that shows only beside other code is not suspected by
-//!    a reviewer who has not seen that code.
-//! 2. **Candidates**: one request, with what those lookups returned. The
-//!    answer lists suspected defects, each naming the lookups that would
-//!    settle it.
+//! 1. **Candidates**: one request, no tools. The file as the `--deep` loop
+//!    opens on it; the answer lists suspected defects, each naming the
+//!    lookups that would settle it.
+//! 2. **Lookups**: no model. Quorum runs them in one batch, through the
+//!    [`ToolRegistry`], so its root, the repository's exclusions and the
+//!    byte limit hold as they do for the loop.
 //! 3. **Verify**: one request in a fresh context. The same view of the file,
-//!    the numbered candidates and what both rounds of lookups returned.
-//!
-//! The lookups need no model. Quorum runs each round in one batch, through
-//! the [`ToolRegistry`], so its root, the repository's exclusions and the
-//! byte limit hold as they do for the loop.
+//!    the numbered candidates and what the lookups returned.
 //!
 //! `--deep` and the standard review (#938) are both this. What differs
 //! between uses is a value in [`AgentConfig`], not a branch:
-//! `max_tool_calls` is the lookups run per round (0, the standard review's,
-//! asks for none and says nothing of them, so there is no read request),
-//! `max_bytes_read` the bytes both rounds return together, and `lenses` the
-//! axes to look through.
+//! `max_tool_calls` is the lookups run per file (0, the standard review's,
+//! asks for none and says nothing of them), `max_bytes_read` the bytes they
+//! return together, and `lenses` the axes to look through.
 //!
-//! The requests of a file have the same system message, which holds the
-//! view of the file, so the provider's prompt cache can serve it again
-//! (#941). What belongs to one stage is in the user message: its task, and
-//! for the first two the run's diff and the project notes. Each request is
+//! The two requests of a file have the same system message, which holds the
+//! view of the file, so the provider's prompt cache can serve it the second
+//! time (#941). What belongs to one stage is in the user message: its task,
+//! and for the candidates the run's diff and the project notes. Each request is
 //! built and its answer read by functions that send nothing, so requests can
 //! also be sent some other way than by [`staged_review`].
 
@@ -73,7 +66,7 @@ const CLAIM_CHARS: usize = 600;
 /// repeats the path the model gave.
 const LOOKUP_ERROR_CHARS: usize = 400;
 
-/// The file as every request shows it: its hydration block, the note on its
+/// The file as both requests show it: its hydration block, the note on its
 /// diff view and the code with its change. Built once per file, so the
 /// verifier sees the view the candidates came from.
 pub(crate) fn subject(code: &str, view: Option<&AgentView<'_>>, config: &AgentConfig) -> String {
@@ -97,7 +90,7 @@ pub(crate) fn subject(code: &str, view: Option<&AgentView<'_>>, config: &AgentCo
     )
 }
 
-/// A stage's request. The system message is what the stages share, the view
+/// A stage's request. The system message is what both stages share, the view
 /// of the file included; `task` is the stage's own. Built only here, so the
 /// shared part cannot come to differ, and in the system message because the
 /// provider's cache served a repeated system message, not a repeated start of
@@ -163,72 +156,27 @@ fn lens_named<'a>(
     matching.next().filter(|_| matching.next().is_none())
 }
 
-/// What a lookup is, in the two requests that ask for some.
-const LOOKUP_FORMAT: &str = "{\"definition\": name} for the source of a function, method, type, field or constant, \
-     {\"read\": path, \"start_line\": number, \"end_line\": number} for those lines of a file, \
-     or {\"search\": text, \"path_glob\": glob, optional} for the lines that contain that literal, case-sensitive text; \
-     paths are relative to the project's root";
-
-/// `task` after the run's section and the project notes, for the requests
-/// that carry them.
-fn with_run_sections(config: &AgentConfig, task: &str) -> String {
-    let section = config
-        .whole_diff
-        .as_deref()
-        .map(quorum::skill_prompt_defense::section_after_the_file);
-    after_run_sections(section.as_deref(), config, task)
-}
-
-/// The read request (#943): which code to have in view before the review.
-pub(crate) fn read_request(
-    subject: &str,
-    file_path: &str,
-    config: &AgentConfig,
-) -> Vec<serde_json::Value> {
-    let path = sanitize_path_for_prompt(file_path);
-    let n = config.max_tool_calls;
-    let task = format!(
-        "Your task is to choose what to read before `{path}` is reviewed. \
-         The review looks for defects, and some show only beside code outside the view above: \
-         a caller that relies on behaviour that changed, the definition of something used here, \
-         another place that has to agree with this one. \
-         Name the lookups worth having in front of the reviewer, the most useful first; \
-         quorum runs up to {n} and shows the reviewer what they return.\n\
-         Respond with only a JSON array of lookups, each one of {LOOKUP_FORMAT}. \
-         If the view is enough, respond with []."
-    );
-    request(subject, file_path, &with_run_sections(config, &task))
-}
-
-/// The candidates request, with what the read round returned. The run's
-/// section and the project notes come before the task.
+/// The candidates request. The run's section and the project notes come
+/// before the task.
 pub(crate) fn candidates_request(
     subject: &str,
     file_path: &str,
-    read: &Evidence,
     config: &AgentConfig,
 ) -> Vec<serde_json::Value> {
     let path = sanitize_path_for_prompt(file_path);
-    let seen = read.render();
-    let (seen, also_seen) = if seen.is_empty() {
-        (seen, "")
-    } else {
-        (
-            format!("What quorum's lookups in the repository returned:\n{seen}\n"),
-            ", what the lookups above returned",
-        )
-    };
     // With no lookups to run, the answer is not asked to name any.
     let (reach, field) = match config.max_tool_calls {
-        0 => (String::new(), String::new()),
+        0 => (String::new(), ""),
         n => (
             format!(
-                " Where a candidate depends on code not shown here, name the lookups that would settle it; \
+                " Where a candidate depends on code outside that view, name the lookups that would settle it; \
                  quorum runs up to {n} for this file and gives the check what they return."
             ),
-            format!(
-                ", \"lookups\": an array, empty when what is shown settles it, of {LOOKUP_FORMAT}"
-            ),
+            ", \"lookups\": an array, empty when the view settles it, of \
+             {\"definition\": name} for the source of a function, method, type, field or constant, \
+             {\"read\": path, \"start_line\": number, \"end_line\": number} for those lines of a file, \
+             or {\"search\": text, \"path_glob\": glob, optional} for the lines that contain that literal, case-sensitive text; \
+             paths are relative to the project's root",
         ),
     };
     let lenses = lens_lines(config);
@@ -238,10 +186,10 @@ pub(crate) fn candidates_request(
         ", \"category\": the name of its lens"
     };
     let task = format!(
-        "{seen}Your task is to list candidates: suspected defects in `{path}`, which a separate check confirms or refutes before anything is reported.\n\
+        "Your task is to list candidates: suspected defects in `{path}`, which a separate check confirms or refutes before anything is reported.\n\
          {lenses}List every suspected defect, including the ones you are unsure of. \
          When the same pattern or slip occurs more than once, list each instance separately, with its own line.\n\
-         The check starts fresh. It sees this file as you see it here{also_seen}, and each candidate's file, line and mechanism; \
+         The check starts fresh. It sees this file as you see it here, and each candidate's file, line and mechanism; \
          other files' changes and the rest of this conversation are not in front of it.{reach}\n\
          Respond with only a JSON array, one object per candidate: \
          {{\"file\": the path of the file the defect is in, \"line\": its line number, or null when the suspicion is about the file as a whole, \
@@ -249,19 +197,24 @@ pub(crate) fn candidates_request(
          \"evidence\": what you have seen that supports or weakens it, citing lines{category}{field}}}. \
          If you suspect nothing, respond with []."
     );
-    request(subject, file_path, &with_run_sections(config, &task))
+    let section = config
+        .whole_diff
+        .as_deref()
+        .map(quorum::skill_prompt_defense::section_after_the_file);
+    let rest = after_run_sections(section.as_deref(), config, &task);
+    request(subject, file_path, &rest)
 }
 
 /// A lookup a candidate asked for, as the tool call that answers it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Lookup {
+struct Lookup {
     tool: &'static str,
     args: serde_json::Value,
 }
 
 /// What a candidate asked for: a lookup, or the text of something that is
 /// not one.
-pub(crate) type Asked = Result<Lookup, String>;
+type Asked = Result<Lookup, String>;
 
 /// The candidates request's answer.
 #[derive(Debug)]
@@ -316,17 +269,6 @@ pub(crate) fn read_candidates(answer: &str, config: &AgentConfig) -> anyhow::Res
             });
     }
     Ok(Candidates { listed, asked })
-}
-
-/// Read the read request's answer: a list, or a failure of the file. An entry
-/// that is no lookup is kept as text, as a candidate's is.
-pub(crate) fn read_first_lookups(answer: &str) -> anyhow::Result<Vec<Asked>> {
-    Ok(extract_json(answer)
-        .and_then(|v| json_list(v, "lookups"))
-        .ok_or_else(|| anyhow::anyhow!("agent: read turn did not answer with a JSON array"))?
-        .iter()
-        .map(read_lookup)
-        .collect())
 }
 
 fn read_lookup(asked: &serde_json::Value) -> Asked {
@@ -396,8 +338,7 @@ enum Outcome {
 #[derive(Debug)]
 struct Answered {
     asked: Asked,
-    /// The numbers of the candidates that asked, as the roster has them;
-    /// empty for a lookup only the read round asked for.
+    /// The numbers of the candidates that asked, as the roster has them.
     candidates: Vec<usize>,
     outcome: Outcome,
 }
@@ -409,76 +350,24 @@ pub(crate) struct Evidence {
     limit: usize,
 }
 
-/// The read round: `asked` in the model's order, at most
-/// `config.max_tool_calls` of them, on half of the file's bytes so the
-/// candidates' own lookups have the rest.
-pub(crate) fn run_first_lookups(
-    asked: Vec<Asked>,
-    tools: &ToolRegistry,
-    config: &AgentConfig,
-) -> Evidence {
-    let bytes = config.max_bytes_read / 2;
-    let mut evidence = run_round(&[asked], Evidence::default(), tools, config, bytes);
-    for lookup in &mut evidence.lookups {
-        lookup.candidates.clear();
-    }
-    evidence
-}
-
-/// Run the lookups the candidates asked for, beside what the read round
-/// returned: one that ran whole is not run again, only credited to the
-/// candidate; one that was cut short or not run gets another chance, in place.
+/// Run the lookups the candidates asked for: each distinct one once, at most
+/// `config.max_tool_calls`. They are taken in turns, every candidate's first
+/// before any candidate's second, so a limit is shared rather than spent on
+/// the first candidates. The bytes are shared too: each run may use an equal
+/// part of what is left of `config.max_bytes_read`.
 pub(crate) fn run_lookups(
     candidates: &Candidates,
-    read: Evidence,
     tools: &ToolRegistry,
     config: &AgentConfig,
-) -> Evidence {
-    let used: usize = read
-        .lookups
-        .iter()
-        .map(|l| match &l.outcome {
-            Outcome::Returned(text) | Outcome::Empty(text) => text.len(),
-            _ => 0,
-        })
-        .sum();
-    let bytes = config.max_bytes_read.saturating_sub(used);
-    run_round(&candidates.asked, read, tools, config, bytes)
-}
-
-/// One round: each distinct lookup of `asked` once, at most
-/// `config.max_tool_calls`, added to `before` or in place of its entry. They are taken in turns, every
-/// candidate's first before any candidate's second, so a limit is shared
-/// rather than spent on the first candidates. `bytes` are shared too: each
-/// run may use an equal part of what is left.
-fn run_round(
-    asked_by: &[Vec<Asked>],
-    mut before: Evidence,
-    tools: &ToolRegistry,
-    config: &AgentConfig,
-    mut bytes: usize,
 ) -> Evidence {
     let limit = config.max_tool_calls;
     let mut in_turn: Vec<(Asked, Vec<usize>)> = Vec::new();
-    let turns = asked_by.iter().map(Vec::len).max().unwrap_or(0);
+    let turns = candidates.asked.iter().map(Vec::len).max().unwrap_or(0);
     for turn in 0..turns {
-        for (i, asked) in asked_by.iter().enumerate() {
+        for (i, asked) in candidates.asked.iter().enumerate() {
             let Some(asked) = asked.get(turn) else {
                 continue;
             };
-            if let Some(earlier) = before.lookups.iter_mut().find(|l| l.asked == *asked) {
-                if !earlier.candidates.contains(&(i + 1)) {
-                    earlier.candidates.push(i + 1);
-                }
-                let had_no_room = match &earlier.outcome {
-                    Outcome::OverLimit => true,
-                    Outcome::Returned(text) => crate::tools::was_cut(text),
-                    _ => false,
-                };
-                if !had_no_room {
-                    continue;
-                }
-            }
             match in_turn.iter_mut().find(|(seen, _)| seen == asked) {
                 Some((_, by)) if by.contains(&(i + 1)) => {}
                 Some((_, by)) => by.push(i + 1),
@@ -487,66 +376,50 @@ fn run_round(
         }
     }
     let mut to_run = in_turn.iter().filter(|(a, _)| a.is_ok()).count().min(limit);
-    for (asked, candidates) in in_turn {
-        let earlier = before.lookups.iter().position(|l| l.asked == asked);
-        // What a cut result already takes is its own to use again.
-        let had = match earlier.map(|at| &before.lookups[at].outcome) {
-            Some(Outcome::Returned(text)) => text.len(),
-            _ => 0,
-        };
-        let outcome = match &asked {
-            Err(_) => Outcome::Malformed,
-            // A cut result is worth more than none.
-            Ok(_) if to_run == 0 && had > 0 => continue,
-            Ok(_) if to_run == 0 => Outcome::OverLimit,
-            Ok(lookup) => {
-                let share = had + bytes / to_run;
-                to_run -= 1;
-                match tools.look_up(lookup.tool, &lookup.args, share) {
-                    Ok(text) => {
-                        bytes = bytes.saturating_sub(text.len().saturating_sub(had));
-                        if crate::tools::found_nothing(lookup.tool, &text) {
-                            Outcome::Empty(text)
-                        } else {
-                            Outcome::Returned(text)
+    let mut bytes = config.max_bytes_read;
+    let lookups = in_turn
+        .into_iter()
+        .map(|(asked, candidates)| {
+            let outcome = match &asked {
+                Err(_) => Outcome::Malformed,
+                Ok(_) if to_run == 0 => Outcome::OverLimit,
+                Ok(lookup) => {
+                    let share = bytes / to_run;
+                    to_run -= 1;
+                    match tools.look_up(lookup.tool, &lookup.args, share) {
+                        Ok(text) => {
+                            bytes = bytes.saturating_sub(text.len());
+                            if crate::tools::found_nothing(lookup.tool, &text) {
+                                Outcome::Empty(text)
+                            } else {
+                                Outcome::Returned(text)
+                            }
                         }
+                        Err(e) => Outcome::Failed(roster_text(&e.to_string(), LOOKUP_ERROR_CHARS)),
                     }
-                    Err(e) => Outcome::Failed(roster_text(&e.to_string(), LOOKUP_ERROR_CHARS)),
                 }
-            }
-        };
-        match earlier {
-            Some(at) => before.lookups[at].outcome = outcome,
-            None => before.lookups.push(Answered {
+            };
+            Answered {
                 asked,
                 candidates,
                 outcome,
-            }),
-        }
-    }
-    before.limit = limit;
-    before
+            }
+        })
+        .collect();
+    Evidence { lookups, limit }
 }
 
 impl Evidence {
-    /// For the candidates and the verify request; empty when there is nothing
-    /// to show. What the model asked for and what came back are both
-    /// untrusted, so both are inside `<tool_output>`; what is outside it is
-    /// quorum's own. One that only the read round asked for and that was not
-    /// run is left out: no candidate waits for it. It keeps its number, since
-    /// a candidate may cite another by number.
+    /// For the verify request. What the model asked for and what came back
+    /// are both untrusted, so both are inside `<tool_output>`; what is
+    /// outside it is quorum's own.
     fn render(&self) -> String {
+        if self.lookups.is_empty() {
+            return "No lookups were asked for.\n".to_string();
+        }
         let mut out = String::new();
         for (i, l) in self.lookups.iter().enumerate() {
-            let not_run = matches!(l.outcome, Outcome::OverLimit | Outcome::Malformed);
-            if not_run && l.candidates.is_empty() {
-                continue;
-            }
             let by: Vec<String> = l.candidates.iter().map(usize::to_string).collect();
-            let by = match by.is_empty() {
-                true => String::new(),
-                false => format!(" for candidate {},", by.join(", ")),
-            };
             let (became, text) = match &l.outcome {
                 Outcome::Returned(text) => ("returned:".to_string(), text.as_str()),
                 Outcome::Empty(text) => ("ran and found nothing:".to_string(), text.as_str()),
@@ -570,8 +443,9 @@ impl Evidence {
                 body.push_str(text);
             }
             out.push_str(&format!(
-                "Lookup {},{by} {became}\n<tool_output>{}</tool_output>\n",
+                "Lookup {}, for candidate {}, {became}\n<tool_output>{}</tool_output>\n",
                 i + 1,
+                by.join(", "),
                 escape_for_xml_wrap(&body)
             ));
         }
@@ -614,10 +488,7 @@ pub(crate) fn verify_request(
             "what quorum's lookups in the repository returned, then ",
             " A lookup that found nothing, failed or was not run says nothing for the claim or against it: \
              a verdict that needed it is \"unconfirmed\".",
-            match evidence.render() {
-                none if none.is_empty() => "The candidates asked for no lookups.\n\n".to_string(),
-                some => format!("{some}\n"),
-            },
+            format!("{}\n", evidence.render()),
         ),
     };
     let n = candidates.listed.len();
@@ -673,17 +544,11 @@ pub fn staged_review(
     let mut usage = crate::llm_client::TokenUsage::default();
     let mut counts = CandidateCounts::default();
     let mut evidence = Evidence::default();
-    let mut stage = "read";
+    let mut stage = "candidates";
     let no_tools = serde_json::Value::Null;
     let findings = (|| {
         let subject = subject(code, view, config);
-        if config.max_tool_calls > 0 {
-            let request = read_request(&subject, file_path, config);
-            let answer = text_turn(reviewer, &request, &no_tools, model, &mut usage, stage)?;
-            evidence = run_first_lookups(read_first_lookups(&answer)?, tools, config);
-        }
-        stage = "candidates";
-        let request = candidates_request(&subject, file_path, &evidence, config);
+        let request = candidates_request(&subject, file_path, config);
         let answer = text_turn(reviewer, &request, &no_tools, model, &mut usage, stage)?;
         let candidates = read_candidates(&answer, config)?;
         counts.candidates = candidates.listed.len();
@@ -692,7 +557,7 @@ pub fn staged_review(
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        evidence = run_lookups(&candidates, std::mem::take(&mut evidence), tools, config);
+        evidence = run_lookups(&candidates, tools, config);
         stage = "verify";
         let request = verify_request(&subject, file_path, &candidates, &evidence, config);
         let answer = text_turn(reviewer, &request, &no_tools, model, &mut usage, stage)?;
@@ -751,7 +616,7 @@ mod tests {
     /// The verify request's user message for one candidate asking `lookup`.
     fn verify_after(tools: &ToolRegistry, lookup: serde_json::Value, limit: usize) -> String {
         let candidates = asking(&[json!([lookup])]);
-        let evidence = run_lookups(&candidates, Evidence::default(), tools, &lookups(limit));
+        let evidence = run_lookups(&candidates, tools, &lookups(limit));
         let config = lookups(limit.max(1));
         user(&verify_request(
             "S",
@@ -777,7 +642,7 @@ mod tests {
             json!([{"search": "four"}]),
             json!([{"search": "five"}, {"search": "six"}]),
         ]);
-        let evidence = run_lookups(&candidates, Evidence::default(), &tools, &lookups(4));
+        let evidence = run_lookups(&candidates, &tools, &lookups(4));
         let ran: Vec<&str> = evidence
             .lookups
             .iter()
@@ -801,7 +666,7 @@ mod tests {
             json!([{"definition": " total "}, {"read": "src/b.rs", "start_line": 2, "end_line": 2}]),
             json!([{"read": "src/b.rs", "start_line": "2", "end_line": 2}]),
         ]);
-        let evidence = run_lookups(&candidates, Evidence::default(), &tools, &lookups(2));
+        let evidence = run_lookups(&candidates, &tools, &lookups(2));
         assert_eq!(
             evidence.counts(),
             "lookups asked 2, run 2, empty 0, failed 0, dropped 0"
@@ -932,7 +797,7 @@ mod tests {
             max_bytes_read: 3000,
             ..lookups(3)
         };
-        let evidence = run_lookups(&candidates, Evidence::default(), &tools, &config);
+        let evidence = run_lookups(&candidates, &tools, &config);
         let sizes: Vec<usize> = evidence
             .lookups
             .iter()
@@ -1046,7 +911,7 @@ mod tests {
     /// is a value, for a review without them.
     #[test]
     fn the_candidates_request_offers_the_lookups_there_are() {
-        let ask = |n| candidates_request("S", "src/a.rs", &Evidence::default(), &lookups(n));
+        let ask = |n| candidates_request("S", "src/a.rs", &lookups(n));
         assert!(!user(&ask(0)).contains("lookup"), "{}", user(&ask(0)));
         let some = ask(7);
         assert!(user(&some).contains("up to 7 for this file"));
@@ -1096,7 +961,7 @@ mod tests {
             ],
         );
         let candidates = asking(&[json!([])]);
-        let first = candidates_request("S", "src/a.rs", &Evidence::default(), &config);
+        let first = candidates_request("S", "src/a.rs", &config);
         let verify = verify_request("S", "src/a.rs", &candidates, &Evidence::default(), &config);
         for request in [&first, &verify] {
             assert!(
@@ -1112,7 +977,7 @@ mod tests {
         assert!(user(&first).contains("\"category\": the name of its lens}"));
         // Without lenses neither request mentions them.
         let config = lookups(0);
-        let first = candidates_request("S", "src/a.rs", &Evidence::default(), &config);
+        let first = candidates_request("S", "src/a.rs", &config);
         assert!(!user(&first).contains("lens"), "{}", user(&first));
     }
 
@@ -1123,7 +988,7 @@ mod tests {
         let (_dir, tools) = project(&[("src/a.rs", "fn a() {}\n")]);
         let candidates = asking(&[json!([{"search": "fn a"}])]);
         let said = |n| {
-            let evidence = run_lookups(&candidates, Evidence::default(), &tools, &lookups(n));
+            let evidence = run_lookups(&candidates, &tools, &lookups(n));
             let request = verify_request("S", "src/a.rs", &candidates, &evidence, &lookups(n));
             format!(
                 "{}{}",
@@ -1230,7 +1095,6 @@ mod tests {
     #[test]
     fn a_findings_text_is_sanitized() {
         let (outcome, _) = review(&[
-            "[]",
             r#"[{"line": 1, "mechanism": "m"}]"#,
             r#"[{"candidate": 1, "verdict": "confirmed", "finding": {"title": "t\u001b[31m", "description": "[x](javascript:alert(1))", "severity": "low", "category": "logic", "line_start": 1, "line_end": 1}}]"#,
         ]);
@@ -1270,7 +1134,7 @@ mod tests {
     /// message, with the rule and then the whole view of the file. What one
     /// stage alone has comes after, and the verifier gets no diff and no notes.
     #[test]
-    fn the_requests_start_with_the_same_system_message_and_view() {
+    fn both_requests_start_with_the_same_system_message_and_view() {
         let house = [("house-a", "House A", "d", "low")];
         for limit in [0, 3] {
             for lenses in [&[][..], &house] {
@@ -1284,16 +1148,11 @@ mod tests {
                     let shown = subject("1| fn a() {}\n", None, &config);
                     let candidates = asking(&[json!([])]);
                     let evidence = Evidence::default();
-                    let first =
-                        candidates_request(&shown, "src/a.rs", &Evidence::default(), &config);
+                    let first = candidates_request(&shown, "src/a.rs", &config);
                     let verify =
                         verify_request(&shown, "src/a.rs", &candidates, &evidence, &config);
 
                     assert_eq!(first[0], verify[0]);
-                    let read = read_request(&shown, "src/a.rs", &config);
-                    assert_eq!(read[0], first[0]);
-                    assert!(user(&read).contains("+OTHER"), "{}", user(&read));
-                    assert_eq!(user(&read).contains("NOTED"), notes.is_some());
                     let system = first[0]["content"].as_str().unwrap();
                     assert!(system.contains(UNTRUSTED_DATA_RULE), "{system}");
                     assert!(system.contains("The same holds for project notes."));
@@ -1339,10 +1198,6 @@ mod tests {
     }
 
     fn review(answers: &[&str]) -> (AgentOutcome, usize) {
-        review_with(3, answers)
-    }
-
-    fn review_with(limit: usize, answers: &[&str]) -> (AgentOutcome, usize) {
         let (_dir, tools) = project(&[("src/a.rs", "fn a() {}\n")]);
         let reviewer = Scripted {
             answers: Mutex::new(answers.iter().map(|a| a.to_string()).collect()),
@@ -1355,7 +1210,7 @@ mod tests {
             &reviewer,
             "m",
             &tools,
-            &lookups(limit),
+            &lookups(3),
         );
         let sent = reviewer.sent.lock().unwrap().len();
         (outcome, sent)
@@ -1363,141 +1218,19 @@ mod tests {
 
     #[test]
     fn no_candidates_means_no_verify_request() {
-        let (outcome, sent) = review(&["[]", "[]"]);
-        assert_eq!(sent, 2);
-        assert!(outcome.findings.unwrap().is_empty());
-        assert_eq!(outcome.usage.prompt_tokens, 20);
-    }
-
-    /// #943: what the read round returned is in front of both later requests.
-    /// A lookup it ran is not run again, only credited; one it had no room
-    /// for gets its chance when a candidate asks; one that no candidate asked
-    /// for and that did not run is not mentioned.
-    #[test]
-    fn what_was_read_first_reaches_the_candidates_and_the_verifier() {
-        let (_dir, tools) = project(&[("src/b.rs", "pub fn total() -> u8 {\n    7\n}\n")]);
-        let config = lookups(1);
-        let asked = read_first_lookups(
-            r#"[{"definition": "total"}, {"search": "u8"}, {"search": "never_asked_again"}]"#,
-        )
-        .unwrap();
-        let read = run_first_lookups(asked, &tools, &config);
-        assert_eq!(
-            read.counts(),
-            "lookups asked 3, run 1, empty 0, failed 0, dropped 2"
-        );
-        let first = candidates_request("S", "src/a.rs", &read, &config);
-        assert!(
-            user(&first).contains("Lookup 1, returned:\n<tool_output>"),
-            "{}",
-            user(&first)
-        );
-        assert!(user(&first).contains("pub fn total()"));
-        assert!(user(&first).contains(", what the lookups above returned, and each"));
-
-        let candidates = asking(&[json!([{"definition": "total"}]), json!([{"search": "u8"}])]);
-        let evidence = run_lookups(&candidates, read, &tools, &config);
-        let verify = verify_request("S", "src/a.rs", &candidates, &evidence, &config);
-        let sent = user(&verify);
-        assert!(
-            sent.contains("Lookup 1, for candidate 1, returned:"),
-            "{sent}"
-        );
-        assert!(
-            sent.contains("Lookup 2, for candidate 2, returned:"),
-            "{sent}"
-        );
-        for sent in [user(&first), sent] {
-            assert!(!sent.contains("never_asked_again"), "{sent}");
-        }
-        // Three distinct lookups, one of them asked for in both rounds.
-        assert_eq!(
-            evidence.counts(),
-            "lookups asked 3, run 2, empty 0, failed 0, dropped 1"
-        );
-    }
-
-    /// The read round leaves half of the file's bytes for the candidates.
-    #[test]
-    fn the_read_round_uses_at_most_half_of_the_bytes() {
-        let big = "fn filler() {}\n".repeat(500);
-        let (_dir, tools) = project(&[("a.rs", &big), ("b.rs", &big)]);
-        let config = AgentConfig {
-            max_bytes_read: 3000,
-            ..lookups(3)
-        };
-        let size = |e: &Evidence| -> usize {
-            let text = |l: &Answered| match &l.outcome {
-                Outcome::Returned(text) => text.len(),
-                other => panic!("{other:?}"),
-            };
-            e.lookups.iter().map(text).sum()
-        };
-        let read = run_first_lookups(
-            read_first_lookups(r#"[{"read": "a.rs"}]"#).unwrap(),
-            &tools,
-            &config,
-        );
-        let first = size(&read);
-        assert!(first > 1000 && first <= 1500, "{first}");
-        let both = run_lookups(&asking(&[json!([{"read": "b.rs"}])]), read, &tools, &config);
-        assert!(size(&both) > 2500 && size(&both) <= 3000, "{}", size(&both));
-    }
-
-    /// A read the first round cut short is run again when a candidate asks,
-    /// in place and with the bytes that round left; past the limit, the cut
-    /// result stays.
-    #[test]
-    fn a_read_cut_short_is_completed_when_a_candidate_asks_for_it() {
-        let big = "fn filler() {}\n".repeat(100);
-        let (_dir, tools) = project(&[("a.rs", &big), ("b.rs", "fn b() {}\n")]);
-        let config = AgentConfig {
-            max_bytes_read: 4000,
-            ..lookups(1)
-        };
-        let read = || {
-            let asked = read_first_lookups(r#"[{"read": "a.rs"}]"#).unwrap();
-            run_first_lookups(asked, &tools, &config)
-        };
-        assert!(read().render().contains("[truncated"));
-        let again = run_lookups(
-            &asking(&[json!([{"read": "a.rs"}])]),
-            read(),
-            &tools,
-            &config,
-        );
-        let shown = again.render();
-        assert!(!shown.contains("[truncated"), "{shown}");
-        assert!(shown.starts_with("Lookup 1, for candidate 1, returned:"));
-        assert!(shown.contains(" 100 | fn filler()"), "{shown}");
-        assert_eq!(again.lookups.len(), 1);
-
-        let past = asking(&[json!([{"read": "b.rs"}]), json!([{"read": "a.rs"}])]);
-        let kept = run_lookups(&past, read(), &tools, &config).render();
-        assert!(
-            kept.contains("Lookup 1, for candidate 2, returned:"),
-            "{kept}"
-        );
-        assert!(kept.contains("[truncated"), "{kept}");
-    }
-
-    /// With no lookups to run there is nothing to choose: the standard
-    /// review's two requests, neither of them mentioning lookups.
-    #[test]
-    fn without_lookups_there_is_no_read_request() {
-        let (outcome, sent) = review_with(0, &["[]"]);
+        let (outcome, sent) = review(&["[]"]);
         assert_eq!(sent, 1);
         assert!(outcome.findings.unwrap().is_empty());
+        assert_eq!(outcome.usage.prompt_tokens, 10);
     }
 
-    /// An answer that is not a list fails the file at any stage, with
+    /// An answer that is not a list fails the file at either stage, with
     /// the tokens of every request sent.
     #[test]
     fn an_unreadable_answer_fails_the_file_and_its_tokens_are_counted() {
         for (answers, tokens) in [
             (&["no list"][..], 10),
-            (&["[]", "no list"], 20),
-            (&["[]", r#"[{"mechanism": "m"}]"#, "no list"], 30),
+            (&[r#"[{"mechanism": "m"}]"#, "no list"], 20),
         ] {
             let (outcome, _) = review(answers);
             assert!(outcome.findings.is_err(), "{answers:?}");
@@ -1509,7 +1242,6 @@ mod tests {
     #[test]
     fn a_candidate_without_a_verdict_is_kept_as_unanswered() {
         let (outcome, _) = review(&[
-            "[]",
             r#"[{"line": 1, "mechanism": "one"}, {"line": 1, "mechanism": "two"}]"#,
             r#"[{"candidate": 1, "verdict": "refuted", "finding": null}]"#,
         ]);

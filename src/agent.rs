@@ -47,8 +47,7 @@ pub struct AgentConfig {
     pub max_iterations: usize,
     /// Tool calls the loop runs for one file. After call N the next request
     /// is the no-tools turn that ends the loop; a call past N is not run.
-    /// For the stages (#936), the lookups run for one file in each of their
-    /// two rounds (#943).
+    /// For the stages (#936), the lookups run for one file.
     /// The CLI sets it from `--deep-tool-calls` / [`ENV_TOOL_CALLS`]
     /// ([`deep_tool_calls`]).
     pub max_tool_calls: usize,
@@ -1261,8 +1260,8 @@ fn parse_verdicts(
             }
             "refuted" => {
                 counts.refuted += 1;
-                // Nothing else shows it (#943): without this, a real defect
-                // refuted by mistake looks like one never listed.
+                // Nothing else shows it: without this, a real defect refuted
+                // by mistake looks like one never listed.
                 let refuted = &candidates[c - 1];
                 let log = |text: Option<&str>| crate::redact::for_log(text.unwrap_or(""), 600);
                 tracing::info!(

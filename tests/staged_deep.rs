@@ -1,13 +1,13 @@
 //! `QUORUM_STAGED=1` (#936): `--deep` runs as stages in place of the tool
-//! loop. One request names what to read first (#943), one lists candidates and
-//! the lookups that would settle them, and one in a fresh conversation
-//! verifies; quorum runs the lookups in between. Off by default: unset, empty or `0` is the loop. These pin the
+//! loop. One request lists candidates and the lookups that would settle
+//! them, quorum runs the lookups, and one request in a fresh conversation
+//! verifies. Off by default: unset, empty or `0` is the loop. These pin the
 //! wiring through the binary; the stages are tested in
 //! `src/agent/stages.rs`.
 //!
 //! `staged_deep` is hand-written, like the other deep cassettes: one object
-//! with `lookups`, `candidates` and `verdicts`, so it answers all three
-//! requests, and every turn of the loop too. It reads the definition first. Its two candidates ask for a definition (both), a
+//! with `candidates` and `verdicts`, so it answers both requests, and every
+//! turn of the loop too. Its two candidates ask for a definition (both), a
 //! search that matches nothing, a line of `src/b.rs`, `fixtures/planted.rs`,
 //! and something that is not a lookup.
 mod support;
@@ -87,12 +87,11 @@ fn stderr(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Three requests per file on both deep paths: none offers a tool, the
-/// candidates request has what the read round returned, and the last is a
-/// conversation of its own with the same view of the file, what the lookups
-/// returned, and nothing else of the ones before.
+/// Two requests per file on both deep paths: neither offers a tool, and the
+/// second is a conversation of its own with the same view of the file, what
+/// the lookups returned, and nothing else of the first.
 #[test]
-fn on_a_file_costs_three_requests_and_the_last_starts_fresh() {
+fn on_a_file_costs_two_requests_and_the_second_starts_fresh() {
     for (files, parallel) in [(&["src/a.rs"][..], "1"), (&["src/a.rs", "src/c.rs"], "4")] {
         let dir = project();
         let (out, sent) = deep_review(
@@ -103,7 +102,7 @@ fn on_a_file_costs_three_requests_and_the_last_starts_fresh() {
         );
         let stderr = stderr(&out);
         assert!(matches!(out.status.code(), Some(1..=2)), "{stderr}");
-        assert_eq!(sent.len(), 3 * files.len(), "{stderr}");
+        assert_eq!(sent.len(), 2 * files.len(), "{stderr}");
         for req in &sent {
             assert_eq!(req["messages"].as_array().map(Vec::len), Some(2));
             assert!(
@@ -112,19 +111,12 @@ fn on_a_file_costs_three_requests_and_the_last_starts_fresh() {
                 req["tools"]
             );
         }
-        let of_a: Vec<_> = sent
+        let (verify, first): (Vec<_>, Vec<_>) = sent
             .iter()
             .filter(|r| message(r, "system").contains("a.rs`"))
-            .collect();
-        let [read, first, verify] = of_a[..] else {
-            panic!("{} requests for src/a.rs: {stderr}", of_a.len());
-        };
-        assert!(message(read, "user").contains("choose what to read before"));
-        assert!(!message(read, "user").contains("xs.iter().sum()"));
-        assert!(message(read, "user").contains("+pub fn elsewhere_in_the_change()"));
-        assert_eq!(message(read, "system"), message(first, "system"));
-        assert!(message(first, "user").contains("xs.iter().sum()"));
-        assert!(message(verify, "user").contains("Now verify each numbered candidate"));
+            .partition(|r| message(r, "user").contains("Now verify each numbered candidate"));
+        assert_eq!((first.len(), verify.len()), (1, 1), "{stderr}");
+        let (first, verify) = (first[0], verify[0]);
 
         assert!(message(first, "user").contains("+pub fn elsewhere_in_the_change()"));
         let user = message(verify, "user");
@@ -187,9 +179,8 @@ fn on_the_findings_and_the_line_report_the_verdicts_and_the_lookups() {
     );
 }
 
-/// `--deep-tool-calls` is the lookups a file may run per round. With one,
-/// the definition is read first, the candidates' search runs, and the
-/// verifier is told the others did not.
+/// `--deep-tool-calls` is the lookups a file may run. With one, the shared
+/// definition runs and the verifier is told the others did not.
 #[test]
 fn the_tool_call_limit_is_the_lookup_limit() {
     for (env, extra) in [
@@ -200,12 +191,12 @@ fn the_tool_call_limit_is_the_lookup_limit() {
         let (out, sent) = deep_review(dir.path(), &env, &["src/a.rs"], extra);
         let stderr = stderr(&out);
         assert!(
-            stderr.contains("lookups asked 5, run 2, empty 1, failed 0, dropped 3"),
+            stderr.contains("lookups asked 5, run 1, empty 0, failed 0, dropped 4"),
             "{stderr}"
         );
-        let user = message(&sent[2], "user");
+        let user = message(&sent[1], "user");
         assert!(user.contains("xs.iter().sum()"), "{user}");
-        assert_eq!(user.matches("not run, over the limit of 1").count(), 2);
+        assert_eq!(user.matches("not run, over the limit of 1").count(), 3);
     }
 }
 
@@ -218,7 +209,7 @@ fn a_lookup_of_a_file_review_toml_excludes_is_refused() {
         std::fs::create_dir_all(dir.path().join(".quorum")).unwrap();
         std::fs::write(dir.path().join(".quorum/review.toml"), config).unwrap();
         let (out, sent) = deep_review(dir.path(), &[(SETTING, "1")], &["src/a.rs"], &[]);
-        (stderr(&out), message(&sent[2], "user"), sent)
+        (stderr(&out), message(&sent[1], "user"), sent)
     };
     let (stderr, user, sent) = review("[[scope]]\npaths = [\"fixtures/**\"]\naxes = []\n");
     assert!(
@@ -247,36 +238,38 @@ fn a_lookup_of_a_file_review_toml_excludes_is_refused() {
     assert!(user.contains("pub fn planted_helper()"), "{user}");
 }
 
-/// #943: what the verifier refuted is in the trace with its reason, since no
-/// output shows it.
+/// What the verifier refuted is in the trace with its reason, since no output
+/// shows it. The loop and the stages both.
 #[test]
 fn a_refuted_candidate_is_in_the_trace() {
-    let dir = project();
-    let home = tempfile::tempdir().unwrap();
-    let (out, _) = support::with_cassette(home.path(), "staged_deep_refuted", |mut cmd| {
-        cmd.env(SETTING, "1")
-            .args(["review", "--json", "--skip-context7", "--deep", "--trace"])
-            .arg("--diff-file")
-            .arg(dir.path().join("change.patch"))
-            .arg(dir.path().join("src/a.rs"))
-            .output()
-            .unwrap()
-    });
-    assert!(stderr(&out).contains("refuted 1;"), "{}", stderr(&out));
-    let trace = std::fs::read_to_string(home.path().join(".quorum/trace.jsonl")).unwrap();
-    let line = trace
-        .lines()
-        .find(|l| l.contains("candidate refuted"))
-        .unwrap_or_else(|| panic!("{trace}"));
-    let fields = &serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"];
-    assert_eq!(fields["line"], 2);
-    for (field, says) in [
-        ("file", "src/a.rs"),
-        ("candidate_file", "src/b.rs"),
-        ("candidate", "checked_total() may not check anything"),
-        ("reason", "src/b.rs:2 sums every element"),
-    ] {
-        assert!(fields[field].as_str().unwrap().contains(says), "{line}");
+    for staged in ["0", "1"] {
+        let dir = project();
+        let home = tempfile::tempdir().unwrap();
+        let (out, _) = support::with_cassette(home.path(), "staged_deep_refuted", |mut cmd| {
+            cmd.env(SETTING, staged)
+                .args(["review", "--json", "--skip-context7", "--deep", "--trace"])
+                .arg("--diff-file")
+                .arg(dir.path().join("change.patch"))
+                .arg(dir.path().join("src/a.rs"))
+                .output()
+                .unwrap()
+        });
+        assert!(stderr(&out).contains("refuted 1;"), "{}", stderr(&out));
+        let trace = std::fs::read_to_string(home.path().join(".quorum/trace.jsonl")).unwrap();
+        let line = trace
+            .lines()
+            .find(|l| l.contains("candidate refuted"))
+            .unwrap_or_else(|| panic!("{staged}: {trace}"));
+        let fields = &serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"];
+        assert_eq!(fields["line"], 2);
+        for (field, says) in [
+            ("file", "src/a.rs"),
+            ("candidate_file", "src/b.rs"),
+            ("candidate", "checked_total() may not check anything"),
+            ("reason", "src/b.rs:2 sums every element"),
+        ] {
+            assert!(fields[field].as_str().unwrap().contains(says), "{line}");
+        }
     }
 }
 

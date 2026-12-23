@@ -167,18 +167,6 @@ pub fn found_nothing(tool: &str, output: &str) -> bool {
     }
 }
 
-/// Whether the byte budget cut a tool's output short, so the same call with
-/// more bytes would show more. File content cannot say it: its lines start
-/// with a number or a path.
-pub fn was_cut(output: &str) -> bool {
-    output
-        .lines()
-        .any(|l| l.starts_with("[truncated") || l == CUT_MARKER.trim_start())
-}
-
-/// Ends an output [`truncate`] cut.
-const CUT_MARKER: &str = "\n... (truncated)";
-
 /// What the model is told when it asks for a file the repository keeps from
 /// it. A tool error, not a failed review.
 const KEPT_FROM_MODEL: &str = "kept from the model by the repository's review config";
@@ -1190,16 +1178,17 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
+        const MARKER: &str = "\n... (truncated)";
         // Reserve space for the marker within the budget so the total
         // output (body + marker) never exceeds `max`.
-        if max < CUT_MARKER.len() {
+        if max < MARKER.len() {
             // Budget too small to fit the marker; just hard-truncate.
             let safe_end = s.floor_char_boundary(max);
             s[..safe_end].to_string()
         } else {
-            let body_budget = max - CUT_MARKER.len();
+            let body_budget = max - MARKER.len();
             let safe_end = s.floor_char_boundary(body_budget);
-            format!("{}{}", &s[..safe_end], CUT_MARKER)
+            format!("{}{}", &s[..safe_end], MARKER)
         }
     }
 }

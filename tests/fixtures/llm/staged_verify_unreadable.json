@@ -8,7 +8,7 @@
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "{\"lookups\": [], \"candidates\": [{\"line\": 2, \"mechanism\": \"the result of fs::write is dropped\", \"evidence\": \"line 2\", \"category\": \"reliability\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 4, \"mechanism\": \"nothing asserts the returned size\", \"evidence\": \"line 4\", \"category\": \"Testing Antipatterns\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 3, \"mechanism\": \"the length is computed on every call\", \"evidence\": \"line 3\", \"category\": \"performance\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 1, \"mechanism\": \"save() does two things\", \"evidence\": \"line 1\", \"category\": \"readability\", \"lookups\": [{\"definition\": \"save\"}]}], \"verdicts\": [\"not a verdict\"]}"
+        "content": "{\"candidates\": [{\"line\": 2, \"mechanism\": \"the result of fs::write is dropped\", \"evidence\": \"line 2\", \"category\": \"reliability\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 4, \"mechanism\": \"nothing asserts the returned size\", \"evidence\": \"line 4\", \"category\": \"Testing Antipatterns\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 3, \"mechanism\": \"the length is computed on every call\", \"evidence\": \"line 3\", \"category\": \"performance\", \"lookups\": [{\"definition\": \"save\"}]}, {\"line\": 1, \"mechanism\": \"save() does two things\", \"evidence\": \"line 1\", \"category\": \"readability\", \"lookups\": [{\"definition\": \"save\"}]}], \"verdicts\": [\"not a verdict\"]}"
       },
       "finish_reason": "stop"
     }

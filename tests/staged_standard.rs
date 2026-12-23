@@ -5,7 +5,7 @@
 //! always did.
 //!
 //! `staged_lenses` is hand-written, like `staged_deep`: one object that
-//! answers every request (`--deep`'s read request with no lookups). Its four candidates are on lines 1 to 4 of
+//! answers both requests. Its four candidates are on lines 1 to 4 of
 //! [`SUBJECT`] and name as their lens "reliability", "Testing Antipatterns",
 //! "performance" and "readability"; each also asks for a lookup nobody
 //! offered. No
@@ -151,15 +151,6 @@ fn lenses(req: &serde_json::Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// Requests per file: `--deep` first asks what to read (#943).
-fn per_file(args: &[&str]) -> usize {
-    2 + usize::from(args.contains(&"--deep"))
-}
-
-fn is_read(req: &serde_json::Value) -> bool {
-    message(req, "user").contains("choose what to read before")
-}
-
 fn is_verify(req: &serde_json::Value) -> bool {
     message(req, "user").contains("Now verify each numbered candidate")
 }
@@ -207,8 +198,8 @@ fn standard_and_deep_candidates_requests_differ_only_in_the_lookup_text() {
     let first = |mode: &[&str]| {
         let args = [&["--diff-file", patch.to_str().unwrap()], mode].concat();
         let run = review(dir.path(), &env, &args, &["src/a.rs"]);
-        assert_eq!(run.sent.len(), per_file(mode), "{mode:?}: {}", run.stderr);
-        run.sent[run.sent.len() - 2].clone()
+        assert_eq!(run.sent.len(), 2, "{mode:?}: {}", run.stderr);
+        run.sent[0].clone()
     };
     for axes in [&[][..], &["--axes", "performance,security"]] {
         let standard = first(axes);
@@ -220,7 +211,7 @@ fn standard_and_deep_candidates_requests_differ_only_in_the_lookup_text() {
         let mut rest = message(&deep, "user").to_string();
         for (from, to) in [
             (
-                " Where a candidate depends on code not shown here",
+                " Where a candidate depends on code outside that view",
                 "gives the check what they return.",
             ),
             (", \"lookups\": an array", "relative to the project's root"),
@@ -233,11 +224,11 @@ fn standard_and_deep_candidates_requests_differ_only_in_the_lookup_text() {
     }
 }
 
-/// The requests of a file start with the same system message, and the
+/// The two requests of a file start with the same system message, and the
 /// whole view of the file is in it, its change included, so the provider's
-/// prompt cache can serve it to the later ones (#941).
+/// prompt cache can serve it to the second (#941).
 #[test]
-fn the_requests_of_a_file_share_a_system_message_that_holds_its_view() {
+fn the_two_requests_of_a_file_share_a_system_message_that_holds_its_view() {
     for config in ["", "[project]\nnotes = [\"NOTED\"]\n"] {
         let dir = project(config);
         let patch = dir.path().join("change.patch");
@@ -246,12 +237,10 @@ fn the_requests_of_a_file_share_a_system_message_that_holds_its_view() {
         for mode in [&[][..], &["--deep"], &["--axes", "audit"]] {
             let args = [mode, &["--diff-file", patch.to_str().unwrap()]].concat();
             let run = review(dir.path(), ON, &args, &["src/a.rs"]);
-            assert_eq!(run.sent.len(), per_file(&args), "{args:?}: {}", run.stderr);
+            assert_eq!(run.sent.len(), 2, "{args:?}: {}", run.stderr);
             let shared = &run.sent[0]["messages"][0];
             assert_eq!(shared["role"], "system");
-            for later in &run.sent[1..] {
-                assert_eq!(shared, &later["messages"][0], "{args:?}");
-            }
+            assert_eq!(shared, &run.sent[1]["messages"][0], "{args:?}");
             let shown = message(&run.sent[0], "system");
             assert!(shown.ends_with("</code_under_review>"), "{shown}");
             assert!(shown.contains("n * 2") && shown.contains("-    old();"));
@@ -262,7 +251,7 @@ fn the_requests_of_a_file_share_a_system_message_that_holds_its_view() {
     }
 }
 
-/// The candidates and the verify request of both modes name the axes selected for the file, one line
+/// Both requests of both modes name the axes selected for the file, one line
 /// each from the manifest, and no other.
 #[test]
 fn both_requests_name_the_selected_axes_and_only_those() {
@@ -292,13 +281,8 @@ fn both_requests_name_the_selected_axes_and_only_those() {
         for mode in [&[][..], &["--deep"]] {
             let args = [args, mode].concat();
             let run = review(dir.path(), ON, &args, &[file]);
-            assert_eq!(
-                run.sent.len(),
-                per_file(&args),
-                "{args:?} {file}: {}",
-                run.stderr
-            );
-            for req in run.sent.iter().filter(|r| !is_read(r)) {
+            assert_eq!(run.sent.len(), 2, "{args:?} {file}: {}", run.stderr);
+            for req in &run.sent {
                 assert_eq!(lenses(req), expected, "{args:?} {file}");
             }
         }
@@ -418,7 +402,7 @@ fn a_file_a_scope_leaves_no_axes_is_not_sent_and_is_reported() {
         for mode in [&[][..], &["--deep"]] {
             for (parallel, files, requests) in [
                 ("1", &["src/a.rs"][..], 0),
-                ("4", &["src/a.rs", "src/c.rs"], per_file(mode)),
+                ("4", &["src/a.rs", "src/c.rs"], 2),
             ] {
                 let args = [&["--parallel", parallel], mode].concat();
                 let run = review(dir.path(), ON, &args, files);
@@ -502,13 +486,10 @@ fn a_deep_lookup_of_an_excluded_file_is_refused_with_axes_too() {
     let dir = project("[[scope]]\npaths = [\"fixtures/**\"]\naxes = []\n");
     let args = ["--deep", "--axes", "security"];
     let run = review_off("staged_deep", dir.path(), ON, &args, &["src/a.rs"]);
-    assert_eq!(run.sent.len(), 3, "{}", run.stderr);
-    let verify = message(&run.sent[2], "user");
+    assert_eq!(run.sent.len(), 2, "{}", run.stderr);
+    let verify = message(&run.sent[1], "user");
     assert!(verify.contains("is kept from the model by"), "{verify}");
-    for req in &run.sent {
-        let shown = message(req, "user");
-        assert!(!shown.contains("planted_helper()"), "{shown}");
-    }
+    assert!(!verify.contains("planted_helper()"), "{verify}");
 }
 
 /// Unset, empty or `0`: a request per axis, each with the axis's prompt, and
