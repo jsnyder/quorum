@@ -54,7 +54,9 @@ jobs:
         # the full LLM review; if unset, it cleanly falls back to AST-only. No code
         # change to switch -- just add the secrets.
         run: |
-          files=$(git diff --name-only ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
+          # A deleted file cannot be opened, so passing it failed the review
+          # (exit 3). What it contained is not reviewed.
+          files=$(git diff --name-only --diff-filter=d ${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }} \
             | grep -vE '(^|/)docs/|\.(md|markdown|txt|lock)$' || true)
           if [ -z "$files" ]; then
             echo "No reviewable code files changed; nothing to review."
