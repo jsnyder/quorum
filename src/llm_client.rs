@@ -387,8 +387,10 @@ pub struct OpenAiClient {
 /// The reasoning effort is resolved here, once, by
 /// [`Config::resolve_reasoning_effort`](crate::config::Config::resolve_reasoning_effort):
 /// `effort_flag` (`--reasoning-effort`; the daemon and MCP server pass
-/// `None`), else `QUORUM_REASONING_EFFORT`, else `low`. The daemon and MCP
-/// server used to build their own client and sent no effort at all.
+/// `None`), else `QUORUM_REASONING_EFFORT`, else per request by its model
+/// ([`default_reasoning_effort`](crate::config::default_reasoning_effort)).
+/// The daemon and MCP server used to build their own client and sent no
+/// effort at all.
 ///
 /// The proxy-cache bypass is resolved here too, by
 /// [`Config::resolve_bypass_proxy_cache`](crate::config::Config::resolve_bypass_proxy_cache):
@@ -406,7 +408,7 @@ pub fn review_client(
     };
     Ok(Some(
         OpenAiClient::new(&cfg.base_url, api_key)?
-            .with_reasoning_effort(Some(cfg.resolve_reasoning_effort(effort_flag)))
+            .with_reasoning_effort(cfg.resolve_reasoning_effort(effort_flag))
             .with_bypass_proxy_cache(cfg.resolve_bypass_proxy_cache(no_cache_flag))
             .with_service_tier(cfg.service_tier.clone()),
     ))
@@ -1083,6 +1085,14 @@ impl OpenAiClient {
         self
     }
 
+    /// The effort a request to `model` carries: the one the user chose, else
+    /// the model's default.
+    fn effort_for(&self, model: &str) -> &str {
+        self.reasoning_effort
+            .as_deref()
+            .unwrap_or_else(|| crate::config::default_reasoning_effort(model))
+    }
+
     pub fn with_bypass_proxy_cache(mut self, bypass: bool) -> Self {
         self.bypass_proxy_cache = bypass;
         self
@@ -1404,9 +1414,7 @@ impl OpenAiClient {
         if supports_temperature(model) {
             body["temperature"] = serde_json::json!(0.3);
         }
-        if let Some(effort) = &self.reasoning_effort {
-            body["reasoning_effort"] = serde_json::Value::String(effort.clone());
-        }
+        body["reasoning_effort"] = self.effort_for(model).into();
         body["max_completion_tokens"] = serde_json::json!(REVIEW_MAX_COMPLETION_TOKENS);
 
         let url = format!("{}/chat/completions", self.base_url);
@@ -1453,10 +1461,8 @@ impl OpenAiClient {
         if supports_temperature(model) {
             body["temperature"] = serde_json::json!(0.3);
         }
-        if let Some(effort) = &self.reasoning_effort {
-            // Responses API uses nested reasoning.effort format
-            body["reasoning"] = serde_json::json!({ "effort": effort });
-        }
+        // Responses API uses nested reasoning.effort format
+        body["reasoning"] = serde_json::json!({ "effort": self.effort_for(model) });
 
         let url = format!("{}/responses", self.base_url);
         let json = self.exchange(&url, body, "Responses API Error").await?;
@@ -1527,9 +1533,7 @@ impl OpenAiClient {
         if supports_temperature(model) {
             body["temperature"] = serde_json::json!(0.3);
         }
-        if let Some(effort) = &self.reasoning_effort {
-            body["reasoning_effort"] = serde_json::Value::String(effort.clone());
-        }
+        body["reasoning_effort"] = self.effort_for(model).into();
         body["max_completion_tokens"] = serde_json::json!(REVIEW_MAX_COMPLETION_TOKENS);
 
         let url = format!("{}/chat/completions", self.base_url);
@@ -1809,11 +1813,12 @@ mod tests {
         let c = review_client(&review_cfg(Some("sk"), Some("high")), None, false)
             .unwrap()
             .expect("a key builds a client");
-        assert_eq!(c.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(c.effort_for("gpt-6.1-terra"), "high");
         let c = review_client(&review_cfg(Some("sk"), None), None, false)
             .unwrap()
             .expect("a key builds a client");
-        assert_eq!(c.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(c.effort_for("gpt-6.1-terra"), "none");
+        assert_eq!(c.effort_for("m"), "low");
     }
 
     #[test]

@@ -639,7 +639,7 @@ pub struct ReviewOpts {
     pub ensemble: bool,
 
     /// Reasoning effort: none, minimal, low, medium, high, xhigh, max, ultra
-    /// (default: QUORUM_REASONING_EFFORT, else low)
+    /// (default: QUORUM_REASONING_EFFORT, else none for gpt-6.1-terra and low for other models)
     #[arg(long, value_parser = validate_reasoning_effort)]
     pub reasoning_effort: Option<String>,
 

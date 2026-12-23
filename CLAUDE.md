@@ -63,7 +63,8 @@ QUORUM_BASE_URL=https://litellm.example.com   # OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                          # enables LLM review
 QUORUM_MODEL=gpt-6.1-terra                     # default model (after v0.33.0; was gpt-5.6, before that gpt-5.4)
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,gemini-2.5-pro  # for --ensemble
-QUORUM_REASONING_EFFORT=low                    # none|minimal|low|medium|high|xhigh|max|ultra; default low.
+QUORUM_REASONING_EFFORT=low                    # none|minimal|low|medium|high|xhigh|max|ultra; default none for
+                                               # gpt-6.1-terra, low for other models (some refuse none with HTTP 400).
                                                # --reasoning-effort outranks it; read at start by review, the daemon
                                                # and the MCP server (`config::REASONING_EFFORTS`, one list for both).
                                                # An unknown value is exit 3 naming the variable; empty means unset.
@@ -86,7 +87,8 @@ QUORUM_SERVICE_TIER=flex                       # the service tier every model re
                                                # anything else is exit 3. Added in `OpenAiClient::post_json`. An answer that
                                                # names another tier is one stderr note. Raise both HTTP timeouts below with
                                                # it (CI: 900): an answer over the read timeout is cut off, and sent again
-                                               # while the 600 s for retries lasts. `stats` prices at standard, uncached.
+                                               # while the 600 s for retries lasts, unless the response had started
+                                               # (that fails). `stats` prices at standard, uncached.
                                                # This repo's CI review sets flex.
 GITHUB_TOKEN=ghp_...                           # GitHub API token for PR comments
 

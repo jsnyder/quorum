@@ -308,7 +308,7 @@ Hydration context scoped to changed lines only. Same finding quality, smaller pr
 | --compact | Token-efficient output (1 finding/line) | --compact |
 | --parallel N | Max concurrent LLM calls (default: 4, 0=unlimited, 1=sequential) | --parallel 8 |
 | --framework X | Override framework detection (e.g., home-assistant, terraform) | --framework terraform |
-| --reasoning-effort | Control reasoning depth (none/minimal/low/medium/high/xhigh/max/ultra; default QUORUM_REASONING_EFFORT, else low) | --reasoning-effort=low |
+| --reasoning-effort | Control reasoning depth (none/minimal/low/medium/high/xhigh/max/ultra; default QUORUM_REASONING_EFFORT, else none for gpt-6.1-terra, low for other models) | --reasoning-effort=low |
 | --calibration-model | Model for auto-calibration pass | --calibration-model=gpt-5.3-codex |
 | --no-auto-calibrate | Skip automatic triage | |
 | --judge | Enable LLM micro-judge for speculative AST rules | --judge |

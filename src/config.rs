@@ -27,9 +27,20 @@ pub const REASONING_EFFORTS: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-/// The effort sent when neither `--reasoning-effort` nor
-/// `QUORUM_REASONING_EFFORT` is set: low reasoning is what code review needs.
-pub const DEFAULT_REASONING_EFFORT: &str = "low";
+/// The effort sent to `model` when neither `--reasoning-effort` nor
+/// `QUORUM_REASONING_EFFORT` is set. `none` only for the model it was
+/// measured on, by name and not as "the default model", so that changing the
+/// default does not carry it along: gpt-6.1-terra found more of 64 known defects at
+/// `none` than at `low` in each of four review modes, at about the same cost
+/// (CHANGELOG). Not for every model: OpenAI answers `none` with HTTP 400 for
+/// some, gpt-6.1-sol and gpt-6-astra among them. A provider prefix
+/// (`openai/gpt-6.1-terra`) names the same model.
+pub fn default_reasoning_effort(model: &str) -> &'static str {
+    match model.rsplit('/').next() {
+        Some("gpt-6.1-terra") => "none",
+        _ => "low",
+    }
+}
 
 /// `s` when it is one of [`REASONING_EFFORTS`] (case-sensitive), else the
 /// valid values, for the caller to prefix with the flag or variable name.
@@ -146,13 +157,13 @@ impl Config {
         no_cache_flag || self.bypass_proxy_cache
     }
 
-    /// The reasoning effort a client sends: `flag` (`--reasoning-effort`),
-    /// else `QUORUM_REASONING_EFFORT`, else [`DEFAULT_REASONING_EFFORT`].
-    /// The daemon and the MCP server have no flag and pass `None`.
-    pub fn resolve_reasoning_effort(&self, flag: Option<&str>) -> String {
+    /// The reasoning effort the user chose: `flag` (`--reasoning-effort`),
+    /// else `QUORUM_REASONING_EFFORT`. `None` leaves each request to its
+    /// model's [`default_reasoning_effort`]. The daemon and the MCP server
+    /// have no flag and pass `None`.
+    pub fn resolve_reasoning_effort(&self, flag: Option<&str>) -> Option<String> {
         flag.or(self.reasoning_effort.as_deref())
-            .unwrap_or(DEFAULT_REASONING_EFFORT)
-            .to_string()
+            .map(str::to_string)
     }
 
     fn validate_url(base_url: &str) -> anyhow::Result<()> {
@@ -337,14 +348,29 @@ mod tests {
     #[test]
     fn reasoning_effort_resolves_flag_then_env_then_default() {
         let env = Config::load(&source_from(&[("QUORUM_REASONING_EFFORT", "high")])).unwrap();
-        assert_eq!(env.resolve_reasoning_effort(Some("max")), "max");
-        assert_eq!(env.resolve_reasoning_effort(None), "high");
-        let unset = Config::load(&empty_source()).unwrap();
         assert_eq!(
-            unset.resolve_reasoning_effort(None),
-            DEFAULT_REASONING_EFFORT
+            env.resolve_reasoning_effort(Some("max")).as_deref(),
+            Some("max")
         );
-        assert_eq!(DEFAULT_REASONING_EFFORT, "low");
+        assert_eq!(env.resolve_reasoning_effort(None).as_deref(), Some("high"));
+        let unset = Config::load(&empty_source()).unwrap();
+        assert_eq!(unset.resolve_reasoning_effort(None), None);
+    }
+
+    #[test]
+    fn only_the_measured_model_defaults_to_no_reasoning() {
+        for model in ["gpt-6.1-terra", "openai/gpt-6.1-terra"] {
+            assert_eq!(default_reasoning_effort(model), "none", "{model}");
+        }
+        for model in [
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6.1-terra-x",
+            "claude",
+            "",
+        ] {
+            assert_eq!(default_reasoning_effort(model), "low", "{model}");
+        }
     }
 
     #[test]

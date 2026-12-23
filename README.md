@@ -207,7 +207,7 @@ quorum review file.py --no-auto-calibrate
 
 # Control reasoning depth
 quorum review file.py --reasoning-effort high  # deep analysis, slower
-quorum review file.py --reasoning-effort none  # fastest, no reasoning
+quorum review file.py --reasoning-effort none  # no reasoning: the default for gpt-6.1-terra
 ```
 
 Verdicts (tp/fp/partial/wontfix) accumulate in `~/.quorum/feedback.jsonl`. The calibrator uses them to suppress known FPs and boost known TPs on future reviews.
@@ -353,7 +353,8 @@ Matching: case-insensitive substring on title, exact on category, glob on file p
 QUORUM_BASE_URL=https://api.openai.com/v1  # any OpenAI-compatible endpoint
 QUORUM_API_KEY=sk-...                       # enables LLM review
 QUORUM_MODEL=gpt-6.1-terra                  # default review model
-QUORUM_REASONING_EFFORT=low                 # none|minimal|low|medium|high|xhigh|max|ultra (default low)
+QUORUM_REASONING_EFFORT=low                 # none|minimal|low|medium|high|xhigh|max|ultra
+                                            # (default: none for gpt-6.1-terra, low for other models)
 QUORUM_SERVICE_TIER=flex                    # flex (OpenAI: half price, slower) or default; unset asks for none.
                                             # With flex, raise both HTTP timeouts below to 900
 QUORUM_ENSEMBLE_MODELS=gpt-5.4,claude       # for --ensemble mode
