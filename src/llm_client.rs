@@ -424,6 +424,19 @@ pub(crate) const DEFAULT_ALLOWED_BASE_URL_HOSTS: &[&str] = &[
     "generativelanguage.googleapis.com",
 ];
 
+/// Whether `url` is a model provider's own API, with no proxy in between: the
+/// built-in hosts above, OpenAI's regional hosts, or an Azure OpenAI resource.
+fn is_direct_provider(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.host_str().is_some_and(|host| {
+        DEFAULT_ALLOWED_BASE_URL_HOSTS.contains(&host)
+            || host.ends_with(".api.openai.com")
+            || host.ends_with(".openai.azure.com")
+    })
+}
+
 /// Policy controlling `OpenAiClient::new` URL validation (#119).
 ///
 /// The defaults model "secure-by-design + actionable fail-fast": an
@@ -1195,11 +1208,12 @@ impl OpenAiClient {
     /// header.
     fn post_json(&self, url: &str, mut body: serde_json::Value) -> reqwest::RequestBuilder {
         redact_request_body(&mut body);
-        if self.bypass_proxy_cache {
+        if self.bypass_proxy_cache && !is_direct_provider(url) {
             // LiteLLM-style hint: bypass the proxy's response cache so each
             // call reaches the upstream provider. Lets upstream prompt cache
-            // (and its `cached_tokens` telemetry) take effect; harmless when
-            // the proxy doesn't recognize this field.
+            // (and its `cached_tokens` telemetry) take effect. Not sent to a
+            // provider directly: there is no proxy cache to bypass, and OpenAI
+            // answers the unknown field with a 400.
             //
             // #534: this used to be set in each of the three body builders,
             // and `judge_completion` -- the fourth -- did not set it. So a
@@ -3973,6 +3987,39 @@ mod tests {
              Current length: {} chars",
             prompt.len()
         );
+    }
+
+    /// OpenAI answers an unknown body field with a 400, so `--no-cache` failed
+    /// every request sent to it directly. The field is for a proxy.
+    #[test]
+    fn only_a_proxy_is_sent_the_cache_field() {
+        let sends_cache = |url: &str| {
+            let client = build_test_client("http://127.0.0.1:1").with_bypass_proxy_cache(true);
+            let req = client
+                .post_json(url, serde_json::json!({"model": "m"}))
+                .build()
+                .unwrap();
+            let body = req.body().and_then(|b| b.as_bytes()).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+            body.get("cache").is_some()
+        };
+        for direct in [
+            "https://api.openai.com/v1/chat/completions",
+            "https://API.OPENAI.COM/v1/responses",
+            "https://eu.api.openai.com/v1/responses",
+            "https://team.openai.azure.com/openai/v1/responses",
+            "https://api.anthropic.com/v1/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ] {
+            assert!(!sends_cache(direct), "{direct}");
+        }
+        for proxy in [
+            "https://litellm.example.com/v1/chat/completions",
+            "https://api.openai.com.example.com/v1/chat/completions",
+            "http://127.0.0.1:4000/v1/chat/completions",
+        ] {
+            assert!(sends_cache(proxy), "{proxy}");
+        }
     }
 
     /// #534: every outbound path must honor `--no-cache`.
