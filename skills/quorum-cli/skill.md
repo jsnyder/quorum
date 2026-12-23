@@ -37,6 +37,26 @@ quorum review src/auth.py src/db.py
 
 Runs local AST patterns (instant) + LLM cold read (if API key set). Findings merged and calibrated against feedback history.
 
+### Background review (how an agent should run one)
+
+A review can take several minutes, more with the flex tier, so start it in the background and keep working. In Claude Code, that is the Bash tool with `run_in_background: true`; the session is notified when it exits.
+
+```bash
+cd "$(git rev-parse --show-toplevel)"
+out=$(mktemp -d); base=$(git merge-base origin/main HEAD)
+git diff "$base" > "$out/change.patch"
+quorum review $(git diff --name-only --diff-filter=d "$base") \
+  --diff-file "$out/change.patch" --json > "$out/findings.json" 2> "$out/quorum.err"
+echo "exit $? $out"
+```
+
+- `git diff` leaves out untracked files: `git add` (or `git add -N`) new ones first.
+- Quorum reads the files while it runs, so work on other files until it exits. To keep editing the same ones, commit and run the review from a second worktree.
+- Exit 0 to 2 are results. Exit 3 means the review failed or is incomplete, and `quorum.err` says why.
+- Add `--deep` for a change that depends on other files.
+
+**Flex tier:** `QUORUM_SERVICE_TIER=flex` asks OpenAI for half-price, slower processing. Set both timeouts with it: `QUORUM_HTTP_TIMEOUT=900 QUORUM_HTTP_READ_TIMEOUT=900`. For an answer you are waiting on, `QUORUM_SERVICE_TIER=default` puts one run back at normal speed.
+
 ### Compact output (for LLM consumption)
 
 ```bash
