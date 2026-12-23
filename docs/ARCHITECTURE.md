@@ -411,11 +411,11 @@ Each skill axis (the default set is correctness, security and testing-antipatter
 
 On eval/real (29 cases, 39 defects, gpt-6.1-terra, 3 runs each) candidates mode matched 28, 31 and 27 defects per run against 21, 17 and 18 for single pass, with about 2.3x the model findings and about 30% more cost per run. The findings then go through grounding, `in_diff` and calibration like the axes' (see Grounding).
 
-**Tried and removed (#922).** Two switches that were off by default never shipped in a release: `QUORUM_STAGED=1` (#936, #938: candidates, lookups run by quorum, and a verify request in a fresh conversation, in place of the loop or of the axes) and `QUORUM_CROSS_FILE_CONTEXT=1` (#927: definitions from other files in `<hydration_context>`). Measured on 64 known defects (`eval/real` and `eval/crossfile`, gpt-6.1-terra, effort `none`, flex prices, matched by hand, one run per row but two for `--deep`); "real" is a blinded check of findings, a sample of them where there were many:
+**Tried and removed (#922).** Two switches that were off by default never shipped in a release: `QUORUM_STAGED=1` (#936, #938: candidates, lookups run by quorum, and a verify request in a fresh conversation, in place of the loop or of the axes) and `QUORUM_CROSS_FILE_CONTEXT=1` (#927: definitions from other files in `<hydration_context>`). Measured on 64 known defects, 61 of them distinct (`eval/real` and `eval/crossfile`, gpt-6.1-terra, effort `none`, flex prices, matched by hand (twice for standard, hence the range), one run per row but two for `--deep`); "real" is a blinded check of findings, a sample of them where there were many:
 
 | review | defects found | findings shown | judged real | cost |
 |---|---|---|---|---|
-| standard | 26 | 89 | 58% | $0.69 |
+| standard | 26-27 | 89 | 58% | $0.69 |
 | standard, cross-file context | 21 | 80 | - | $0.71 |
 | standard, staged | 33 | 281 | 14-23% | $0.82 |
 | `--deep` | 41, 38 | 247, 249 | 51% | $1.84, $2.08 |

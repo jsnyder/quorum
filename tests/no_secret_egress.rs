@@ -121,6 +121,34 @@ fn deep_review_sends_no_secret() {
     assert_no_canary("--deep", &bodies);
 }
 
+/// What a tool returns comes from files nobody asked to review.
+#[test]
+fn deep_review_sends_no_secret_a_tool_returned() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+    std::fs::write(tmp.path().join("Cargo.toml"), "[package]\nname = \"p\"\n").unwrap();
+    std::fs::write(
+        tmp.path().join("src/b.rs"),
+        format!("pub fn checked_total() {{\n    let api_key = \"{CANARY}\";\n}}\n"),
+    )
+    .unwrap();
+    let subject = tmp.path().join("src/a.rs");
+    std::fs::write(&subject, "fn report() {\n    checked_total()\n}\n").unwrap();
+    let (_out, sent) = support::with_cassette(tmp.path(), "deep_find_definition", |mut cmd| {
+        cmd.env("QUORUM_DEEP_FIND_DEFINITION", "1")
+            .args(["review", "--no-cache", "--skip-context7", "--deep"])
+            .arg(&subject)
+            .output()
+            .unwrap()
+    });
+    let bodies: Vec<String> = sent.iter().map(|b| b.to_string()).collect();
+    assert_no_canary("--deep, tool result", &bodies);
+    assert!(
+        bodies.iter().any(|b| b.contains("let api_key")),
+        "the tool must return the line, or this proves nothing: {bodies:?}"
+    );
+}
+
 /// The Responses API is a wholly different body shape -- `instructions` and
 /// `input` rather than `messages` -- reached only by codex models. A
 /// key-based redactor that only knew about `messages` would leak here.

@@ -1073,10 +1073,8 @@ fn json_list(value: serde_json::Value, key: &str) -> Option<Vec<serde_json::Valu
     }
 }
 
-/// The candidates turn's answer: how many candidates it lists. An answer
-/// that is not a list of candidates is an error (fail fast).
 /// The candidates turn's list. An answer that is not a JSON list fails the
-/// file; a sparse item does not: it stays in the list VERIFY indexes, and
+/// file (fail fast); a sparse item does not: it stays in the list VERIFY indexes, and
 /// `text` is `None` for one with no text, which the stderr line counts.
 fn parse_candidates(text: &str) -> anyhow::Result<Vec<ListedCandidate>> {
     let items = extract_json(text)

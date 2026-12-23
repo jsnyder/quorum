@@ -76,7 +76,7 @@ pub fn hydrate(
             &mut ctx.callee_signatures,
             &mut ctx.qualified_names,
             &mut seen_callees,
-            &mut Vec::new(),
+            None,
         );
 
         collect_type_refs_in_range(
@@ -89,7 +89,7 @@ pub fn hydrate(
             &all_types,
             &mut ctx.type_definitions,
             &mut seen_types,
-            &mut Vec::new(),
+            None,
         );
 
         // Walk identifier-like leaf nodes (NOT comments / string literals) in the
@@ -333,7 +333,7 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
         &mut ctx.callee_signatures,
         &mut ctx.qualified_names,
         &mut Default::default(),
-        &mut calls,
+        Some(&mut calls),
     );
     collect_type_refs_in_range(
         &root,
@@ -345,7 +345,7 @@ fn file_uses(file: &SourceFile<'_>) -> FileUses {
         &types,
         &mut ctx.type_definitions,
         &mut Default::default(),
-        &mut used_types,
+        Some(&mut used_types),
     );
     drop_own_names(&mut calls, &mut used_types, &root, source, &types);
     // What `use std::..` brings in is no changed file's, however it is used.
@@ -464,8 +464,9 @@ fn module_name(path: &std::path::Path) -> Option<&str> {
 /// A name defined in more files than this relates none of them: past a few,
 /// which one is meant is a guess.
 const RELATED_MAX_DEFINITIONS: usize = 3;
-/// Files larger than this are not read, as for `find_definition`.
+/// Files larger than this are not compared.
 const RELATED_MAX_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Files whose definitions can answer each other's calls, by extension.
 fn language_family(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -917,7 +918,7 @@ fn collect_calls_in_range(
     out: &mut Vec<String>,
     qnames_out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
-    unresolved: &mut Vec<String>,
+    mut unresolved: Option<&mut Vec<String>>,
 ) {
     // Every node, regardless of whether its parent was in range: nested calls
     // f(g(h())) are each visited, and calls inside outer scopes that happen to
@@ -957,6 +958,9 @@ fn collect_calls_in_range(
                         }
                     }
                 }
+                let Some(unresolved) = unresolved.as_deref_mut() else {
+                    continue;
+                };
                 // `f::<T>()`: the name is the generic function's own
                 // (the same-file match above is left as it was).
                 let (callee, name) = match func_node.kind() {
@@ -972,7 +976,7 @@ fn collect_calls_in_range(
                 };
                 // A local function of the same name answers a plain call;
                 // `module::f()` or `Type::f()` may still be another file's
-                // (a qualifier the file defines is dropped in `hydrate`).
+                // (a qualifier the file defines is dropped in [`drop_own_names`]).
                 let local = all_funcs.iter().any(|(n, ..)| n == name);
                 let form = call_form(callee, name);
                 let qualified = form
@@ -1000,7 +1004,7 @@ fn collect_type_refs_in_range(
     all_types: &[(String, String)],
     out: &mut Vec<String>,
     seen: &mut std::collections::HashSet<String>,
-    unresolved: &mut Vec<String>,
+    mut unresolved: Option<&mut Vec<String>>,
 ) {
     for node in crate::parser::preorder(*root) {
         let node_line = node.start_position().row as u32 + 1;
@@ -1008,7 +1012,8 @@ fn collect_type_refs_in_range(
         // kind Rust, TypeScript and Go give a name in type position.
         if node_line >= start_line && node_line <= end_line && node.kind() == "type_identifier" {
             let text = &source[node.byte_range()];
-            if !all_types.iter().any(|(name, _)| name == text)
+            if let Some(unresolved) = unresolved.as_deref_mut()
+                && !all_types.iter().any(|(name, _)| name == text)
                 && !unresolved.iter().any(|n| n == text)
             {
                 unresolved.push(text.to_string());
@@ -2521,6 +2526,19 @@ mod related_files_tests {
                 "pub struct T;\n",
                 false,
             ),
+            // Its own function answers a plain call, not one into a module.
+            (
+                "fn total<T>() {}\nfn go() {\n    total::<u32>();\n}\n",
+                "src/b.rs",
+                free,
+                false,
+            ),
+            (
+                "fn total() {}\nfn go() {\n    diff::total();\n}\n",
+                "src/diff.rs",
+                free,
+                true,
+            ),
             // A trait and an alias are types too.
             (
                 "fn go(s: &dyn Sink) {}\n",
@@ -2542,6 +2560,12 @@ mod related_files_tests {
                 "{source} against {path}: {body}"
             );
         }
+        // The case of the calling file's extension does not matter.
+        let upper = ("src/A.RS", "fn go() {\n    total();\n}\n");
+        assert_eq!(
+            pairs(&[upper, ("src/b.rs", free)]),
+            pair("src/A.RS", "src/b.rs")
+        );
     }
 
     /// A name defined in more than three of the files names none of them.
