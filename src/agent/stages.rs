@@ -73,7 +73,7 @@ const CLAIM_CHARS: usize = 600;
 /// repeats the path the model gave.
 const LOOKUP_ERROR_CHARS: usize = 400;
 
-/// The file as both requests show it: its hydration block, the note on its
+/// The file as every request shows it: its hydration block, the note on its
 /// diff view and the code with its change. Built once per file, so the
 /// verifier sees the view the candidates came from.
 pub(crate) fn subject(code: &str, view: Option<&AgentView<'_>>, config: &AgentConfig) -> String {
@@ -97,7 +97,7 @@ pub(crate) fn subject(code: &str, view: Option<&AgentView<'_>>, config: &AgentCo
     )
 }
 
-/// A stage's request. The system message is what both stages share, the view
+/// A stage's request. The system message is what the stages share, the view
 /// of the file included; `task` is the stage's own. Built only here, so the
 /// shared part cannot come to differ, and in the system message because the
 /// provider's cache served a repeated system message, not a repeated start of
@@ -426,7 +426,8 @@ pub(crate) fn run_first_lookups(
 }
 
 /// Run the lookups the candidates asked for, beside what the read round
-/// returned: one it ran is not run again, only credited to the candidate.
+/// returned: one that ran whole is not run again, only credited to the
+/// candidate; one that was cut short or not run gets another chance, in place.
 pub(crate) fn run_lookups(
     candidates: &Candidates,
     read: Evidence,
@@ -446,7 +447,7 @@ pub(crate) fn run_lookups(
 }
 
 /// One round: each distinct lookup of `asked` once, at most
-/// `config.max_tool_calls`, added to `before`. They are taken in turns, every
+/// `config.max_tool_calls`, added to `before` or in place of its entry. They are taken in turns, every
 /// candidate's first before any candidate's second, so a limit is shared
 /// rather than spent on the first candidates. `bytes` are shared too: each
 /// run may use an equal part of what is left.
@@ -465,13 +466,18 @@ fn run_round(
             let Some(asked) = asked.get(turn) else {
                 continue;
             };
-            // One the round before had no room for gets its chance now.
-            let ran = |l: &&mut Answered| l.asked == *asked && l.outcome != Outcome::OverLimit;
-            if let Some(earlier) = before.lookups.iter_mut().find(ran) {
+            if let Some(earlier) = before.lookups.iter_mut().find(|l| l.asked == *asked) {
                 if !earlier.candidates.contains(&(i + 1)) {
                     earlier.candidates.push(i + 1);
                 }
-                continue;
+                let had_no_room = match &earlier.outcome {
+                    Outcome::OverLimit => true,
+                    Outcome::Returned(text) => crate::tools::was_cut(text),
+                    _ => false,
+                };
+                if !had_no_room {
+                    continue;
+                }
             }
             match in_turn.iter_mut().find(|(seen, _)| seen == asked) {
                 Some((_, by)) if by.contains(&(i + 1)) => {}
@@ -481,16 +487,24 @@ fn run_round(
         }
     }
     let mut to_run = in_turn.iter().filter(|(a, _)| a.is_ok()).count().min(limit);
-    let lookups = in_turn.into_iter().map(|(asked, candidates)| {
+    for (asked, candidates) in in_turn {
+        let earlier = before.lookups.iter().position(|l| l.asked == asked);
+        // What a cut result already takes is its own to use again.
+        let had = match earlier.map(|at| &before.lookups[at].outcome) {
+            Some(Outcome::Returned(text)) => text.len(),
+            _ => 0,
+        };
         let outcome = match &asked {
             Err(_) => Outcome::Malformed,
+            // A cut result is worth more than none.
+            Ok(_) if to_run == 0 && had > 0 => continue,
             Ok(_) if to_run == 0 => Outcome::OverLimit,
             Ok(lookup) => {
-                let share = bytes / to_run;
+                let share = had + bytes / to_run;
                 to_run -= 1;
                 match tools.look_up(lookup.tool, &lookup.args, share) {
                     Ok(text) => {
-                        bytes = bytes.saturating_sub(text.len());
+                        bytes = bytes.saturating_sub(text.len().saturating_sub(had));
                         if crate::tools::found_nothing(lookup.tool, &text) {
                             Outcome::Empty(text)
                         } else {
@@ -501,29 +515,33 @@ fn run_round(
                 }
             }
         };
-        Answered {
-            asked,
-            candidates,
-            outcome,
+        match earlier {
+            Some(at) => before.lookups[at].outcome = outcome,
+            None => before.lookups.push(Answered {
+                asked,
+                candidates,
+                outcome,
+            }),
         }
-    });
-    before.lookups.extend(lookups);
+    }
     before.limit = limit;
     before
 }
 
 impl Evidence {
-    /// For the candidates and the verify request; empty without lookups. What the model asked for and what came back
-    /// are both untrusted, so both are inside `<tool_output>`; what is
-    /// outside it is quorum's own. One that only the read round asked for
-    /// and that was not run is left out: no candidate waits for it.
+    /// For the candidates and the verify request; empty when there is nothing
+    /// to show. What the model asked for and what came back are both
+    /// untrusted, so both are inside `<tool_output>`; what is outside it is
+    /// quorum's own. One that only the read round asked for and that was not
+    /// run is left out: no candidate waits for it. It keeps its number, since
+    /// a candidate may cite another by number.
     fn render(&self) -> String {
         let mut out = String::new();
-        let shown = self.lookups.iter().filter(|l| {
-            !(l.candidates.is_empty()
-                && matches!(l.outcome, Outcome::OverLimit | Outcome::Malformed))
-        });
-        for (i, l) in shown.enumerate() {
+        for (i, l) in self.lookups.iter().enumerate() {
+            let not_run = matches!(l.outcome, Outcome::OverLimit | Outcome::Malformed);
+            if not_run && l.candidates.is_empty() {
+                continue;
+            }
             let by: Vec<String> = l.candidates.iter().map(usize::to_string).collect();
             let by = match by.is_empty() {
                 true => String::new(),
@@ -597,7 +615,7 @@ pub(crate) fn verify_request(
             " A lookup that found nothing, failed or was not run says nothing for the claim or against it: \
              a verdict that needed it is \"unconfirmed\".",
             match evidence.render() {
-                none if none.is_empty() => "No lookups were asked for.\n\n".to_string(),
+                none if none.is_empty() => "The candidates asked for no lookups.\n\n".to_string(),
                 some => format!("{some}\n"),
             },
         ),
@@ -1392,6 +1410,11 @@ mod tests {
         for sent in [user(&first), sent] {
             assert!(!sent.contains("never_asked_again"), "{sent}");
         }
+        // Three distinct lookups, one of them asked for in both rounds.
+        assert_eq!(
+            evidence.counts(),
+            "lookups asked 3, run 2, empty 0, failed 0, dropped 1"
+        );
     }
 
     /// The read round leaves half of the file's bytes for the candidates.
@@ -1419,6 +1442,43 @@ mod tests {
         assert!(first > 1000 && first <= 1500, "{first}");
         let both = run_lookups(&asking(&[json!([{"read": "b.rs"}])]), read, &tools, &config);
         assert!(size(&both) > 2500 && size(&both) <= 3000, "{}", size(&both));
+    }
+
+    /// A read the first round cut short is run again when a candidate asks,
+    /// in place and with the bytes that round left; past the limit, the cut
+    /// result stays.
+    #[test]
+    fn a_read_cut_short_is_completed_when_a_candidate_asks_for_it() {
+        let big = "fn filler() {}\n".repeat(100);
+        let (_dir, tools) = project(&[("a.rs", &big), ("b.rs", "fn b() {}\n")]);
+        let config = AgentConfig {
+            max_bytes_read: 4000,
+            ..lookups(1)
+        };
+        let read = || {
+            let asked = read_first_lookups(r#"[{"read": "a.rs"}]"#).unwrap();
+            run_first_lookups(asked, &tools, &config)
+        };
+        assert!(read().render().contains("[truncated"));
+        let again = run_lookups(
+            &asking(&[json!([{"read": "a.rs"}])]),
+            read(),
+            &tools,
+            &config,
+        );
+        let shown = again.render();
+        assert!(!shown.contains("[truncated"), "{shown}");
+        assert!(shown.starts_with("Lookup 1, for candidate 1, returned:"));
+        assert!(shown.contains(" 100 | fn filler()"), "{shown}");
+        assert_eq!(again.lookups.len(), 1);
+
+        let past = asking(&[json!([{"read": "b.rs"}]), json!([{"read": "a.rs"}])]);
+        let kept = run_lookups(&past, read(), &tools, &config).render();
+        assert!(
+            kept.contains("Lookup 1, for candidate 2, returned:"),
+            "{kept}"
+        );
+        assert!(kept.contains("[truncated"), "{kept}");
     }
 
     /// With no lookups to run there is nothing to choose: the standard

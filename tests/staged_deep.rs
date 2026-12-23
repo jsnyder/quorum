@@ -272,6 +272,7 @@ fn a_refuted_candidate_is_in_the_trace() {
     assert_eq!(fields["line"], 2);
     for (field, says) in [
         ("file", "src/a.rs"),
+        ("candidate_file", "src/b.rs"),
         ("candidate", "checked_total() may not check anything"),
         ("reason", "src/b.rs:2 sums every element"),
     ] {

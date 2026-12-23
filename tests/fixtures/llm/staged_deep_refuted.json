@@ -8,7 +8,7 @@
       "index": 0,
       "message": {
         "role": "assistant",
-        "content": "{\"lookups\": [], \"candidates\": [{\"file\": \"src/a.rs\", \"line\": 2, \"mechanism\": \"checked_total() may not check anything\"}], \"verdicts\": [{\"candidate\": 1, \"verdict\": \"refuted\", \"reason\": \"src/b.rs:2 sums every element\", \"finding\": null}]}"
+        "content": "{\"lookups\": [], \"candidates\": [{\"file\": \"src/b.rs\", \"line\": 2, \"mechanism\": \"checked_total() may not check anything\"}], \"verdicts\": [{\"candidate\": 1, \"verdict\": \"refuted\", \"reason\": \"src/b.rs:2 sums every element\", \"finding\": null}]}"
       },
       "finish_reason": "stop"
     }

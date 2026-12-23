@@ -1267,6 +1267,8 @@ fn parse_verdicts(
                 let log = |text: Option<&str>| crate::redact::for_log(text.unwrap_or(""), 600);
                 tracing::info!(
                     file = %log(Some(file_path)),
+                    // Where it is, when that is another file.
+                    candidate_file = %log(refuted.file.as_deref()),
                     line = refuted.line,
                     candidate = %log(refuted.text.as_deref()),
                     reason = %log(v.reason.as_deref()),
