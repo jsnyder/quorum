@@ -238,6 +238,41 @@ fn a_lookup_of_a_file_review_toml_excludes_is_refused() {
     assert!(user.contains("pub fn planted_helper()"), "{user}");
 }
 
+/// What the verifier refuted is in the trace with its reason, since no output
+/// shows it. The loop and the stages both.
+#[test]
+fn a_refuted_candidate_is_in_the_trace() {
+    for staged in ["0", "1"] {
+        let dir = project();
+        let home = tempfile::tempdir().unwrap();
+        let (out, _) = support::with_cassette(home.path(), "staged_deep_refuted", |mut cmd| {
+            cmd.env(SETTING, staged)
+                .args(["review", "--json", "--skip-context7", "--deep", "--trace"])
+                .arg("--diff-file")
+                .arg(dir.path().join("change.patch"))
+                .arg(dir.path().join("src/a.rs"))
+                .output()
+                .unwrap()
+        });
+        assert!(stderr(&out).contains("refuted 1;"), "{}", stderr(&out));
+        let trace = std::fs::read_to_string(home.path().join(".quorum/trace.jsonl")).unwrap();
+        let line = trace
+            .lines()
+            .find(|l| l.contains("candidate refuted"))
+            .unwrap_or_else(|| panic!("{staged}: {trace}"));
+        let fields = &serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"];
+        assert_eq!(fields["line"], 2);
+        for (field, says) in [
+            ("file", "src/a.rs"),
+            ("candidate_file", "src/b.rs"),
+            ("candidate", "checked_total() may not check anything"),
+            ("reason", "src/b.rs:2 sums every element"),
+        ] {
+            assert!(fields[field].as_str().unwrap().contains(says), "{line}");
+        }
+    }
+}
+
 /// Off, it is the loop: tools offered, and three requests on one history.
 #[test]
 fn unset_empty_or_0_is_the_loop() {

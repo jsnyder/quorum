@@ -1260,6 +1260,19 @@ fn parse_verdicts(
             }
             "refuted" => {
                 counts.refuted += 1;
+                // Nothing else shows it: without this, a real defect refuted
+                // by mistake looks like one never listed.
+                let refuted = &candidates[c - 1];
+                let log = |text: Option<&str>| crate::redact::for_log(text.unwrap_or(""), 600);
+                tracing::info!(
+                    file = %log(Some(file_path)),
+                    // Where it is, when that is another file.
+                    candidate_file = %log(refuted.file.as_deref()),
+                    line = refuted.line,
+                    candidate = %log(refuted.text.as_deref()),
+                    reason = %log(v.reason.as_deref()),
+                    "candidate refuted"
+                );
                 continue;
             }
             // The label is model text, so it is not echoed.
