@@ -6,7 +6,7 @@
 //!   exit 3 naming the variable before any request. It used to go to the
 //!   provider verbatim on every call.
 //! - The daemon and the MCP server honour `QUORUM_REASONING_EFFORT`, else
-//!   send the default `low`. Both used to send no effort at all.
+//!   send the model's default. Both used to send no effort at all.
 
 mod support;
 
@@ -133,6 +133,24 @@ fn flag_outranks_env_effort() {
     assert_every_request_sends(&sent, "ultra", &stderr);
 }
 
+/// `none` is the default model's default only: OpenAI refuses it for others
+/// (gpt-6.1-sol: HTTP 400), so naming one of those must not send it.
+#[test]
+fn the_default_effort_depends_on_the_model() {
+    for (model, want) in [("gpt-6.1-terra", "none"), ("gpt-6.1-sol", "low")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let subject = write_subject(tmp.path());
+        let (out, sent) = support::with_cassette(tmp.path(), "rust_unwrap_finding", |mut cmd| {
+            cmd.args(["review", "--json", "--model", model])
+                .arg(&subject)
+                .output()
+                .unwrap()
+        });
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_every_request_sends(&sent, want, &stderr);
+    }
+}
+
 #[test]
 fn daemon_sends_env_effort() {
     let tmp = tempfile::tempdir().unwrap();
@@ -157,7 +175,7 @@ fn daemon_sends_default_effort_when_env_unset() {
         &[subject.as_os_str()],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_every_request_sends(&sent, "low", &stderr);
+    assert_every_request_sends(&sent, "none", &stderr);
 }
 
 /// The daemon checks the variable at start and exits 3 (a tool error, as
@@ -197,7 +215,7 @@ fn mcp_server_sends_default_effort_when_env_unset() {
     let ((response, stderr), sent) =
         support::mcp::review_on_cassette(home.path(), "rust_unwrap_finding", &[], SUBJECT);
     assert!(response.get("result").is_some(), "{response}");
-    assert_every_request_sends(&sent, "low", &stderr);
+    assert_every_request_sends(&sent, "none", &stderr);
 }
 
 /// The MCP server reads the same variable through the same check, at start.
