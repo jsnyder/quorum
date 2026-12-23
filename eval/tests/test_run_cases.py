@@ -154,14 +154,3 @@ def test_a_run_without_verify_turns_records_no_verdicts():
     deep = run_cases.result_from_run(
         CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 1; ..."), "audit")
     assert [f["verdict"] for f in deep["all"]] == ["unconfirmed"]
-
-
-def test_a_staged_run_takes_verdicts_from_the_field_only():
-    # #938: a staged standard review has rule findings beside the verified
-    # ones, so prose that starts with "confirmed:" is no verdict there.
-    stdout = ('[{"file": "src/a.rs", "findings": ['
-              '{"line_start": 11, "line_end": 11, "title": "rule: x", "reasoning": "confirmed: y"},'
-              '{"line_start": 12, "line_end": 12, "title": "z", "verify_verdict": "confirmed"}]}]')
-    run = run_cases.result_from_run(
-        CASE, WT, proc(1, stdout=stdout, stderr="Staged candidates: src/a.rs: candidates 1; ..."), "audit")
-    assert [f["verdict"] for f in run["all"]] == [None, "confirmed"]

@@ -667,8 +667,7 @@ pub struct ReviewOpts {
 
     /// With --deep, the tool calls the model may make per file: 1 to 50
     /// (default 10; also: QUORUM_DEEP_TOOL_CALLS, which this outranks).
-    /// After call N the next request ends the investigation. With
-    /// QUORUM_STAGED=1, the lookups quorum runs per file
+    /// After call N the next request ends the investigation
     #[arg(long, requires = "deep", value_name = "N", value_parser = validate_deep_tool_calls)]
     pub deep_tool_calls: Option<usize>,
 
@@ -749,11 +748,7 @@ pub struct ReviewOpts {
     /// named set: `default` (the code-mode set: correctness, security,
     /// testing-antipatterns) or `audit` (all six). Names mix with axes:
     /// `default,performance`. Overrides the mode-based axis resolution, so
-    /// `--mode plan --axes default` runs the code axes on prose. With
-    /// QUORUM_STAGED=1 the axes are not requests of their own: one request
-    /// lists suspected defects under them and one checks those, and --deep
-    /// takes --axes too (not with --ensemble, --daemon, --mode plan|docs or
-    /// several --model values).
+    /// `--mode plan --axes default` runs the code axes on prose.
     #[arg(long, value_delimiter = ',')]
     pub axes: Vec<String>,
 

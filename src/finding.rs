@@ -272,15 +272,6 @@ impl Finding {
         }
     }
 
-    /// Lowers the severity to `max` when it is above it. What it was goes in
-    /// `clamped_from_severity`, unless an earlier cap already said.
-    pub fn cap_severity(&mut self, max: &Severity) {
-        if self.severity > *max {
-            let from = std::mem::replace(&mut self.severity, max.clone());
-            self.clamped_from_severity.get_or_insert(from);
-        }
-    }
-
     pub fn is_valid(&self) -> bool {
         self.line_start >= 1 && self.line_start <= self.line_end
     }

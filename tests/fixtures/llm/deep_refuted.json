@@ -1,5 +1,5 @@
 {
-  "id": "chatcmpl-quorum-test-cassette-staged-deep-refuted",
+  "id": "chatcmpl-quorum-test-cassette-deep-refuted",
   "object": "chat.completion",
   "created": 1746000000,
   "model": "gpt-5.6",

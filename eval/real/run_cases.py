@@ -115,9 +115,8 @@ def result_from_run(case, wt, p, audit):
                              # unconfirmed finding at 0.5 (#882). None for rule findings.
                              "llm_confidence": x.get("llm_confidence"),
                              "description": (x.get("description") or "")[:1000],
-                             # Only a run whose candidates turn ran has verdicts. A staged run
-                             # (#938) has rule findings too, and states each verdict in the field.
-                             "verdict": deep_verdict(x) if verified else x.get("verify_verdict")})
+                             # Only a run whose candidates turn ran has verdicts.
+                             "verdict": deep_verdict(x) if verified else None})
     hits = []
     for d in case["defects"]:
         lo, hi = d["start_line"] - SLACK, d["line"] + SLACK
