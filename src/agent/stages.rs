@@ -132,6 +132,34 @@ fn lens_lines(config: &AgentConfig) -> String {
     out
 }
 
+/// Trial: the lenses for the candidates request, each with what makes a
+/// defect worth reporting under it, condensed from its axis prompt.
+// ponytail: matched by name for the trial; a manifest field if it is kept.
+fn lens_bars(config: &AgentConfig) -> String {
+    if config.lenses.is_empty() {
+        return String::new();
+    }
+    let mut out = "A defect here is a problem under one of these lenses:\n".to_string();
+    for lens in &config.lenses {
+        let m = &lens.manifest;
+        let bar = match m.name.as_str() {
+            "correctness" => {
+                "a wrong result, crash, hang, data loss, resource leak or broken contract, for an input or state that callers can reach"
+            }
+            "security" => {
+                "something an attacker gains: who they are, how their input or access reaches the code, and what they get"
+            }
+            "testing-antipatterns" => {
+                "in a test file, a test that is flaky, depends on other tests, or still passes when the code it covers is wrong"
+            }
+            _ => m.description.as_str(),
+        };
+        let line = format!("{}: {bar}", m.display_name);
+        out.push_str(&format!("- {}\n", roster_text(&line, usize::MAX)));
+    }
+    out
+}
+
 /// The lens a candidate's category names: by the axis's own name, else by
 /// that or the name the requests show, case and punctuation aside. A user's
 /// manifests can share a name in that looser sense; then it is none of them,
@@ -179,7 +207,7 @@ pub(crate) fn candidates_request(
              paths are relative to the project's root",
         ),
     };
-    let lenses = lens_lines(config);
+    let lenses = lens_bars(config);
     let category = if lenses.is_empty() {
         ""
     } else {
@@ -187,13 +215,16 @@ pub(crate) fn candidates_request(
     };
     let task = format!(
         "Your task is to list candidates: suspected defects in `{path}`, which a separate check confirms or refutes before anything is reported.\n\
-         {lenses}List every suspected defect, including the ones you are unsure of. \
-         When the same pattern or slip occurs more than once, list each instance separately, with its own line.\n\
+         {lenses}List the defects worth a maintainer's attention. For each one you can name a realistic input or state that triggers it, \
+         what the code then does, and what it should do instead. \
+         Where that depends on code outside the view, list it when what is in view points to the failure, and say in the evidence what it depends on. \
+         Give each distinct defect one entry; when the same slip recurs, name its lines there. \
+         Sound code has none, and then an empty list is the right answer.\n\
          The check starts fresh. It sees this file as you see it here, and each candidate's file, line and mechanism; \
          other files' changes and the rest of this conversation are not in front of it.{reach}\n\
          Respond with only a JSON array, one object per candidate: \
          {{\"file\": the path of the file the defect is in, \"line\": its line number, or null when the suspicion is about the file as a whole, \
-         \"mechanism\": what goes wrong and how, in one or two sentences that can be read on their own, \
+         \"mechanism\": what triggers it, what goes wrong and the consequence, in one or two sentences that can be read on their own, \
          \"evidence\": what you have seen that supports or weakens it, citing lines{category}{field}}}. \
          If you suspect nothing, respond with []."
     );
