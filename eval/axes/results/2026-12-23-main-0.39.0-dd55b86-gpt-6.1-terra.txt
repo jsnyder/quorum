@@ -1,0 +1,16 @@
+axes eval -- model gpt-6.1-terra
+
+axis                   files planted hits recall  emitted precision decoys noise dups  out-of-lane(violations)  errors  secs
+correctness                2       6    6   1.00        8      0.75      1     1    0    27/12  ( 14)          0     47
+security                   3      10   10   1.00       12      0.83      1     1    0    10/11  (  9)          0     36
+testing-antipatterns       2      11   10   0.91       11      0.91      1     0    0     0/12  (  0)          0     13
+architecture               2       5    5   1.00        6      0.83      0     0    1     0/12  (  0)          0     21
+simplicity                 2       8    6   0.75        6      1.00      0     0    0     4/12  (  3)          0     23
+performance                3       9    8   0.89        8      1.00      0     0    0     4/11  (  2)          0     29
+
+correctness fell for decoys: corr-rs-d01 [edge-case] -> "NaN samples invalidate percentile sorting"
+security fell for decoys: sec-ts-d01 [ssrf] -> "Allowed hosts can redirect the proxy to internal services"
+testing-antipatterns missed: test-rs-001 [shared-state] Tests share a static mutable Cache; insert_then_get mutates what others read
+testing-antipatterns fell for decoys: test-py-d02 [shared-state] -> "Persistence test only checks SQLite operations written by the test"
+simplicity missed: simp-py-003 [yagni] ENABLE_V2_PATH is never set anywhere; the v2 branch and _ingest_v2 are dead; simp-rs-003 [yagni] Storage trait + StorageFactory with one implementation and a match with only a wildcard arm
+performance missed: perf-rs-003 [alloc] render_csv allocates a new String per row and rebuilds csv by concatenation (quadratic) instead of writing into one buffer
