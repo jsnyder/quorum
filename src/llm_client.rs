@@ -429,10 +429,11 @@ pub(crate) const DEFAULT_ALLOWED_BASE_URL_HOSTS: &[&str] = &[
 ];
 
 /// Mark a chat request to a Claude model for Anthropic's prompt cache, which
-/// stores nothing it is not asked to. The top-level field is Anthropic's
-/// automatic caching: the marker moves to the last block as a `--deep`
-/// conversation grows. The system message gets two more, after the part every
-/// file of a run shares and after the part every call for one file shares.
+/// stores nothing it is not asked to: the last message, so the marker moves on
+/// as a `--deep` conversation grows, and in the system message the part every
+/// file of a run shares and the part every call for one file shares. (The
+/// automatic, top-level marker caches the same, but Amazon Bedrock's older API
+/// refuses it.)
 ///
 /// The shared part ends at the first `</whole_diff>`: `wrap_whole_diff`
 /// defangs the tag in the diff's own text. A wrong split would cost a cache
@@ -442,26 +443,38 @@ fn mark_claude_cache(body: &mut serde_json::Value) {
     let is_claude = body["model"]
         .as_str()
         .is_some_and(|m| m.to_ascii_lowercase().contains("claude"));
-    if !is_claude || !body["messages"].is_array() {
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    if !is_claude {
         return;
     }
-    let mark = serde_json::json!({ "type": "ephemeral" });
-    let first = &mut body["messages"][0];
-    if first["role"] == "system"
-        && let Some(system) = first["content"].as_str().map(str::to_owned)
-    {
-        let split = system
-            .find(SHARED_END)
-            .map_or(system.len(), |i| i + SHARED_END.len());
-        let (shared, own) = system.split_at(split);
+    let last = messages.len().saturating_sub(1);
+    for (i, message) in messages.iter_mut().enumerate() {
+        let is_system = i == 0 && message["role"] == "system";
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        let split = match text.find(SHARED_END) {
+            Some(at) if is_system => at + SHARED_END.len(),
+            _ if is_system || i == last => text.len(),
+            _ => continue,
+        };
+        let (shared, own) = text.split_at(split);
+        // Claude refuses an empty text block.
         let blocks: Vec<_> = [shared, own]
             .into_iter()
             .filter(|text| !text.trim().is_empty())
-            .map(|text| serde_json::json!({"type": "text", "text": text, "cache_control": mark}))
+            .map(|text| {
+                serde_json::json!({
+                    "type": "text", "text": text, "cache_control": {"type": "ephemeral"}
+                })
+            })
             .collect();
-        first["content"] = blocks.into();
+        if !blocks.is_empty() {
+            message["content"] = blocks.into();
+        }
     }
-    body["cache_control"] = mark;
 }
 
 /// Whether `url` is a model provider's own API, with no proxy in between: the
@@ -4039,7 +4052,7 @@ mod tests {
     }
 
     /// Claude caches only what a request marks: the growing conversation
-    /// (the top-level field), and the opening every file of a run shares.
+    /// (its last message), and the opening every file of a run shares.
     #[test]
     fn a_claude_request_marks_the_shared_opening_and_the_conversation() {
         let mark = serde_json::json!({"type": "ephemeral"});
@@ -4052,7 +4065,8 @@ mod tests {
                 {"role": "user", "content": "code"}
             ]
         }));
-        assert_eq!(sent["cache_control"], mark);
+        // Amazon Bedrock's older API refuses the automatic, top-level marker.
+        assert!(sent.get("cache_control").is_none());
         assert_eq!(
             sent["messages"][0]["content"],
             serde_json::json!([
@@ -4060,7 +4074,43 @@ mod tests {
                 {"type": "text", "text": own, "cache_control": mark}
             ])
         );
-        assert_eq!(sent["messages"][1]["content"], "code");
+        assert_eq!(
+            sent["messages"][1]["content"],
+            serde_json::json!([{"type": "text", "text": "code", "cache_control": mark}])
+        );
+    }
+
+    /// Only the last message is marked, so the marker moves on with a
+    /// `--deep` conversation; a tool result is marked like any other.
+    #[test]
+    fn only_the_newest_claude_message_is_marked() {
+        let sent = sent_body(serde_json::json!({
+            "model": "claude-sonnet-5-6",
+            "messages": [
+                {"role": "user", "content": "code"},
+                {"role": "tool", "tool_call_id": "1", "content": "result"}
+            ]
+        }));
+        assert_eq!(sent["messages"][0]["content"], "code");
+        assert_eq!(
+            sent["messages"][1]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "result", "cache_control": {"type": "ephemeral"}}
+            ])
+        );
+    }
+
+    /// Nothing to mark is left as it was, never an empty block or a panic.
+    #[test]
+    fn a_claude_request_with_nothing_to_mark_is_unchanged() {
+        for messages in [
+            serde_json::json!([]),
+            serde_json::json!([{"role": "system", "content": " "}]),
+            serde_json::json!([{"role": "tool", "tool_call_id": "1", "content": ""}]),
+        ] {
+            let body = serde_json::json!({"model": "claude-sonnet-5-6", "messages": messages});
+            assert_eq!(sent_body(body.clone()), body);
+        }
     }
 
     /// Claude refuses an empty text block, so a system message that ends with
