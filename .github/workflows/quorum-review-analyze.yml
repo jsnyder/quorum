@@ -120,7 +120,7 @@ jobs:
             --arg tier "${QUORUM_SERVICE_TIER:-unset}" \
             --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
-            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d) usd_basis=\(.cost_7d_basis) unpriced=\(.cost_7d_unpriced_models | join(",")) no_usage=\(.cost_7d_calls_without_usage) tier_unreported=\(.cost_7d_calls_tier_unreported) tier=\($tier)"' \
+            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d) usd_basis=\(.cost_7d_basis) unpriced=\(.cost_7d_unpriced_models // [] | join(",") | gsub("[[:cntrl:]]"; "?")) no_usage=\(.cost_7d_calls_without_usage // 0) tier_unreported=\(.cost_7d_calls_tier_unreported // 0) tier=\($tier)"' \
             | tee -a "$GITHUB_STEP_SUMMARY"
       # #496: record the PR number here, where it is known.
       #

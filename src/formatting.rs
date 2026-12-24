@@ -51,7 +51,8 @@ pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
 /// (input, cached input, output) in USD per 1M tokens, for exactly the models
 /// listed. A prefix match would price `o3-mini` as `o3`.
 // ponytail: hand-maintained, so it drifts and a new model is unpriced until
-// added. Upgrade path: read <base_url>/model/info once and cache it.
+// added. Gemini Pro's dearer rate above 200k input tokens is not applied.
+// Upgrade path: read <base_url>/model/info once and cache it.
 fn model_pricing(model: &str) -> Option<(f64, f64, f64)> {
     // Proxies expose `openai/gpt-6.1-terra` and `openrouter/anthropic/
     // claude-opus-4.7`; Anthropic itself spells that one `claude-opus-4-7`.
@@ -102,25 +103,19 @@ fn model_pricing(model: &str) -> Option<(f64, f64, f64)> {
     Some(price)
 }
 
-/// `gpt-4o-2024-08-06` and `claude-haiku-4-5-20251001` are dated releases of
-/// the model before the date.
+/// `claude-haiku-4-5-20251001` is the full name of `claude-haiku-4-5`. OpenAI's
+/// dated snapshots are left alone: gpt-4o-2024-05-13 costs twice gpt-4o.
 fn without_date(model: &str) -> &str {
-    let is_date = |tail: &str| {
-        tail.bytes().filter(u8::is_ascii_digit).count() == 8
-            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-    };
-    for len in [11, 9] {
-        if let Some((name, tail)) = model
-            .len()
-            .checked_sub(len)
-            .and_then(|at| model.split_at_checked(at))
-            && tail.starts_with('-')
-            && is_date(&tail[1..])
+    match model.rsplit_once('-') {
+        Some((name, date))
+            if model.starts_with("claude-")
+                && date.len() == 8
+                && date.bytes().all(|b| b.is_ascii_digit()) =>
         {
-            return name;
+            name
         }
+        _ => model,
     }
-    model
 }
 
 #[cfg(test)]
@@ -152,16 +147,13 @@ mod tests {
             "o3-mini",
             "gpt-4.1-nano",
             "claude-opus-9",
+            "gpt-4o-2024-05-13",
         ] {
             assert_eq!(super::model_pricing(unlisted), None, "{unlisted}");
         }
-        for (dated, bare) in [
-            ("gpt-4o-2024-08-06", "gpt-4o"),
-            ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
-        ] {
-            assert!(super::model_pricing(bare).is_some());
-            assert_eq!(super::model_pricing(dated), super::model_pricing(bare));
-        }
+        let haiku = super::model_pricing("claude-haiku-4-5");
+        assert!(haiku.is_some());
+        assert_eq!(super::model_pricing("claude-haiku-4-5-20251001"), haiku);
     }
 
     /// Each variant has its own price, not its family's.
