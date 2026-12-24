@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.40.1] - 2026-12-23
+
+**Claude models work on Anthropic's own API and cost less, and `--no-cache` works directly against OpenAI.** With both caching changes, a `--deep` review with claude-sonnet-5-6 cost about 40% less than the same tokens uncached (2 PRs, one run each). Terra's prompts are unchanged, so the eval suites were not rerun for this release.
+
 ### Changed
 
 - **`--deep` sends a run's first model call alone, as the axes already did (#847).** A provider can serve the prompt opening that every file shares (the instructions, the PR description, the whole diff) from its cache only once it has answered a request with it, so files that started together each paid for their own copy. It adds the time of one model call to a review of several files; the prompts are unchanged.
