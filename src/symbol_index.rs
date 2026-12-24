@@ -402,6 +402,50 @@ mod tests {
         );
     }
 
+    /// Suggested by alex09x on #917. The lookup goes by name alone, so the
+    /// nearest `run` leads even though the type alias calls the other one.
+    /// Both must come back, each with its type, for the reader to choose.
+    #[test]
+    fn a_callee_behind_a_type_alias_comes_back_after_a_nearer_namesake() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "src/web/page.rs",
+            "type Job = crate::jobs::Batch;\n\nfn go() -> u32 {\n    Job::run()\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/web/timer.rs",
+            "impl Timer {\n    pub fn run() -> u32 {\n        1\n    }\n}\n",
+        );
+        write(
+            dir.path(),
+            "src/jobs/mod.rs",
+            "pub struct Batch;\n\nimpl Batch {\n    pub fn run() -> u32 {\n        2\n    }\n}\n",
+        );
+        let reviewing = dir.path().join("src/web/page.rs");
+        let found = find_definitions(
+            dir.path(),
+            "run",
+            &Lookup {
+                reviewing: Some(&reviewing),
+                ..lookup()
+            },
+        );
+        let got: Vec<_> = found
+            .definitions
+            .iter()
+            .map(|d| (d.path.to_str().unwrap(), d.parent.as_deref(), d.start_line))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("src/web/timer.rs", Some("Timer"), 2),
+                ("src/jobs/mod.rs", Some("Batch"), 4),
+            ]
+        );
+    }
+
     #[test]
     fn results_past_the_cap_are_counted_not_returned() {
         let dir = TempDir::new().unwrap();
