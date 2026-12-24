@@ -491,22 +491,27 @@ fn counted_turn(
     model: &str,
     usage: &mut crate::llm_client::TokenUsage,
 ) -> anyhow::Result<crate::llm_client::LlmTurnResult> {
-    counted_turn_with_text(reviewer, messages, tools, model, usage).map(|(result, _)| result)
+    Ok(counted_full_turn(reviewer, messages, tools, model, usage)?.0)
 }
 
-/// [`counted_turn`] with the text the model wrote beside its tool calls.
-fn counted_turn_with_text(
+/// [`counted_turn`] with the text the model wrote beside its tool calls and
+/// the items to replay (`ChatTurn::output_items`).
+fn counted_full_turn(
     reviewer: &dyn AgentReviewer,
     messages: &[serde_json::Value],
     tools: &serde_json::Value,
     model: &str,
     usage: &mut crate::llm_client::TokenUsage,
-) -> anyhow::Result<(crate::llm_client::LlmTurnResult, Option<String>)> {
+) -> anyhow::Result<(
+    crate::llm_client::LlmTurnResult,
+    Option<String>,
+    Vec<serde_json::Value>,
+)> {
     let turn = reviewer.chat_turn(messages, tools, model)?;
     if let Some(u) = &turn.usage {
         usage.accumulate(u);
     }
-    Ok((turn.result?, turn.text))
+    Ok((turn.result?, turn.text, turn.output_items))
 }
 
 fn force_final_turn(
@@ -540,6 +545,7 @@ fn append_assistant_tool_calls(
     messages: &mut Vec<serde_json::Value>,
     calls: &[crate::llm_client::ToolCall],
     notes: Option<&str>,
+    output_items: Vec<serde_json::Value>,
 ) {
     let tc_json: Vec<serde_json::Value> = calls
         .iter()
@@ -551,11 +557,15 @@ fn append_assistant_tool_calls(
             })
         })
         .collect();
-    messages.push(serde_json::json!({
+    let mut message = serde_json::json!({
         "role": "assistant",
         "content": notes,
         "tool_calls": tc_json
-    }));
+    });
+    if !output_items.is_empty() {
+        message[crate::llm_client::OUTPUT_ITEMS] = output_items.into();
+    }
+    messages.push(message);
 }
 
 /// A file's diff view as `--deep` sends it (#767): `code` passed to
@@ -618,8 +628,8 @@ fn run_agent_turns(
     // The tools the loop ran, for the candidates diagnostics line.
     let mut reads: Vec<String> = Vec::new();
     for _iteration in 0..config.max_iterations {
-        let (result, notes) =
-            counted_turn_with_text(reviewer, &messages, &tool_defs, model, usage)?;
+        let (result, notes, output_items) =
+            counted_full_turn(reviewer, &messages, &tool_defs, model, usage)?;
 
         match result {
             crate::llm_client::LlmTurnResult::FinalContent(text) => {
@@ -666,7 +676,12 @@ fn run_agent_turns(
                 } else {
                     let executed_calls: Vec<crate::llm_client::ToolCall> =
                         executed.iter().map(|(tc, _)| tc.clone()).collect();
-                    append_assistant_tool_calls(&mut messages, &executed_calls, notes.as_deref());
+                    append_assistant_tool_calls(
+                        &mut messages,
+                        &executed_calls,
+                        notes.as_deref(),
+                        output_items,
+                    );
                     if config.candidates {
                         reads.extend(executed_calls.iter().map(|tc| tc.name.clone()));
                     }
@@ -2498,22 +2513,26 @@ mod tests {
                 result: Ok(read("c1")),
                 usage: usage(10, 1, 0),
                 text: None,
+                output_items: Vec::new(),
             },
             ChatTurn {
                 result: Ok(read("c2")),
                 usage: None,
                 text: None,
+                output_items: Vec::new(),
             },
             ChatTurn {
                 result: Ok(read("c3")),
                 usage: usage(100, 10, 50),
                 text: None,
+                output_items: Vec::new(),
             },
             // The forced final turn after `max_iterations`.
             ChatTurn {
                 result: Ok(LlmTurnResult::FinalContent("[]".into())),
                 usage: usage(1000, 100, 500),
                 text: None,
+                output_items: Vec::new(),
             },
         ])));
 
@@ -2572,6 +2591,7 @@ mod tests {
                             cached_tokens: 2,
                         }),
                         text: None,
+                        output_items: Vec::new(),
                     })
                 } else {
                     // Second call (force_final_turn): fail
@@ -2954,6 +2974,7 @@ mod tests {
                 cached_tokens: k,
             }),
             text: text.map(str::to_string),
+            output_items: Vec::new(),
         }
     }
 

@@ -1,0 +1,41 @@
+{
+  "id": "resp_quorum_test",
+  "object": "response",
+  "status": "completed",
+  "model": "gpt-5.3-codex",
+  "output": [
+    {
+      "type": "reasoning",
+      "id": "rs_1",
+      "summary": [],
+      "encrypted_content": "gAAA-sk-abcdef1234567890"
+    },
+    {
+      "type": "message",
+      "id": "msg_1",
+      "role": "assistant",
+      "status": "completed",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "suspect the unwrap on line 2"
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "id": "fc_1",
+      "call_id": "call_1",
+      "name": "read_file",
+      "arguments": "{\"path\": \"other.rs\"}",
+      "status": "completed"
+    }
+  ],
+  "usage": {
+    "input_tokens": 900,
+    "output_tokens": 40,
+    "input_tokens_details": {
+      "cached_tokens": 600
+    }
+  }
+}

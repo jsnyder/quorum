@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`--deep` directly against OpenAI works with any reasoning effort, and with the models that take tools only on the Responses API (#909).** It called tools over chat completions, where OpenAI answers tools with a reasoning effort with a 400. On `api.openai.com` and its regional hosts, tool-calling turns now go to `/responses`, and the model's reasoning is sent back, encrypted and not stored at OpenAI, with the tool results. Through a proxy or another provider nothing changes. The Responses-only codex models, which `--deep` used to refuse (#776), now work with it on any host.
+
 ## [0.40.1] - 2026-12-23
 
 **Claude models work on Anthropic's own API and cost less, and `--no-cache` works directly against OpenAI.** With both caching changes, a `--deep` review with claude-sonnet-5-6 cost about 40% less than the same tokens uncached (2 PRs, one run each). Terra's prompts are unchanged, so the eval suites were not rerun for this release.

@@ -324,11 +324,124 @@ const RESPONSES_API_MODELS: &[&str] = &[
 
 /// Whether `model` is served only by the Responses API (`/responses`), not
 /// `/chat/completions`. The one predicate for that routing: the single-turn
-/// path picks its endpoint by it, and `--deep`, whose tool-calling loop
-/// (`chat_with_tools`) exists only for chat completions, refuses such a model
-/// up front by it (#776).
+/// path picks its endpoint by it, and so do tool-calling turns
+/// ([`tools_need_responses`]).
 pub fn is_responses_only_model(model: &str) -> bool {
     RESPONSES_API_MODELS.contains(&model)
+}
+
+/// Whether a tool-calling turn goes to `/responses` instead of
+/// `/chat/completions` (#909). OpenAI's own API refuses tools with a reasoning
+/// effort on chat completions, and its newer models take tools only on
+/// `/responses`. A proxy or another provider keeps chat completions, except
+/// for a model that has no other endpoint.
+fn tools_need_responses(base_url: &str, model: &str) -> bool {
+    is_responses_only_model(model)
+        || url::Url::parse(base_url).is_ok_and(|url| {
+            url.host_str()
+                .is_some_and(|host| host == "api.openai.com" || host.ends_with(".api.openai.com"))
+        })
+}
+
+/// The agent's chat-shaped history as Responses API input items. System, user
+/// and plain assistant messages are valid input items as they are. A turn
+/// that called tools is replayed as the model sent it, reasoning included,
+/// up to the last call that ran: a call without an output is refused.
+fn responses_input(messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut input = Vec::new();
+    for message in messages {
+        if message["role"] == "tool" {
+            input.push(serde_json::json!({
+                "type": "function_call_output",
+                "call_id": message["tool_call_id"],
+                "output": message["content"],
+            }));
+        } else if let Some(ran) = message["tool_calls"].as_array() {
+            let items = message[OUTPUT_ITEMS]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            let last = ran.last().map(|call| &call["id"]);
+            let end = items.iter().rposition(|item| {
+                item["type"] == "function_call" && Some(&item["call_id"]) == last
+            });
+            input.extend_from_slice(end.map_or(&[], |end| &items[..=end]));
+        } else {
+            input.push(message.clone());
+        }
+    }
+    input
+}
+
+/// Chat-completions tool definitions as the Responses API spells them: flat,
+/// and `strict` off explicitly, because there it is on when left out.
+fn responses_tools(tools: &serde_json::Value) -> Vec<serde_json::Value> {
+    let mut tools: Vec<_> = tools
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| tool["function"].clone())
+        .collect();
+    for tool in &mut tools {
+        tool["type"] = "function".into();
+        tool["strict"] = false.into();
+    }
+    tools
+}
+
+/// The text of a finished Responses API answer. An answer cut short is an
+/// error, typed when the output cap cut it.
+fn responses_text(json: &serde_json::Value, model: &str) -> anyhow::Result<Option<String>> {
+    if json["status"].as_str() == Some("incomplete") {
+        let reason = json["incomplete_details"]["reason"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        if incomplete_reason_is_truncation(&reason) {
+            return Err(quorum::skill_output::TruncatedResponse {
+                model: model.to_owned(),
+                detail: format!("incomplete: {reason}"),
+            }
+            .into());
+        }
+        anyhow::bail!("Response incomplete ({reason}); model {model}");
+    }
+    let texts: Vec<&str> = json["output"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("No output in Responses API response"))?
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "output_text")
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    Ok((!texts.is_empty()).then(|| texts.join("\n")))
+}
+
+/// A tool-calling turn's answer from the Responses API.
+fn parse_responses_turn(json: &serde_json::Value, model: &str) -> anyhow::Result<LlmTurnResult> {
+    let text = responses_text(json, model)?;
+    let mut calls = Vec::new();
+    for item in json["output"].as_array().into_iter().flatten() {
+        if item["type"] == "function_call" {
+            let field = |name: &str| {
+                item[name]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("malformed function_call: missing `{name}`"))
+            };
+            calls.push(ToolCall {
+                id: field("call_id")?,
+                name: field("name")?,
+                arguments: field("arguments")?,
+            });
+        }
+    }
+    if !calls.is_empty() {
+        return Ok(LlmTurnResult::ToolCalls(calls));
+    }
+    text.map(LlmTurnResult::FinalContent)
+        .ok_or_else(|| anyhow::anyhow!("No text content in Responses API output"))
 }
 
 /// Output cap for a review call, sent explicitly so no provider default
@@ -923,8 +1036,14 @@ pub(crate) fn redact_request_body(body: &mut serde_json::Value) {
             }
         }
         serde_json::Value::Object(map) => {
-            for (_k, v) in map.iter_mut() {
-                redact_request_body(v);
+            // #909: the model's own reasoning, encrypted by the provider and
+            // sent back unread. Base64 can look like a key by chance, and one
+            // changed character makes the provider refuse the request.
+            let reasoning = map.get("type").is_some_and(|t| t == "reasoning");
+            for (k, v) in map.iter_mut() {
+                if !(reasoning && k == "encrypted_content") {
+                    redact_request_body(v);
+                }
             }
         }
         _ => {}
@@ -1536,48 +1655,9 @@ impl OpenAiClient {
         let json = self.exchange(&url, body, "Responses API Error").await?;
         let usage = parse_usage(&json);
 
-        if json["status"].as_str() == Some("incomplete") {
-            let reason = json["incomplete_details"]["reason"]
-                .as_str()
-                .unwrap_or("unknown")
-                .to_owned();
-            if incomplete_reason_is_truncation(&reason) {
-                return Err(quorum::skill_output::TruncatedResponse {
-                    model: model.to_owned(),
-                    detail: format!("incomplete: {reason}"),
-                }
-                .into());
-            }
-            anyhow::bail!("Response incomplete ({reason}); model {model}");
-        }
-
-        // Extract and concatenate all text from output[].content[].text
-        let output = json["output"]
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("No output in Responses API response"))?;
-
-        let mut texts = Vec::new();
-        for item in output {
-            if item["type"].as_str() == Some("message")
-                && let Some(content) = item["content"].as_array()
-            {
-                for block in content {
-                    if block["type"].as_str() == Some("output_text")
-                        && let Some(text) = block["text"].as_str()
-                    {
-                        texts.push(text.to_string());
-                    }
-                }
-            }
-        }
-
-        if texts.is_empty() {
-            anyhow::bail!("No text content in Responses API output");
-        }
-        Ok(LlmResponse {
-            content: texts.join("\n"),
-            usage,
-        })
+        let content = responses_text(&json, model)?
+            .ok_or_else(|| anyhow::anyhow!("No text content in Responses API output"))?;
+        Ok(LlmResponse { content, usage })
     }
 
     /// Send a chat completion request with tool definitions.
@@ -1589,6 +1669,9 @@ impl OpenAiClient {
         tools: &serde_json::Value,
         model: &str,
     ) -> anyhow::Result<ChatTurn> {
+        if tools_need_responses(&self.base_url, model) {
+            return self.responses_with_tools(messages, tools, model).await;
+        }
         let mut body = serde_json::json!({
             "model": model,
             "messages": messages,
@@ -1609,6 +1692,44 @@ impl OpenAiClient {
             result: parse_chat_response(&json),
             usage: parse_usage(&json),
             text: tool_call_text(&json),
+            output_items: Vec::new(),
+        })
+    }
+
+    /// [`chat_with_tools`](Self::chat_with_tools) over `/responses` (#909).
+    /// Nothing is stored at the provider, so the reasoning behind a tool call
+    /// comes back encrypted in `output_items` for the next turn to replay.
+    async fn responses_with_tools(
+        &self,
+        messages: &[serde_json::Value],
+        tools: &serde_json::Value,
+        model: &str,
+    ) -> anyhow::Result<ChatTurn> {
+        let mut body = serde_json::json!({
+            "model": model,
+            "input": responses_input(messages),
+            "tools": responses_tools(tools),
+            "max_output_tokens": REVIEW_MAX_COMPLETION_TOKENS,
+            "reasoning": { "effort": self.effort_for(model) },
+            "include": ["reasoning.encrypted_content"],
+            "store": false
+        });
+        if supports_temperature(model) {
+            body["temperature"] = serde_json::json!(0.3);
+        }
+        let url = format!("{}/responses", self.base_url);
+        let mut json = self.exchange(&url, body, "Responses API Error").await?;
+        let result = parse_responses_turn(&json, model);
+        let called = matches!(result, Ok(LlmTurnResult::ToolCalls(_)));
+        let text = responses_text(&json, model).ok().flatten();
+        Ok(ChatTurn {
+            result,
+            usage: parse_usage(&json),
+            text: text.filter(|text| called && !text.trim().is_empty()),
+            output_items: match json["output"].take() {
+                serde_json::Value::Array(items) if called => items,
+                _ => Vec::new(),
+            },
         })
     }
 
@@ -1802,7 +1923,15 @@ pub struct ChatTurn {
     /// Text the model wrote beside its tool calls ([`tool_call_text`]).
     /// Only `--deep` in candidates mode reads it (#882).
     pub text: Option<String>,
+    /// What a tool-calling turn over the Responses API sent back, reasoning
+    /// included; the agent keeps it in the history under [`OUTPUT_ITEMS`]
+    /// (#909). Empty over chat completions.
+    pub output_items: Vec<serde_json::Value>,
 }
+
+/// The history field holding [`ChatTurn::output_items`]. Only a turn answered
+/// by the Responses API has it, so it never reaches chat completions.
+pub const OUTPUT_ITEMS: &str = "output_items";
 
 #[cfg(test)]
 impl From<LlmTurnResult> for ChatTurn {
@@ -1812,6 +1941,7 @@ impl From<LlmTurnResult> for ChatTurn {
             result: Ok(result),
             usage: None,
             text: None,
+            output_items: Vec::new(),
         }
     }
 }
@@ -4294,6 +4424,73 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             assert_eq!(body["service_tier"], "flex");
         }
+    }
+
+    /// #909: OpenAI's own hosts take tools over the Responses API; a proxy and
+    /// other providers keep chat completions.
+    #[test]
+    fn tool_turns_use_the_responses_api_on_openais_own_hosts() {
+        for (base, model, responses) in [
+            ("https://api.openai.com/v1", "gpt-6.1-terra", true),
+            ("https://eu.api.openai.com/v1", "gpt-6.1-terra", true),
+            ("https://litellm.example.com", "gpt-6.1-terra", false),
+            (
+                "https://api.openai.com.example.com/v1",
+                "gpt-6.1-terra",
+                false,
+            ),
+            ("https://api.anthropic.com/v1", "claude-sonnet-5-6", false),
+            ("https://litellm.example.com", "gpt-5.3-codex", true),
+        ] {
+            assert_eq!(
+                tools_need_responses(base, model),
+                responses,
+                "{base} {model}"
+            );
+        }
+    }
+
+    /// A call past the agent's limit never ran and has no output, which the
+    /// Responses API refuses, so it and what led to it are not replayed.
+    #[test]
+    fn a_call_that_did_not_run_is_not_replayed() {
+        let call = |id| serde_json::json!({"type": "function_call", "call_id": id});
+        let reasoning = |id| serde_json::json!({"type": "reasoning", "id": id});
+        let sent = [reasoning("r1"), call("c1"), reasoning("r2"), call("c2")];
+        let input = responses_input(&[
+            serde_json::json!({
+                "role": "assistant", "tool_calls": [{"id": "c1"}], OUTPUT_ITEMS: sent
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "out"}),
+        ]);
+        let output = serde_json::json!(
+            {"type": "function_call_output", "call_id": "c1", "output": "out"});
+        assert_eq!(input, [reasoning("r1"), call("c1"), output]);
+    }
+
+    /// The exemption is one field of one item type, not a key name.
+    #[test]
+    fn only_a_reasoning_items_encrypted_content_skips_redaction() {
+        let key = "sk-abcdef1234567890";
+        let mut body = serde_json::json!([
+            {"type": "reasoning", "encrypted_content": key, "summary": [key]},
+            {"type": "message", "encrypted_content": key},
+        ]);
+        redact_request_body(&mut body);
+        assert_eq!(body[0]["encrypted_content"], key);
+        assert_eq!(body[0]["summary"][0], "[REDACTED]");
+        assert_eq!(body[1]["encrypted_content"], "[REDACTED]");
+    }
+
+    /// An answer cut off mid-call has arguments that may be incomplete.
+    #[test]
+    fn a_truncated_responses_turn_is_an_error_even_with_a_call_in_it() {
+        let answer = serde_json::json!({
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{"type": "function_call", "call_id": "c", "name": "n", "arguments": "{"}],
+        });
+        assert!(parse_responses_turn(&answer, "m").is_err());
     }
 
     /// #875 review: a tool-calling turn the provider answered and billed,
