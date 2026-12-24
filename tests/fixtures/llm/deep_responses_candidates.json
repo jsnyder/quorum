@@ -1,0 +1,25 @@
+{
+  "id": "resp_quorum_test",
+  "object": "response",
+  "status": "completed",
+  "model": "gpt-5.3-codex",
+  "output": [
+    {
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "{\"findings\": [{\"title\": \"unwrap() on a fallible parse can panic\", \"description\": \"text.parse::<i32>().unwrap() panics on any non-numeric input. Return a Result or provide a default instead.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9}], \"candidates\": [{\"line\": 2, \"mechanism\": \"unwrap() on parse panics on non-numeric input\", \"evidence\": \"line 2\"}], \"verdicts\": [{\"candidate\": 1, \"verdict\": \"confirmed\", \"reason\": \"line 2 unwraps the parse\", \"finding\": {\"title\": \"unwrap() on a fallible parse can panic\", \"description\": \"text.parse::<i32>().unwrap() panics on any non-numeric input. Return a Result or provide a default instead.\", \"severity\": \"high\", \"category\": \"correctness\", \"line_start\": 2, \"line_end\": 2, \"confidence\": 0.9, \"reasoning\": \"confirmed: line 2 unwraps the parse\"}}]}"
+        }
+      ]
+    }
+  ],
+  "usage": {
+    "input_tokens": 900,
+    "output_tokens": 40,
+    "input_tokens_details": {
+      "cached_tokens": 600
+    }
+  }
+}

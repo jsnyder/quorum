@@ -630,11 +630,18 @@ pub fn with_cassette_after_tool_calls<T>(
     f: impl FnOnce(Command) -> T,
 ) -> (T, Vec<serde_json::Value>) {
     let base = quorum(home);
-    // A tool result is a message with this role. `post_json` sends compact
-    // serde_json, and quotes inside message text are escaped, so only a
-    // real tool message carries this text. If it ever missed, every turn
-    // would get the tool call and the review would fail: red, not green.
-    let after = Some(("\"role\":\"tool\"", 200, cassette));
+    // How chat completions and the Responses API each link a tool result to
+    // its call. `post_json` sends compact serde_json, and quotes inside
+    // message text are escaped, so only a real tool result carries this text.
+    // If it ever missed, every turn would get the tool call and the review
+    // would fail: red, not green.
+    let responses = load_cassette(tool_call_cassette)["output"].is_array();
+    let marker = if responses {
+        "\"type\":\"function_call_output\""
+    } else {
+        "\"role\":\"tool\""
+    };
+    let after = Some((marker, 200, cassette));
     serve_cassettes(200, tool_call_cassette, after, |env| {
         let mut cmd = base;
         cmd.envs(env.iter().map(|(k, v)| (*k, v.as_str())));
@@ -661,9 +668,16 @@ fn serve_cassettes<T>(
     let server = rt.block_on(async {
         let server = MockServer::start().await;
         if let Some((marker, matched_status, matched_body)) = matching {
+            // A Responses-shaped answer is served only where that API lives, so
+            // a request sent to the wrong endpoint does not get it.
+            let endpoint = if matched_body["output"].is_array() {
+                "/responses"
+            } else {
+                "/chat/completions"
+            };
             // Priority 1 outranks the catch-all below (default priority 5).
             Mock::given(method("POST"))
-                .and(path("/chat/completions"))
+                .and(path(endpoint))
                 .and(body_string_contains(marker))
                 .respond_with(ResponseTemplate::new(matched_status).set_body_json(matched_body))
                 .with_priority(1)
