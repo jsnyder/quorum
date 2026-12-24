@@ -11,6 +11,7 @@ use serde_json::Value;
 
 const PROMPT: u64 = 412;
 const CACHED: u64 = 300;
+const OUTPUT: u64 = 87;
 
 const RULE: &str = "id: qh-probe\nlanguage: Rust\nseverity: warning\nmessage: \"qh-probe fired\"\n\
                     rule:\n  pattern: fn changed($$$A) -> i32 { $$$B }\n\
@@ -33,6 +34,10 @@ fn stats_json(home: &std::path::Path) -> Value {
 }
 
 fn review(cassette: &str, extra: &[&str]) -> Run {
+    review_with(cassette, extra, &[])
+}
+
+fn review_with(cassette: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let file = tmp.path().join("a.rs");
     std::fs::write(
@@ -45,13 +50,19 @@ fn review(cassette: &str, extra: &[&str]) -> Run {
     let rules = home.path().join(".quorum/rules/rust");
     std::fs::create_dir_all(&rules).unwrap();
     std::fs::write(rules.join("qh-probe.yml"), RULE).unwrap();
-    let (_, sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
-        cmd.args(["review", "--json", "--skip-context7"])
+    let (out, sent) = support::with_cassette(home.path(), cassette, |mut cmd| {
+        cmd.envs(env.iter().copied())
+            .args(["review", "--json", "--skip-context7"])
             .args(extra)
             .arg(&file)
             .output()
             .unwrap()
     });
+    assert!(
+        matches!(out.status.code(), Some(0..=2)),
+        "review failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let (usage, tokens_in): (String, i64) = Connection::open(home.path().join(".quorum/quorum.db"))
         .unwrap()
         .query_row("SELECT usage, tokens_in FROM reviews", [], |r| {
@@ -92,7 +103,8 @@ fn an_ensemble_books_each_model_its_own_tokens() {
         assert_eq!(u["calls"], calls, "{u}");
         assert_eq!(u["tokens_in"], calls * PROMPT, "{u}");
         assert_eq!(u["tokens_cache_read"], calls * CACHED, "{u}");
-        let out = u["tokens_out"].as_u64().unwrap() as f64;
+        assert_eq!(u["tokens_out"], calls * OUTPUT, "{u}");
+        let out = (calls * OUTPUT) as f64;
         cost += (calls as f64 * ((PROMPT - CACHED) as f64 * input + CACHED as f64 * cached)
             + out * output)
             / 1e6;
@@ -112,7 +124,10 @@ fn the_judge_is_counted_under_its_own_model() {
     );
     let calls = sent_to(&run, "gpt-6.1-sol");
     assert!(calls > 0, "the judge was not called");
-    assert_eq!(row(&run, "gpt-6.1-sol")["calls"], calls);
+    let judge = row(&run, "gpt-6.1-sol");
+    assert_eq!(judge["calls"], calls);
+    assert_eq!(judge["tokens_in"], calls * PROMPT);
+    assert_eq!(judge["tokens_out"], calls * OUTPUT);
     let total: u64 = run
         .usage
         .iter()
@@ -129,4 +144,20 @@ fn a_model_without_a_price_is_named_not_guessed() {
         run.stats["cost_7d_unpriced_models"],
         serde_json::json!(["made-up-model"])
     );
+}
+
+/// The cassette's answers name no tier, so a run that asked for flex cannot
+/// know whether it got the discount.
+#[test]
+fn an_answer_that_hides_its_tier_is_counted() {
+    let run = review_with(
+        "rust_unwrap_finding",
+        &[],
+        &[("QUORUM_SERVICE_TIER", "flex")],
+    );
+    let calls = run.sent.len();
+    assert!(calls > 0);
+    assert_eq!(run.stats["cost_7d_calls_tier_unreported"], calls);
+    let plain = review("rust_unwrap_finding", &[]);
+    assert_eq!(plain.stats["cost_7d_calls_tier_unreported"], 0);
 }

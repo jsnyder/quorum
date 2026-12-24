@@ -48,63 +48,79 @@ pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
     )
 }
 
+/// (input, cached input, output) in USD per 1M tokens, for exactly the models
+/// listed. A prefix match would price `o3-mini` as `o3`.
+// ponytail: hand-maintained, so it drifts and a new model is unpriced until
+// added. Upgrade path: read <base_url>/model/info once and cache it.
 fn model_pricing(model: &str) -> Option<(f64, f64, f64)> {
-    // Strip a provider prefix before matching. Proxies expose slugs like
-    // `openai/gpt-5.6-terra`, `openrouter/anthropic/claude-opus-4.7` and
-    // `google/gemini-3-pro-preview`; without this none of them has a price.
-    // Keep only the last
-    // segment, which is where the model identity lives.
+    // Proxies expose `openai/gpt-6.1-terra` and `openrouter/anthropic/
+    // claude-opus-4.7`; Anthropic itself spells that one `claude-opus-4-7`.
     let model = model.rsplit('/').next().unwrap_or(model);
-    // (input $/M, cached input $/M, output $/M)
+    let model = if model.starts_with("claude-") {
+        model.replace('.', "-")
+    } else {
+        model.to_owned()
+    };
     // Verified 2026-12-23 against the LiteLLM proxy's /model/info.
-    //
-    // ponytail: hand-maintained table, drifts. It had already drifted:
-    // gemini-2.5-pro output was 4x low, gpt-5.4-mini/nano billed at full
-    // 5.4 rates. Upgrade path when it drifts again: read prices once from
-    // <base_url>/model/info and cache under ~/.quorum.
-    //
-    // ORDER MATTERS: arms are matched top-down, so every specific variant
-    // must sit above its own prefix. `pricing_prefers_specific_variants`
-    // locks that in.
-    match model {
-        m if m.starts_with("gpt-6.2-astra") => Some((8.0, 0.4, 40.0)),
-        m if m.starts_with("gpt-6.2-sol") => Some((2.0, 0.1, 10.0)),
-        m if m.starts_with("gpt-6.1-terra") => Some((1.0, 0.05, 5.0)),
-        m if m.starts_with("gpt-6.1-sol") => Some((2.0, 0.1, 10.0)),
-        m if m.starts_with("gpt-5.6") => Some((5.0, 0.5, 30.0)),
-        m if m.starts_with("gpt-5.5") => Some((3.0, 0.5, 15.0)),
-        m if m.starts_with("gpt-5.4-mini") => Some((0.75, 0.075, 4.5)),
-        m if m.starts_with("gpt-5.4-nano") => Some((0.20, 0.02, 1.25)),
-        m if m.starts_with("gpt-5.4") => Some((2.5, 0.25, 15.0)),
-        m if m.starts_with("gpt-5.3") => Some((1.75, 0.175, 14.0)),
-        m if m.starts_with("gpt-5.2") => Some((1.75, 0.175, 14.0)),
-        m if m.starts_with("gpt-5-nano") => Some((0.05, 0.005, 0.40)),
-        m if m.starts_with("gpt-5-mini") => Some((0.25, 0.025, 2.0)),
-        m if m.starts_with("gpt-4o-mini") => Some((0.15, 0.075, 0.60)),
-        m if m.starts_with("gpt-4o") => Some((2.5, 1.25, 10.0)),
-        m if m.starts_with("gpt-4.1-mini") => Some((0.40, 0.10, 1.60)),
-        m if m.starts_with("gpt-4.1") => Some((2.0, 0.5, 8.0)),
-        m if m.starts_with("o3") => Some((2.0, 0.5, 8.0)),
-        m if m.starts_with("o4-mini") => Some((1.1, 0.275, 4.4)),
-        m if m.contains("claude-fable-5-2") => Some((8.0, 0.2, 40.0)),
-        m if m.contains("claude-fable-5-1") => Some((10.0, 0.25, 50.0)),
-        m if m.contains("claude-fable") => Some((10.0, 1.0, 50.0)),
-        m if m.contains("claude-opus-5-5") || m.contains("claude-opus-5-6") => {
-            Some((4.0, 0.2, 20.0))
+    let price = match without_date(&model) {
+        "gpt-6.2-astra" => (8.0, 0.4, 40.0),
+        "gpt-6.1-terra" => (1.0, 0.05, 5.0),
+        "gpt-6.1-sol" | "gpt-6.2-sol" => (2.0, 0.1, 10.0),
+        "gpt-5.6" | "gpt-5.6-terra" => (5.0, 0.5, 30.0),
+        "gpt-5.5" => (3.0, 0.5, 15.0),
+        "gpt-5.4" => (2.5, 0.25, 15.0),
+        "gpt-5.4-mini" => (0.75, 0.075, 4.5),
+        "gpt-5.4-nano" => (0.20, 0.02, 1.25),
+        "gpt-5.2" | "gpt-5.3-codex" => (1.75, 0.175, 14.0),
+        "gpt-5" | "gpt-5.1" | "gpt-5-codex" | "gpt-5.1-codex" => (1.25, 0.125, 10.0),
+        "gpt-5-mini" | "gpt-5.1-codex-mini" => (0.25, 0.025, 2.0),
+        "gpt-5-nano" => (0.05, 0.005, 0.40),
+        "gpt-4o" => (2.5, 1.25, 10.0),
+        "gpt-4o-mini" => (0.15, 0.075, 0.60),
+        "gpt-4.1" | "o3" => (2.0, 0.5, 8.0),
+        "gpt-4.1-mini" => (0.40, 0.10, 1.60),
+        "o4-mini" => (1.1, 0.275, 4.4),
+        "claude-fable-5" => (10.0, 1.0, 50.0),
+        "claude-fable-5-1" => (10.0, 0.25, 50.0),
+        "claude-fable-5-2" => (8.0, 0.2, 40.0),
+        "claude-opus-4-6" | "claude-opus-4-7" | "claude-opus-4-8" | "claude-opus-5" => {
+            (5.0, 0.5, 25.0)
         }
-        m if m.contains("claude-opus") => Some((5.0, 0.5, 25.0)),
-        m if m.contains("claude-sonnet-5-5") || m.contains("claude-sonnet-5-6") => {
-            Some((2.0, 0.1, 10.0))
+        "claude-opus-5-5" | "claude-opus-5-6" => (4.0, 0.2, 20.0),
+        "claude-sonnet-4-6" => (3.0, 0.3, 15.0),
+        "claude-sonnet-5" => (2.0, 0.2, 10.0),
+        "claude-sonnet-5-5" | "claude-sonnet-5-6" => (2.0, 0.1, 10.0),
+        "claude-haiku-4-5" => (1.0, 0.1, 5.0),
+        "gemini-3.1-pro-preview" | "gemini-3-pro-preview" => (2.0, 0.2, 12.0),
+        "gemini-3-flash-preview" => (0.50, 0.05, 3.0),
+        "gemini-3.1-flash-lite" => (0.25, 0.025, 1.50),
+        "gemini-3.5-flash-lite" => (0.30, 0.03, 2.50),
+        "gemini-2.5-pro" => (1.25, 0.125, 10.0),
+        "gemini-2.5-flash" => (0.30, 0.03, 2.50),
+        _ => return None,
+    };
+    Some(price)
+}
+
+/// `gpt-4o-2024-08-06` and `claude-haiku-4-5-20251001` are dated releases of
+/// the model before the date.
+fn without_date(model: &str) -> &str {
+    let is_date = |tail: &str| {
+        tail.bytes().filter(u8::is_ascii_digit).count() == 8
+            && tail.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    };
+    for len in [11, 9] {
+        if let Some((name, tail)) = model
+            .len()
+            .checked_sub(len)
+            .and_then(|at| model.split_at_checked(at))
+            && tail.starts_with('-')
+            && is_date(&tail[1..])
+        {
+            return name;
         }
-        m if m.contains("claude-sonnet-5") => Some((2.0, 0.2, 10.0)),
-        m if m.contains("claude-sonnet") => Some((3.0, 0.3, 15.0)),
-        m if m.contains("claude-haiku") => Some((1.0, 0.1, 5.0)),
-        m if m.starts_with("gemini-3") && m.contains("flash") => Some((0.50, 0.05, 3.0)),
-        m if m.starts_with("gemini-3") => Some((2.0, 0.2, 12.0)),
-        m if m.starts_with("gemini-2.5-pro") => Some((1.25, 0.125, 10.0)),
-        m if m.starts_with("gemini-2.5-flash") => Some((0.30, 0.03, 2.50)),
-        _ => None,
     }
+    model
 }
 
 #[cfg(test)]
@@ -130,12 +146,25 @@ mod tests {
                 "{prefixed} must price as {bare}"
             );
         }
-        assert_eq!(super::model_pricing("openai/who-knows"), None);
+        // A variant the table does not list has no price, not its family's.
+        for unlisted in [
+            "openai/who-knows",
+            "o3-mini",
+            "gpt-4.1-nano",
+            "claude-opus-9",
+        ] {
+            assert_eq!(super::model_pricing(unlisted), None, "{unlisted}");
+        }
+        for (dated, bare) in [
+            ("gpt-4o-2024-08-06", "gpt-4o"),
+            ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),
+        ] {
+            assert!(super::model_pricing(bare).is_some());
+            assert_eq!(super::model_pricing(dated), super::model_pricing(bare));
+        }
     }
 
-    /// Locks the top-down match order in `model_pricing`: every specific
-    /// variant must resolve to its own price, not its prefix's. Moving an
-    /// arm above its specific sibling makes this fail.
+    /// Each variant has its own price, not its family's.
     #[test]
     fn pricing_prefers_specific_variants() {
         let cases = [

@@ -38,6 +38,10 @@ pub struct ModelUsage {
     /// Answers that reported no usage: the token counts leave them out.
     #[serde(default)]
     pub calls_without_usage: u64,
+    /// Answers that named no tier although the request asked for one, so
+    /// which price applies is not known.
+    #[serde(default)]
+    pub calls_tier_unreported: u64,
     pub tokens_in: u64,
     pub tokens_out: u64,
     /// Subset of `tokens_in` served from the provider's prompt cache.
@@ -1489,6 +1493,9 @@ impl OpenAiClient {
                 ..ModelUsage::default()
             });
         row.calls += 1;
+        if row.tier.is_none() && self.service_tier.is_some() {
+            row.calls_tier_unreported += 1;
+        }
         match parse_usage(answer) {
             Some(u) => {
                 row.tokens_in += u.prompt_tokens;

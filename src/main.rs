@@ -2385,16 +2385,8 @@ fn deep_review_failed(
     file_path: &std::path::Path,
     e: &anyhow::Error,
     model_calls_failed: &std::sync::atomic::AtomicUsize,
-    spent: &llm_client::TokenUsage,
-    failed_deep_usage: &std::sync::Mutex<llm_client::TokenUsage>,
 ) -> anyhow::Error {
     model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // #870: the turns answered before the failure were billed; the run's
-    // token totals include them although no file result carries them.
-    failed_deep_usage
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .accumulate(spent);
     let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
     eprintln!(
         "Error: --deep review of {} failed ({kind}): {detail}",
@@ -4447,10 +4439,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // calls (#809) and `--deep` reviews (#810). With the failed axis cells,
     // what the summary line's "all model calls failed" is decided from.
     let model_calls_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // Tokens spent by `--deep` reviews that then failed (#870). A failed file
-    // pushes no result, so the run totals add this to `file_results`' usage.
-    let failed_deep_usage =
-        std::sync::Arc::new(std::sync::Mutex::new(llm_client::TokenUsage::default()));
 
     // Linter coverage discovery, scoped to whichever project the first
     // reviewed file lives in. Nothing here runs the linters -- only reports
@@ -4616,13 +4604,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                     Err(e) => {
                         progress.clear_line();
-                        let e = deep_review_failed(
-                            file_path,
-                            &e,
-                            &model_calls_failed,
-                            &outcome.usage,
-                            &failed_deep_usage,
-                        );
+                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
                         had_errors = true;
                         failed_files.push(format!("{}: {e}", file_path.display()));
                         continue;
@@ -4922,7 +4904,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
             let model_calls_failed = model_calls_failed.clone();
-            let failed_deep_usage = failed_deep_usage.clone();
             let repo_scopes = repo_scopes.clone();
             let deep_exclusions = deep_exclusions.clone();
             let cache_warmup = cache_warmup.clone();
@@ -5007,8 +4988,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     &file_path,
                                     &e,
                                     &model_calls_failed,
-                                    &outcome.usage,
-                                    &failed_deep_usage,
                                 )),
                             );
                         }
@@ -5362,26 +5341,12 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         .as_deref()
         .map(llm_client::OpenAiClient::usage_by_model)
         .unwrap_or_default();
-    let run_usage = if usage_by_model.is_empty() {
-        // `--daemon`: the daemon's client made the calls, and only the file
-        // results say what they used.
-        let mut total = failed_deep_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for r in &file_results {
-            total.accumulate(&r.usage);
-        }
-        total
-    } else {
-        let mut total = llm_client::TokenUsage::default();
-        for u in &usage_by_model {
-            total.prompt_tokens += u.tokens_in;
-            total.completion_tokens += u.tokens_out;
-            total.cached_tokens += u.tokens_cache_read;
-        }
-        total
-    };
+    let mut run_usage = llm_client::TokenUsage::default();
+    for u in &usage_by_model {
+        run_usage.prompt_tokens += u.tokens_in;
+        run_usage.completion_tokens += u.tokens_out;
+        run_usage.cached_tokens += u.tokens_cache_read;
+    }
 
     // Aggregated end-of-run summary (one line, always printed to stderr).
     {

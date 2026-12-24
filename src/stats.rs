@@ -237,20 +237,41 @@ pub struct CostEstimate {
     pub reviews_before_breakdown: usize,
     /// Answers that reported no usage, so cost something `usd` leaves out.
     pub calls_without_usage: u64,
+    /// Answers that did not say which tier served them although one was asked
+    /// for: priced at the standard tier.
+    pub calls_tier_unreported: u64,
 }
 
 impl CostEstimate {
+    fn is_empty(&self) -> bool {
+        self.usd == 0.0 && self.caveats().is_empty()
+    }
+
+    /// The unpriced names for a terminal: a served tier is the provider's
+    /// text, so control characters are neutralised.
+    fn unpriced_names(&self) -> Vec<String> {
+        self.unpriced
+            .iter()
+            .map(|n| quorum::redact::for_log(n, 80))
+            .collect()
+    }
+
     /// What the figure leaves out or assumes, for the text outputs.
     fn caveats(&self) -> String {
         let mut parts = Vec::new();
         if !self.unpriced.is_empty() {
-            let names: Vec<&str> = self.unpriced.iter().map(String::as_str).collect();
-            parts.push(format!("no price for {}", names.join(", ")));
+            parts.push(format!("no price for {}", self.unpriced_names().join(", ")));
         }
         if self.calls_without_usage > 0 {
             parts.push(format!(
                 "{} calls reported no usage",
                 self.calls_without_usage
+            ));
+        }
+        if self.calls_tier_unreported > 0 {
+            parts.push(format!(
+                "{} calls at an unreported tier, priced as standard",
+                self.calls_tier_unreported
             ));
         }
         if self.reviews_before_breakdown > 0 {
@@ -285,6 +306,7 @@ fn cost_since(
         };
         for u in usage {
             cost.calls_without_usage += u.calls_without_usage;
+            cost.calls_tier_unreported += u.calls_tier_unreported;
             match (formatting::estimate_cost(u), &u.tier) {
                 (Some(usd), _) => cost.usd += usd,
                 (None, Some(tier)) => {
@@ -854,7 +876,11 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
     // Cached tokens come from the review log, the other two from telemetry:
     // a cached count with no telemetry behind it is still printed, beside
     // the zeros, rather than dropped.
-    if report.tokens_in_7d > 0 || report.tokens_out_7d > 0 || report.tokens_cache_read_7d > 0 {
+    if report.tokens_in_7d > 0
+        || report.tokens_out_7d > 0
+        || report.tokens_cache_read_7d > 0
+        || !report.cost_7d.is_empty()
+    {
         out.push_str(&format!(
             "\n{bold}Spend (last 7 days){reset}\n",
             bold = style.bold,
@@ -1108,6 +1134,8 @@ pub fn format_compact(report: &StatsReport) -> String {
             "tokens_out:{}",
             formatting::format_count(report.tokens_out_7d)
         ));
+    }
+    if !report.cost_7d.is_empty() {
         parts.push(format!(
             "cost:{}{}",
             formatting::format_cost(report.cost_7d.usd),
@@ -1117,6 +1145,10 @@ pub fn format_compact(report: &StatsReport) -> String {
                 "@partial-estimate"
             }
         ));
+        if !report.cost_7d.unpriced.is_empty() {
+            let names = report.cost_7d.unpriced_names().join(",").replace(' ', "");
+            parts.push(format!("unpriced:{names}"));
+        }
     }
     // From the review log, not telemetry, so not gated on `tokens_in_7d`.
     if report.tokens_cache_read_7d > 0 {
@@ -1353,6 +1385,7 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
         "cost_7d_unpriced_models": report.cost_7d.unpriced,
         "cost_7d_reviews_before_breakdown": report.cost_7d.reviews_before_breakdown,
         "cost_7d_calls_without_usage": report.cost_7d.calls_without_usage,
+        "cost_7d_calls_tier_unreported": report.cost_7d.calls_tier_unreported,
         "tokens_per_finding": report.tokens_per_finding,
         "model": report.model,
         "top_repos": report.top_repos,
@@ -2310,6 +2343,21 @@ mod tests {
         assert!(out.contains("By repo"));
         assert!(out.contains("By caller"));
         assert!(out.contains("Rolling"));
+    }
+
+    /// #967 review: answers without usage leave every token total at zero, and
+    /// the tier in an unpriced name is the provider's own text.
+    #[test]
+    fn cost_caveats_are_shown_without_tokens_and_without_control_characters() {
+        let mut report = make_report_for_trend(vec![], 0, 0, false);
+        report.cost_7d.calls_without_usage = 2;
+        report.cost_7d.unpriced = ["m (\u{1b}[2Jx)".to_string()].into();
+        let human = format_human(&report, &Style::plain());
+        let compact = format_compact(&report);
+        assert!(human.contains("2 calls reported no usage"), "{human}");
+        assert!(compact.contains("cost:$0.00@partial-estimate"), "{compact}");
+        assert!(compact.contains("unpriced:m("), "{compact}");
+        assert!(!human.contains('\u{1b}') && !compact.contains('\u{1b}'));
     }
 
     // ─── Stats redesign Task 10: headline trend rendering ───

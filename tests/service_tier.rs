@@ -170,5 +170,6 @@ fn the_cost_stats_shows_is_labelled_as_an_estimate() {
     assert!(json["cost_7d"].as_f64().unwrap() > 0.0);
     assert_eq!(json["cost_7d_basis"], "per-model-served-tier");
     let compact = stats("--compact");
-    assert!(compact.contains("cost:$0.00@estimate"), "{compact}");
+    // The cassette's answers name no tier although flex was asked for.
+    assert!(compact.contains("cost:$0.00@partial-estimate"), "{compact}");
 }
