@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`quorum stats` priced a week's tokens wrongly (#961).** It charged all of them at the most used model's rates, cached input at full price, and ignored the service tier; a run's tokens were booked to its first model, and the judge's were not counted. Each review now records what every model used at the tier that served it, the judge included, and the cost adds those up at each model's own input, cached and output prices. A model or tier with no known price is named instead of guessed. Reviews recorded earlier are priced at their first model's standard rates, now with the cache discount, and `stats` says how many there are. In `stats --json`, `cost_7d_basis` is now `per-model-served-tier`, with new keys `cost_7d_unpriced_models`, `cost_7d_reviews_before_breakdown`, `cost_7d_calls_without_usage` and `cost_7d_calls_tier_unreported`.
+
 ## [0.40.1] - 2026-12-23
 
 **Claude models work on Anthropic's own API and cost less, and `--no-cache` works directly against OpenAI.** With both caching changes, a `--deep` review with claude-sonnet-5-6 cost about 40% less than the same tokens uncached (2 PRs, one run each). Terra's prompts are unchanged, so the eval suites were not rerun for this release.

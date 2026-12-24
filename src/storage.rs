@@ -51,7 +51,7 @@ impl std::error::Error for FutureSchemaVersion {}
 /// nothing could compare an on-disk version against "what this build knows".
 /// `run_migrations` needs exactly that comparison to reject a database written
 /// by a newer binary, so the constant is now real.
-const SCHEMA_VERSION: u32 = 8;
+const SCHEMA_VERSION: u32 = 9;
 
 /// Open (or create) the quorum SQLite database and run any pending
 /// migrations. Returns a shared connection handle ready for use.
@@ -276,6 +276,9 @@ fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
     if version < 8 {
         migrate_v7_to_v8(conn).context("schema migration v7 -> v8 failed")?;
     }
+    if version < 9 {
+        migrate_v8_to_v9(conn).context("schema migration v8 -> v9 failed")?;
+    }
 
     Ok(())
 }
@@ -475,6 +478,18 @@ fn migrate_v7_to_v8(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE telemetry ADD COLUMN context7_sections_off_library INTEGER NOT NULL DEFAULT 0;",
     )?;
     tx.pragma_update(None, "user_version", 8)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v9 (#961): `reviews.usage`, a JSON array of what each model used at each
+/// service tier. Empty for reviews recorded before it.
+fn migrate_v8_to_v9(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE reviews ADD COLUMN usage TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(usage));",
+    )?;
+    tx.pragma_update(None, "user_version", 9)?;
     tx.commit()?;
     Ok(())
 }
