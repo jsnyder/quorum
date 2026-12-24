@@ -351,6 +351,11 @@ pub struct ReviewRecord {
     /// review for per-finding precision deduplication.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub finding_ids: Vec<String>,
+
+    /// What each model used at each service tier, the judge's calls included
+    /// (#961). Empty when no model was called, and for older records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usage: Vec<crate::llm_client::ModelUsage>,
 }
 
 impl ReviewRecord {
@@ -393,6 +398,7 @@ struct RawReviewRow {
     flag_ensemble: i32,
     mode: Option<String>,
     context_json: String,
+    usage_json: String,
 }
 
 impl RawReviewRow {
@@ -427,6 +433,13 @@ impl RawReviewRow {
                 )
             })?;
 
+        let usage = serde_json::from_str(&self.usage_json).with_context(|| {
+            format!(
+                "invalid usage JSON in review {}: {}",
+                self.run_id, self.usage_json
+            )
+        })?;
+
         let finding_ids = finding_map.remove(&self.run_id).unwrap_or_default();
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -460,6 +473,7 @@ impl RawReviewRow {
             mode: self.mode,
             context,
             finding_ids,
+            usage,
         };
         Ok(record)
     }
@@ -876,6 +890,7 @@ impl ReviewLog {
         let tx = conn.unchecked_transaction()?;
 
         let context_json = serde_json::to_string(&entry.context)?;
+        let usage_json = serde_json::to_string(&entry.usage)?;
         let suppressed_json = serde_json::to_string(&entry.suppressed_by_rule)?;
         let ts = entry.timestamp.to_rfc3339();
 
@@ -890,7 +905,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context
+                mode, context, usage
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
@@ -898,7 +913,7 @@ impl ReviewLog {
                 ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22,
-                ?23, ?24
+                ?23, ?24, ?25
             )",
             params![
                 entry.run_id,
@@ -925,6 +940,7 @@ impl ReviewLog {
                 i32::from(entry.flags.ensemble),
                 entry.mode,
                 context_json,
+                usage_json,
             ],
         )?;
 
@@ -955,6 +971,7 @@ impl ReviewLog {
         let tx = conn.unchecked_transaction()?;
 
         let context_json = serde_json::to_string(&entry.context)?;
+        let usage_json = serde_json::to_string(&entry.usage)?;
         let suppressed_json = serde_json::to_string(&entry.suppressed_by_rule)?;
         let ts = entry.timestamp.to_rfc3339();
 
@@ -967,7 +984,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context
+                mode, context, usage
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
@@ -975,7 +992,7 @@ impl ReviewLog {
                 ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22,
-                ?23, ?24
+                ?23, ?24, ?25
             )",
             params![
                 entry.run_id,
@@ -1002,6 +1019,7 @@ impl ReviewLog {
                 i32::from(entry.flags.ensemble),
                 entry.mode,
                 context_json,
+                usage_json,
             ],
         )?;
 
@@ -1067,7 +1085,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context
+                mode, context, usage
             FROM reviews
             ORDER BY timestamp ASC",
         )?;
@@ -1099,6 +1117,7 @@ impl ReviewLog {
                     flag_ensemble: row.get(21)?,
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
+                    usage_json: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1157,7 +1176,7 @@ impl ReviewLog {
                     suppressed_by_rule,
                     tokens_in, tokens_out, tokens_cache_read, duration_ms,
                     flag_deep, flag_parallel_n, flag_ensemble,
-                    mode, context
+                    mode, context, usage
                 FROM reviews
                 ORDER BY timestamp DESC, run_id DESC
                 LIMIT ?1",
@@ -1188,6 +1207,7 @@ impl ReviewLog {
                     flag_ensemble: row.get(21)?,
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
+                    usage_json: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -1246,7 +1266,7 @@ impl ReviewLog {
                     suppressed_by_rule,
                     tokens_in, tokens_out, tokens_cache_read, duration_ms,
                     flag_deep, flag_parallel_n, flag_ensemble,
-                    mode, context
+                    mode, context, usage
                 FROM reviews
                 WHERE timestamp >= ?1
                 ORDER BY timestamp ASC",
@@ -1277,6 +1297,7 @@ impl ReviewLog {
                     flag_ensemble: row.get(21)?,
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
+                    usage_json: row.get(24)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -1453,6 +1474,7 @@ mod tests {
             mode: None,
             context: ContextTelemetry::default(),
             finding_ids: Vec::new(),
+            usage: Vec::new(),
         }
     }
 
@@ -2135,6 +2157,7 @@ mod tests {
             mode: None,
             context: ContextTelemetry::default(),
             finding_ids: vec![],
+            usage: Vec::new(),
         }
     }
 
@@ -2187,6 +2210,7 @@ mod tests {
             mode: Some("plan".to_string()),
             context: populated_context_telemetry(),
             finding_ids: vec!["fid-AAA".into(), "fid-BBB".into()],
+            usage: Vec::new(),
         };
 
         log.record(&rec).unwrap();
@@ -2429,6 +2453,7 @@ mod tests {
             mode: None,
             context: ContextTelemetry::default(),
             finding_ids: vec![],
+            usage: Vec::new(),
         }
     }
 

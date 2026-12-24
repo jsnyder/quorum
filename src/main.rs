@@ -5354,17 +5354,31 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         },
     };
 
-    // What the run's model calls spent, as the provider reported it: every
-    // file result, plus the `--deep` files that failed after their turns
-    // were billed (#870). The summary line and the review log both read
-    // this, so the two cannot disagree (#875 review).
-    let run_usage = {
+    // What the run's model calls spent, as the provider reported it. The
+    // summary line and the review log both read this, so the two cannot
+    // disagree (#875 review). The client counts every request it had
+    // answered, the judge's and failed files' included (#961).
+    let usage_by_model = llm_client
+        .as_deref()
+        .map(llm_client::OpenAiClient::usage_by_model)
+        .unwrap_or_default();
+    let run_usage = if usage_by_model.is_empty() {
+        // `--daemon`: the daemon's client made the calls, and only the file
+        // results say what they used.
         let mut total = failed_deep_usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for r in &file_results {
             total.accumulate(&r.usage);
+        }
+        total
+    } else {
+        let mut total = llm_client::TokenUsage::default();
+        for u in &usage_by_model {
+            total.prompt_tokens += u.tokens_in;
+            total.completion_tokens += u.tokens_out;
+            total.cached_tokens += u.tokens_cache_read;
         }
         total
     };
@@ -5732,6 +5746,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             },
             context: context_telem,
             finding_ids: quorum::finding::collect_finding_ids(&all_findings),
+            usage: usage_by_model,
         };
         if let Err(e) = review_log.record_with_meta(&record, &finding_meta) {
             eprintln!("Warning: failed to write review log: {}", e);
@@ -9244,6 +9259,7 @@ mod backfill_linkage_tests {
             mode: None,
             context: review_log::ContextTelemetry::default(),
             finding_ids: vec!["FIND1".into()],
+            usage: Vec::new(),
         };
         let meta = vec![review_log::FindingMeta {
             id: "FIND1".into(),

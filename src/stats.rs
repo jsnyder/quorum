@@ -29,7 +29,7 @@ const ROLLING_WINDOWS: usize = 4;
 pub const TELEMETRY_CONSUMED_FIELDS: &[&str] = &[
     "ts",       // load_since() window filter
     "findings", // findings_per_review, tokens_per_finding, capture_total
-    "model",    // modal model + cost estimate
+    "model",    // modal model
     "tokens_in",
     "tokens_out",
     "suppressed",  // suppression_rate
@@ -162,12 +162,9 @@ pub struct StatsReport {
     /// A review writes both rows, each best-effort and each with its own
     /// timestamp, so after a failed write (or for a review exactly at the
     /// 7-day edge) this can cover a review the other totals do not, or the
-    /// reverse; nothing clamps it to `tokens_in_7d`. `cost_7d` does not use it.
+    /// reverse; nothing clamps it to `tokens_in_7d`.
     pub tokens_cache_read_7d: u64,
-    /// An estimate at the model's standard price, with cached input at full
-    /// price: a review sent at another service tier (#939), or served from
-    /// the prompt cache, cost something else, and every output says so.
-    pub cost_7d: f64,
+    pub cost_7d: CostEstimate,
     pub tokens_per_finding: f64,
     pub model: String,
     pub top_repos: Vec<DimensionSlice>,
@@ -226,6 +223,80 @@ fn cache_read_since(
         .filter(|r| r.timestamp >= since)
         .map(|r| r.tokens_cache_read)
         .sum()
+}
+
+/// What a period's reviews cost, estimated from the review log (#961).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CostEstimate {
+    pub usd: f64,
+    /// Models (with the tier, when it is the reason) that have no known
+    /// price: `usd` leaves their tokens out.
+    pub unpriced: std::collections::BTreeSet<String>,
+    /// Reviews recorded before usage was kept per model: priced as if their
+    /// first model had made every call at the standard tier.
+    pub reviews_before_breakdown: usize,
+    /// Answers that reported no usage, so cost something `usd` leaves out.
+    pub calls_without_usage: u64,
+}
+
+impl CostEstimate {
+    /// What the figure leaves out or assumes, for the text outputs.
+    fn caveats(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.unpriced.is_empty() {
+            let names: Vec<&str> = self.unpriced.iter().map(String::as_str).collect();
+            parts.push(format!("no price for {}", names.join(", ")));
+        }
+        if self.calls_without_usage > 0 {
+            parts.push(format!(
+                "{} calls reported no usage",
+                self.calls_without_usage
+            ));
+        }
+        if self.reviews_before_breakdown > 0 {
+            parts.push(format!(
+                "{} older reviews at standard price",
+                self.reviews_before_breakdown
+            ));
+        }
+        parts.join("; ")
+    }
+}
+
+fn cost_since(
+    records: &[crate::review_log::ReviewRecord],
+    since: chrono::DateTime<chrono::Utc>,
+) -> CostEstimate {
+    let mut cost = CostEstimate::default();
+    for r in records.iter().filter(|r| r.timestamp >= since) {
+        let before_breakdown;
+        let usage = if r.usage.is_empty() && r.tokens_in + r.tokens_out > 0 {
+            cost.reviews_before_breakdown += 1;
+            before_breakdown = [crate::llm_client::ModelUsage {
+                model: r.model.clone(),
+                tokens_in: r.tokens_in,
+                tokens_out: r.tokens_out,
+                tokens_cache_read: r.tokens_cache_read,
+                ..Default::default()
+            }];
+            &before_breakdown[..]
+        } else {
+            &r.usage[..]
+        };
+        for u in usage {
+            cost.calls_without_usage += u.calls_without_usage;
+            match (formatting::estimate_cost(u), &u.tier) {
+                (Some(usd), _) => cost.usd += usd,
+                (None, Some(tier)) => {
+                    cost.unpriced.insert(format!("{} ({tier})", u.model));
+                }
+                (None, None) => {
+                    cost.unpriced.insert(u.model.clone());
+                }
+            }
+        }
+    }
+    cost
 }
 
 pub fn compute_report(
@@ -307,8 +378,6 @@ pub fn compute_report(
         .map(|(m, _)| m)
         .unwrap_or_default();
 
-    let cost_7d = formatting::estimate_cost(&model, tokens_in_7d, tokens_out_7d);
-
     // Dimensional highlights: load all for repo/caller bucketing.
     // Best-effort: missing reviews.jsonl yields empty vectors, which
     // the renderer treats as "no data" and hides.
@@ -317,6 +386,7 @@ pub fn compute_report(
         Vec::new()
     });
     let tokens_cache_read_7d = cache_read_since(&review_records, since_7d);
+    let cost_7d = cost_since(&review_records, since_7d);
     let top_repos = take_top(dimensions::group_by_repo(&review_records), HIGHLIGHT_TOP_N);
     let top_callers = take_top(
         dimensions::group_by_caller(&review_records),
@@ -799,11 +869,17 @@ fn format_human_core(report: &StatsReport, style: &Style) -> String {
         } else {
             String::new()
         };
+        let caveats = report.cost_7d.caveats();
+        let caveats = if caveats.is_empty() {
+            caveats
+        } else {
+            format!("; {caveats}")
+        };
         out.push_str(&format!(
-            "  Tokens: {} in{cached} / {} out  Cost: {} (standard price, no cache discount)  Tokens/finding: {}\n",
+            "  Tokens: {} in{cached} / {} out  Cost: {} (estimate{caveats})  Tokens/finding: {}\n",
             formatting::format_count(report.tokens_in_7d),
             formatting::format_count(report.tokens_out_7d),
-            formatting::format_cost(report.cost_7d),
+            formatting::format_cost(report.cost_7d.usd),
             formatting::format_count(report.tokens_per_finding as u64),
         ));
     }
@@ -1033,8 +1109,13 @@ pub fn format_compact(report: &StatsReport) -> String {
             formatting::format_count(report.tokens_out_7d)
         ));
         parts.push(format!(
-            "cost:{}@standard-uncached",
-            formatting::format_cost(report.cost_7d)
+            "cost:{}{}",
+            formatting::format_cost(report.cost_7d.usd),
+            if report.cost_7d.caveats().is_empty() {
+                "@estimate"
+            } else {
+                "@partial-estimate"
+            }
         ));
     }
     // From the review log, not telemetry, so not gated on `tokens_in_7d`.
@@ -1267,8 +1348,11 @@ pub fn format_json(report: &StatsReport) -> anyhow::Result<String> {
         "tokens_in_7d": report.tokens_in_7d,
         "tokens_out_7d": report.tokens_out_7d,
         "tokens_cache_read_7d": report.tokens_cache_read_7d,
-        "cost_7d": report.cost_7d,
-        "cost_7d_basis": "standard-uncached",
+        "cost_7d": report.cost_7d.usd,
+        "cost_7d_basis": "per-model-served-tier",
+        "cost_7d_unpriced_models": report.cost_7d.unpriced,
+        "cost_7d_reviews_before_breakdown": report.cost_7d.reviews_before_breakdown,
+        "cost_7d_calls_without_usage": report.cost_7d.calls_without_usage,
         "tokens_per_finding": report.tokens_per_finding,
         "model": report.model,
         "top_repos": report.top_repos,
@@ -1734,6 +1818,7 @@ mod tests {
             mode: None,
             context: Default::default(),
             finding_ids: Vec::new(),
+            usage: Vec::new(),
         }
     }
 
@@ -2258,7 +2343,7 @@ mod tests {
             tokens_in_7d: 0,
             tokens_out_7d: 0,
             tokens_cache_read_7d: 0,
-            cost_7d: 0.0,
+            cost_7d: CostEstimate::default(),
             tokens_per_finding: 0.0,
             model: String::new(),
             top_repos: Vec::new(),
@@ -2642,7 +2727,7 @@ mod tests {
             tokens_in_7d: 0,
             tokens_out_7d: 0,
             tokens_cache_read_7d: 0,
-            cost_7d: 0.0,
+            cost_7d: CostEstimate::default(),
             tokens_per_finding: 0.0,
             model: String::new(),
             top_repos: Vec::new(),
@@ -2688,7 +2773,7 @@ mod tests {
             tokens_in_7d: 0,
             tokens_out_7d: 0,
             tokens_cache_read_7d: 0,
-            cost_7d: 0.0,
+            cost_7d: CostEstimate::default(),
             tokens_per_finding: 0.0,
             model: String::new(),
             top_repos: Vec::new(),
@@ -2735,7 +2820,10 @@ mod tests {
             tokens_in_7d: 50000,
             tokens_out_7d: 20000,
             tokens_cache_read_7d: 0,
-            cost_7d: 1.5,
+            cost_7d: CostEstimate {
+                usd: 1.5,
+                ..Default::default()
+            },
             tokens_per_finding: 1500.0,
             model: "gpt-5.4".into(),
             top_repos: Vec::new(),
@@ -2760,10 +2848,7 @@ mod tests {
         assert!(out.contains("Spend (last 7 days)"));
         assert!(out.contains("2.0k")); // feedback count
         assert!(out.contains("74%")); // precision
-        assert!(
-            out.contains("Cost: $1.50 (standard price, no cache discount)"),
-            "{out}"
-        );
+        assert!(out.contains("Cost: $1.50 (estimate)"), "{out}");
     }
 
     fn slice(key: &str, n: u32, findings: u32, files: u64, low_sample: bool) -> DimensionSlice {
@@ -2902,7 +2987,7 @@ mod tests {
             tokens_in_7d: 0,
             tokens_out_7d: 0,
             tokens_cache_read_7d: 0,
-            cost_7d: 0.0,
+            cost_7d: CostEstimate::default(),
             tokens_per_finding: 0.0,
             model: String::new(),
             top_repos: Vec::new(),
@@ -3017,6 +3102,7 @@ mod tests {
             mode: None,
             context: Default::default(),
             finding_ids: vec!["fid-old".into()],
+            usage: Vec::new(),
         };
         log.record(&old).unwrap();
 

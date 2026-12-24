@@ -26,6 +26,25 @@ impl TokenUsage {
     }
 }
 
+/// What the answered requests to one model, served at one tier, used (#961).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelUsage {
+    /// The model as requested.
+    pub model: String,
+    /// The service tier the answers named, `None` when they named none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    pub calls: u64,
+    /// Answers that reported no usage: the token counts leave them out.
+    #[serde(default)]
+    pub calls_without_usage: u64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    /// Subset of `tokens_in` served from the provider's prompt cache.
+    #[serde(default)]
+    pub tokens_cache_read: u64,
+}
+
 /// Combined response from an LLM API call.
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
@@ -379,6 +398,8 @@ pub struct OpenAiClient {
     service_tier: Option<String>,
     /// Whether the run was told that a request was served at another tier.
     other_tier_noted: std::sync::atomic::AtomicBool,
+    /// What every answered request used, by (model, served tier) (#961).
+    used: std::sync::Mutex<std::collections::BTreeMap<(String, Option<String>), ModelUsage>>,
     /// #117: Bounds the retry-loop wall-clock — separate from the per-call
     /// total timeout. Production default = OVERALL_RETRY_DEADLINE_SECS (600s).
     /// Test code can shrink via `set_overall_retry_deadline_for_test`.
@@ -1134,6 +1155,7 @@ impl OpenAiClient {
             bypass_proxy_cache: false,
             service_tier: None,
             other_tier_noted: std::sync::atomic::AtomicBool::new(false),
+            used: std::sync::Mutex::default(),
             overall_retry_deadline: std::time::Duration::from_secs(OVERALL_RETRY_DEADLINE_SECS),
         })
     }
@@ -1428,6 +1450,7 @@ impl OpenAiClient {
         body: serde_json::Value,
         context: &'static str,
     ) -> anyhow::Result<serde_json::Value> {
+        let model = body["model"].as_str().unwrap_or_default().to_owned();
         let resp = self
             .send_with_retry(self.post_json(url, body), context)
             .await?;
@@ -1440,10 +1463,50 @@ impl OpenAiClient {
         if let Some(e) = error_in_ok_body(context, status, &json) {
             return Err(e);
         }
+        self.count(model, &json);
         if let Some(note) = self.other_tier_note(&json) {
             eprintln!("{note}");
         }
         Ok(json)
+    }
+
+    /// Book one answer to its model and tier. Called from `exchange` alone,
+    /// so no path, the judge included, can leave its tokens out.
+    fn count(&self, model: String, answer: &serde_json::Value) {
+        let tier = answer
+            .get("service_tier")
+            .and_then(|t| t.as_str())
+            .map(str::to_owned);
+        let mut used = self
+            .used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let row = used
+            .entry((model.clone(), tier.clone()))
+            .or_insert_with(|| ModelUsage {
+                model,
+                tier,
+                ..ModelUsage::default()
+            });
+        row.calls += 1;
+        match parse_usage(answer) {
+            Some(u) => {
+                row.tokens_in += u.prompt_tokens;
+                row.tokens_out += u.completion_tokens;
+                row.tokens_cache_read += u.cached_tokens;
+            }
+            None => row.calls_without_usage += 1,
+        }
+    }
+
+    /// What every request this client had answered used, by model and tier.
+    pub fn usage_by_model(&self) -> Vec<ModelUsage> {
+        self.used
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// Said once per client: an answer names a tier that is not the one

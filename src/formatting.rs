@@ -28,23 +28,35 @@ pub fn format_pct(ratio: f64) -> String {
     format!("{}%", (ratio * 100.0).round() as u32)
 }
 
-/// Estimate cost in USD given model name and token counts.
-/// Prices are per 1M tokens. Fallback for unknown models uses conservative estimates.
-pub fn estimate_cost(model: &str, tokens_in: u64, tokens_out: u64) -> f64 {
-    let (input_per_m, output_per_m) = model_pricing(model);
-    (tokens_in as f64 * input_per_m + tokens_out as f64 * output_per_m) / 1_000_000.0
+/// Estimated cost in USD of what one model used at one service tier. `None`
+/// when the model or the tier has no known price: a guess would be summed
+/// into a total that looks exact (#961).
+// ponytail: Claude's cache writes cost 1.25x input and are priced as plain
+// input; count `cache_creation_input_tokens` if that share matters.
+pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
+    let (input, cached, output) = model_pricing(&u.model)?;
+    let tier = match u.tier.as_deref() {
+        None | Some("default" | "standard" | "auto") => 1.0,
+        Some("flex") => 0.5,
+        Some(_) => return None,
+    };
+    let fresh = u.tokens_in.saturating_sub(u.tokens_cache_read);
+    Some(
+        (fresh as f64 * input + u.tokens_cache_read as f64 * cached + u.tokens_out as f64 * output)
+            * tier
+            / 1_000_000.0,
+    )
 }
 
-fn model_pricing(model: &str) -> (f64, f64) {
+fn model_pricing(model: &str) -> Option<(f64, f64, f64)> {
     // Strip a provider prefix before matching. Proxies expose slugs like
     // `openai/gpt-5.6-terra`, `openrouter/anthropic/claude-opus-4.7` and
-    // `google/gemini-3-pro-preview`; without this every one of them falls to
-    // the conservative fallback and silently mis-prices. Keep only the last
+    // `google/gemini-3-pro-preview`; without this none of them has a price.
+    // Keep only the last
     // segment, which is where the model identity lives.
     let model = model.rsplit('/').next().unwrap_or(model);
-    // (input $/M, output $/M)
-    // Verified 2026-08-21 against the LiteLLM proxy's /model/info (gpt-6.1
-    // arms: 2026-12-04).
+    // (input $/M, cached input $/M, output $/M)
+    // Verified 2026-12-23 against the LiteLLM proxy's /model/info.
     //
     // ponytail: hand-maintained table, drifts. It had already drifted:
     // gemini-2.5-pro output was 4x low, gpt-5.4-mini/nano billed at full
@@ -55,33 +67,43 @@ fn model_pricing(model: &str) -> (f64, f64) {
     // must sit above its own prefix. `pricing_prefers_specific_variants`
     // locks that in.
     match model {
-        m if m.starts_with("gpt-6.1-terra") => (1.0, 5.0),
-        m if m.starts_with("gpt-6.1-sol") => (2.0, 10.0),
-        m if m.starts_with("gpt-5.6") => (5.0, 30.0),
-        m if m.starts_with("gpt-5.5") => (3.0, 15.0),
-        m if m.starts_with("gpt-5.4-mini") => (0.75, 4.5),
-        m if m.starts_with("gpt-5.4-nano") => (0.20, 1.25),
-        m if m.starts_with("gpt-5.4") => (2.5, 15.0),
-        m if m.starts_with("gpt-5.3") => (1.75, 14.0),
-        m if m.starts_with("gpt-5.2") => (1.75, 14.0),
-        m if m.starts_with("gpt-5-nano") => (0.05, 0.40),
-        m if m.starts_with("gpt-5-mini") => (0.25, 2.0),
-        m if m.starts_with("gpt-4o") => (2.5, 10.0),
-        m if m.starts_with("gpt-4.1") => (2.0, 8.0),
-        m if m.starts_with("o3") => (2.0, 8.0),
-        m if m.starts_with("o4-mini") => (1.1, 4.4),
-        m if m.contains("claude-fable-5-2") => (8.0, 40.0),
-        m if m.contains("claude-fable") => (10.0, 50.0),
-        m if m.contains("claude-opus-5-5") || m.contains("claude-opus-5-6") => (4.0, 20.0),
-        m if m.contains("claude-opus") => (5.0, 25.0),
-        m if m.contains("claude-sonnet-5") => (2.0, 10.0),
-        m if m.contains("claude-sonnet") => (3.0, 15.0),
-        m if m.contains("claude-haiku") => (1.0, 5.0),
-        m if m.starts_with("gemini-3") && m.contains("flash") => (0.50, 3.0),
-        m if m.starts_with("gemini-3") => (2.0, 12.0),
-        m if m.starts_with("gemini-2.5-pro") => (1.25, 10.0),
-        m if m.starts_with("gemini-2.5-flash") => (0.30, 2.50),
-        _ => (3.0, 15.0), // conservative fallback
+        m if m.starts_with("gpt-6.2-astra") => Some((8.0, 0.4, 40.0)),
+        m if m.starts_with("gpt-6.2-sol") => Some((2.0, 0.1, 10.0)),
+        m if m.starts_with("gpt-6.1-terra") => Some((1.0, 0.05, 5.0)),
+        m if m.starts_with("gpt-6.1-sol") => Some((2.0, 0.1, 10.0)),
+        m if m.starts_with("gpt-5.6") => Some((5.0, 0.5, 30.0)),
+        m if m.starts_with("gpt-5.5") => Some((3.0, 0.5, 15.0)),
+        m if m.starts_with("gpt-5.4-mini") => Some((0.75, 0.075, 4.5)),
+        m if m.starts_with("gpt-5.4-nano") => Some((0.20, 0.02, 1.25)),
+        m if m.starts_with("gpt-5.4") => Some((2.5, 0.25, 15.0)),
+        m if m.starts_with("gpt-5.3") => Some((1.75, 0.175, 14.0)),
+        m if m.starts_with("gpt-5.2") => Some((1.75, 0.175, 14.0)),
+        m if m.starts_with("gpt-5-nano") => Some((0.05, 0.005, 0.40)),
+        m if m.starts_with("gpt-5-mini") => Some((0.25, 0.025, 2.0)),
+        m if m.starts_with("gpt-4o-mini") => Some((0.15, 0.075, 0.60)),
+        m if m.starts_with("gpt-4o") => Some((2.5, 1.25, 10.0)),
+        m if m.starts_with("gpt-4.1-mini") => Some((0.40, 0.10, 1.60)),
+        m if m.starts_with("gpt-4.1") => Some((2.0, 0.5, 8.0)),
+        m if m.starts_with("o3") => Some((2.0, 0.5, 8.0)),
+        m if m.starts_with("o4-mini") => Some((1.1, 0.275, 4.4)),
+        m if m.contains("claude-fable-5-2") => Some((8.0, 0.2, 40.0)),
+        m if m.contains("claude-fable-5-1") => Some((10.0, 0.25, 50.0)),
+        m if m.contains("claude-fable") => Some((10.0, 1.0, 50.0)),
+        m if m.contains("claude-opus-5-5") || m.contains("claude-opus-5-6") => {
+            Some((4.0, 0.2, 20.0))
+        }
+        m if m.contains("claude-opus") => Some((5.0, 0.5, 25.0)),
+        m if m.contains("claude-sonnet-5-5") || m.contains("claude-sonnet-5-6") => {
+            Some((2.0, 0.1, 10.0))
+        }
+        m if m.contains("claude-sonnet-5") => Some((2.0, 0.2, 10.0)),
+        m if m.contains("claude-sonnet") => Some((3.0, 0.3, 15.0)),
+        m if m.contains("claude-haiku") => Some((1.0, 0.1, 5.0)),
+        m if m.starts_with("gemini-3") && m.contains("flash") => Some((0.50, 0.05, 3.0)),
+        m if m.starts_with("gemini-3") => Some((2.0, 0.2, 12.0)),
+        m if m.starts_with("gemini-2.5-pro") => Some((1.25, 0.125, 10.0)),
+        m if m.starts_with("gemini-2.5-flash") => Some((0.30, 0.03, 2.50)),
+        _ => None,
     }
 }
 
@@ -108,8 +130,7 @@ mod tests {
                 "{prefixed} must price as {bare}"
             );
         }
-        // And the fallback still applies to genuinely unknown models.
-        assert_eq!(super::model_pricing("openai/who-knows"), (3.0, 15.0));
+        assert_eq!(super::model_pricing("openai/who-knows"), None);
     }
 
     /// Locks the top-down match order in `model_pricing`: every specific
@@ -139,20 +160,15 @@ mod tests {
             ("gemini-2.5-pro", (1.25, 10.0)),
         ];
         for (model, expected) in cases {
-            assert_eq!(super::model_pricing(model), expected, "pricing for {model}");
+            let got = super::model_pricing(model).map(|(input, _, output)| (input, output));
+            assert_eq!(got, Some(expected), "pricing for {model}");
         }
     }
 
-    /// The default model must have a real price. A new default missing from the
-    /// table silently falls to the conservative fallback and mis-reports spend.
+    /// A new default model missing from the table would drop out of the cost.
     #[test]
     fn default_model_is_priced() {
-        assert_ne!(
-            super::model_pricing(crate::config::Config::DEFAULT_MODEL),
-            super::model_pricing("unknown-model"),
-            "{} falls to the pricing fallback",
-            crate::config::Config::DEFAULT_MODEL
-        );
+        assert!(super::model_pricing(crate::config::Config::DEFAULT_MODEL).is_some());
     }
 
     #[test]
@@ -211,29 +227,39 @@ mod tests {
         assert_eq!(format_pct(1.0), "100%");
     }
 
+    fn used(model: &str, tier: Option<&str>) -> crate::llm_client::ModelUsage {
+        crate::llm_client::ModelUsage {
+            model: model.into(),
+            tier: tier.map(str::to_owned),
+            calls: 1,
+            tokens_in: 1_000_000,
+            tokens_out: 500_000,
+            tokens_cache_read: 400_000,
+            ..Default::default()
+        }
+    }
+
+    /// gpt-6.1-terra: 0.6M fresh at $1, 0.4M cached at $0.05, 0.5M out at $5.
     #[test]
-    fn estimate_cost_known_model() {
-        let cost = estimate_cost("gpt-5.4", 1_000_000, 500_000);
-        // gpt-5.4: $2.50/M input, $15/M output -> $2.50 + $7.50 = $10.00
-        assert!((cost - 10.0).abs() < 0.01, "cost was {cost}");
+    fn estimate_cost_prices_cached_input_and_the_served_tier() {
+        let cases = [
+            (None, Some(3.12)),
+            (Some("default"), Some(3.12)),
+            (Some("flex"), Some(1.56)),
+            (Some("priority"), None),
+        ];
+        for (tier, want) in cases {
+            let got = estimate_cost(&used("gpt-6.1-terra", tier));
+            assert_eq!(
+                got.map(|c| (c * 1e6).round()),
+                want.map(|c: f64| (c * 1e6).round()),
+                "{tier:?}"
+            );
+        }
     }
 
     #[test]
-    fn estimate_cost_unknown_model_fallback() {
-        let cost = estimate_cost("unknown-model-xyz", 1_000_000, 500_000);
-        // fallback: $3/M input, $15/M output -> $3.00 + $7.50 = $10.50
-        assert!((cost - 10.5).abs() < 0.01, "cost was {cost}");
-    }
-
-    #[test]
-    fn estimate_cost_zero_tokens() {
-        assert!((estimate_cost("gpt-5.4", 0, 0)).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn estimate_cost_gemini() {
-        let cost = estimate_cost("gemini-2.5-pro", 1_000_000, 500_000);
-        // gemini-2.5-pro: $1.25/M input, $10.00/M output -> $1.25 + $5.00 = $6.25
-        assert!((cost - 6.25).abs() < 0.01, "cost was {cost}");
+    fn estimate_cost_does_not_guess_an_unknown_model() {
+        assert_eq!(estimate_cost(&used("unknown-model-xyz", None)), None);
     }
 }
