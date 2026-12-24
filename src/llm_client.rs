@@ -345,8 +345,9 @@ fn tools_need_responses(base_url: &str, model: &str) -> bool {
 
 /// The agent's chat-shaped history as Responses API input items. System, user
 /// and plain assistant messages are valid input items as they are. A turn
-/// that called tools is replayed as the model sent it, reasoning included,
-/// up to the last call that ran: a call without an output is refused.
+/// that called tools is replayed as the model sent it, reasoning included. If
+/// a call in it did not run, the replay ends at the last one that did: a call
+/// without an output is refused.
 fn responses_input(messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut input = Vec::new();
     for message in messages {
@@ -360,11 +361,16 @@ fn responses_input(messages: &[serde_json::Value]) -> Vec<serde_json::Value> {
             let items = message[OUTPUT_ITEMS]
                 .as_array()
                 .map_or(&[][..], Vec::as_slice);
-            let last = ran.last().map(|call| &call["id"]);
-            let end = items.iter().rposition(|item| {
-                item["type"] == "function_call" && Some(&item["call_id"]) == last
-            });
-            input.extend_from_slice(end.map_or(&[], |end| &items[..=end]));
+            let is_call = |item: &serde_json::Value| item["type"] == "function_call";
+            let did_run = |item: &serde_json::Value| {
+                is_call(item) && ran.iter().any(|call| call["id"] == item["call_id"])
+            };
+            let end = if items.iter().any(|item| is_call(item) && !did_run(item)) {
+                items.iter().rposition(did_run).map_or(0, |last| last + 1)
+            } else {
+                items.len()
+            };
+            input.extend_from_slice(&items[..end]);
         } else {
             input.push(message.clone());
         }
@@ -4466,6 +4472,14 @@ mod tests {
         let output = serde_json::json!(
             {"type": "function_call_output", "call_id": "c1", "output": "out"});
         assert_eq!(input, [reasoning("r1"), call("c1"), output]);
+
+        // Every call ran: what the model wrote after them is kept.
+        let note = serde_json::json!({"type": "message", "role": "assistant", "content": []});
+        let input = responses_input(&[serde_json::json!({
+            "role": "assistant", "tool_calls": [{"id": "c1"}],
+            OUTPUT_ITEMS: [call("c1"), note]
+        })]);
+        assert_eq!(input, [call("c1"), note]);
     }
 
     /// The exemption is one field of one item type, not a key name.
