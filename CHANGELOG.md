@@ -4,7 +4,8 @@
 
 ### Changed
 
-- **Claude models use Anthropic's prompt cache.** It stores only what a request marks, and quorum marked nothing, so every `--deep` turn paid full price for the whole conversation again. Chat requests to a model with `claude` in its name now carry a marker on the last message, plus one after the PR's shared diff and one at the end of the system message. Measured on 2 PRs (5 files, `--deep`, claude-sonnet-5-6, one run each): $0.58, against about $0.78 for the same tokens at full price; $0.41 against $0.83 with `--parallel 1`, where later files can read the first one's copy of the shared diff.
+- **`--deep` sends a run's first model call alone, as the axes already did (#847).** A provider can serve the prompt opening that every file shares (the instructions, the PR description, the whole diff) from its cache only once it has answered a request with it, so files that started together each paid for their own copy. It adds the time of one model call to a review of several files; the prompts are unchanged.
+- **Claude models use Anthropic's prompt cache.** It stores only what a request marks, and quorum marked nothing, so every `--deep` turn paid full price for the whole conversation again. Chat requests to a model with `claude` in its name now carry a marker on the last message, one at the end of the system message and, in a review of a diff, one after the part every file shares. Measured on 2 PRs (5 files, `--deep`, claude-sonnet-5-6, one run each): $0.58, against about $0.78 for the same tokens at full price; $0.46 against $0.84 with `--parallel 1`, where later files can read the first one's copy of the shared diff.
 
 ### Fixed
 

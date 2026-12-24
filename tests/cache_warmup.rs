@@ -1,7 +1,7 @@
-//! #847: every file's first axis call shares the run's prompt prefix (base
+//! #847: every file's first call shares the run's prompt prefix (base
 //! prompt, whole diff, repository notes), but the provider writes a cache
 //! entry only when a request finishes. Fanned out at once, no call could
-//! read what another wrote. One cell goes first, alone, and the rest wait
+//! read what another wrote. One call goes first, alone, and the rest wait
 //! for it to complete; then they still run in parallel.
 
 mod support;
@@ -16,6 +16,17 @@ const DELAY: Duration = Duration::from_millis(1500);
 
 #[test]
 fn the_first_axis_call_completes_before_the_rest_fan_out_in_parallel() {
+    the_first_call_goes_alone("rust_unwrap_finding", &["--axes", "correctness"], 1);
+}
+
+/// The files of a `--deep` run share the same prefix. Each takes three calls
+/// here: the loop, the candidates turn and the verify turn.
+#[test]
+fn the_first_deep_call_completes_before_the_rest_fan_out_in_parallel() {
+    the_first_call_goes_alone("deep_unwrap_candidates", &["--deep"], 3);
+}
+
+fn the_first_call_goes_alone(cassette: &str, mode: &[&str], calls_per_file: usize) {
     let tmp = tempfile::tempdir().unwrap();
     let files: Vec<_> = ["a.rs", "b.rs", "c.rs", "d.rs"]
         .iter()
@@ -31,26 +42,20 @@ fn the_first_axis_call_completes_before_the_rest_fan_out_in_parallel() {
         .collect();
     let home = tempfile::tempdir().unwrap();
 
-    let (out, sent) =
-        support::with_cassette_timed(home.path(), "rust_unwrap_finding", DELAY, |mut cmd| {
-            cmd.args([
-                "review",
-                "--json",
-                "--skip-context7",
-                "--axes",
-                "correctness",
-            ])
+    let (out, sent) = support::with_cassette_timed(home.path(), cassette, DELAY, |mut cmd| {
+        cmd.args(["review", "--json", "--skip-context7"])
+            .args(mode)
             .args(["--parallel", "4"])
             .args(&files)
             .output()
             .unwrap()
-        });
+    });
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         matches!(out.status.code(), Some(0..=2)),
         "review failed: {stderr}"
     );
-    assert_eq!(sent.len(), 4, "one correctness call per file: {stderr}");
+    assert_eq!(sent.len(), files.len() * calls_per_file, "{stderr}");
 
     let at: Vec<Duration> = sent.iter().map(|(t, _)| *t).collect();
     // The warm-up completed (left the mock at at[0] + DELAY) before any

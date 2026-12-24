@@ -2564,21 +2564,28 @@ fn review_view_for(
 /// the lib-side `skill_executor::LlmReviewer` trait) and `--deep`
 /// (`agent::AgentReviewer`). Each model call, a fallback model's or one
 /// agent turn, holds a permit while it is in flight; nothing is held
-/// between calls. The #847 warm-up gate sits outside it: the first cell
-/// takes a permit like any other, and the cells waiting on the gate hold
-/// none.
+/// between calls. The #847 warm-up gate sits outside it: the run's first
+/// call takes a permit like any other, and the calls waiting on the gate
+/// hold none. `skill_executor` applies the gate for the axes, this client
+/// for `--deep`.
 struct BoundedClient {
     client: std::sync::Arc<llm_client::OpenAiClient>,
     permits: std::sync::Arc<tokio::sync::Semaphore>,
+    warmup: std::sync::Arc<quorum::skill_executor::CacheWarmup>,
 }
 
 impl BoundedClient {
     /// A client bounded by `cfg`'s semaphore, the one the run's Context7
     /// searches and single-prompt calls share.
-    fn new(client: std::sync::Arc<llm_client::OpenAiClient>, cfg: &PipelineConfig) -> Self {
+    fn new(
+        client: std::sync::Arc<llm_client::OpenAiClient>,
+        cfg: &PipelineConfig,
+        warmup: std::sync::Arc<quorum::skill_executor::CacheWarmup>,
+    ) -> Self {
         Self {
             client,
             permits: cfg.semaphore.clone(),
+            warmup,
         }
     }
 
@@ -2596,8 +2603,10 @@ impl agent::AgentReviewer for BoundedClient {
         tools: &serde_json::Value,
         model: &str,
     ) -> anyhow::Result<llm_client::ChatTurn> {
-        let _permit = self.permit();
-        agent::AgentReviewer::chat_turn(&*self.client, messages, tools, model)
+        self.warmup.run(|| {
+            let _permit = self.permit();
+            agent::AgentReviewer::chat_turn(&*self.client, messages, tools, model)
+        })
     }
 }
 
@@ -3917,8 +3926,8 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         tracing::info!(axes = ?names, source = ?ra.source, "skill axes resolved");
     }
 
-    // One per run, shared by every file's `execute_matrix` on both paths:
-    // the run's first axis call goes alone, the rest wait for it (#847).
+    // One per run, shared by every file on both paths: the run's first axis
+    // or `--deep` call goes alone, the rest wait for it (#847).
     let cache_warmup = std::sync::Arc::new(quorum::skill_executor::CacheWarmup::default());
     let skill_audit_writer: Option<
         std::sync::Arc<skill_audit::AuditWriter<skill_audit::SkillInvocationRecord>>,
@@ -4494,7 +4503,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         // The model client for the axes and `--deep`, under the semaphore.
         let skill_adapter: Option<BoundedClient> = llm_client
             .as_ref()
-            .map(|c| BoundedClient::new(c.clone(), &pipeline_cfg));
+            .map(|c| BoundedClient::new(c.clone(), &pipeline_cfg, cache_warmup.clone()));
         let parse_cache = cache::ParseCache::new(128);
         let progress = progress::ProgressReporter::detect();
 
@@ -4953,7 +4962,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     && let Some(ref client) = llm_client
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
-                    let client = BoundedClient::new(client.clone(), &pipeline_cfg);
+                    let client = BoundedClient::new(client.clone(), &pipeline_cfg, cache_warmup.clone());
                     let (outcome, cal_suppressed) = match deep_review(
                         &file_path,
                         &source,
@@ -5074,7 +5083,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     file = %file_str,
                                 ).entered();
 
-                                let adapter = BoundedClient::new(client.clone(), &pipeline_cfg);
+                                let adapter = BoundedClient::new(client.clone(), &pipeline_cfg, cache_warmup.clone());
                                 let exec_cfg = quorum::skill_executor::SkillExecutorConfig {
                                     run_id: run_id.clone(),
                                     axis_selection_source: selection_source,
