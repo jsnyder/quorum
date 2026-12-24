@@ -5,6 +5,7 @@
 ### Fixed
 
 - **`--deep` directly against OpenAI works with any reasoning effort, and with the models that take tools only on the Responses API (#909).** It called tools over chat completions, where OpenAI answers tools with a reasoning effort with a 400. On `api.openai.com` and its regional hosts, tool-calling turns now go to `/responses`, and the model's reasoning is sent back, encrypted and not stored at OpenAI, with the tool results. Through a proxy or another provider nothing changes. The Responses-only codex models, which `--deep` used to refuse (#776), now work with it on any host.
+- **`quorum stats` priced a week's tokens wrongly (#961).** It charged all of them at the most used model's rates, cached input at full price, and ignored the service tier; a run's tokens were booked to its first model, and the judge's were not counted. Each review now records what every model used at the tier that served it, the judge included, and the cost adds those up at each model's own input, cached and output prices. A model or tier with no known price is named instead of guessed. Reviews recorded earlier are priced at their first model's standard rates, now with the cache discount, and `stats` says how many there are. In `stats --json`, `cost_7d_basis` is now `per-model-served-tier`, with new keys `cost_7d_unpriced_models`, `cost_7d_reviews_before_breakdown`, `cost_7d_calls_without_usage` and `cost_7d_calls_tier_unreported`.
 
 ## [0.40.1] - 2026-12-23
 

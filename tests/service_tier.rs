@@ -145,11 +145,10 @@ fn a_provider_that_refuses_the_tier_fails_the_review() {
     }
 }
 
-/// `stats` prices tokens from a table of standard prices, cached input at
-/// full price, and does not know the tier a review was sent at, so each form
-/// of its cost says so.
+/// Each form of the cost `stats` shows says it is an estimate, priced at the
+/// tier the answers named (#961).
 #[test]
-fn the_cost_stats_shows_is_labelled_as_standard_price() {
+fn the_cost_stats_shows_is_labelled_as_an_estimate() {
     let dir = tempfile::tempdir().unwrap();
     write_subjects(dir.path());
     let home = tempfile::tempdir().unwrap();
@@ -169,10 +168,8 @@ fn the_cost_stats_shows_is_labelled_as_standard_price() {
     };
     let json: serde_json::Value = serde_json::from_str(&stats("--json")).unwrap();
     assert!(json["cost_7d"].as_f64().unwrap() > 0.0);
-    assert_eq!(json["cost_7d_basis"], "standard-uncached");
+    assert_eq!(json["cost_7d_basis"], "per-model-served-tier");
     let compact = stats("--compact");
-    assert!(
-        compact.contains("cost:$0.00@standard-uncached"),
-        "{compact}"
-    );
+    // The cassette's answers name no tier although flex was asked for.
+    assert!(compact.contains("cost:$0.00@partial-estimate"), "{compact}");
 }

@@ -658,7 +658,7 @@ fn serve_cassettes<T>(
     matching: Option<(&str, u16, &str)>,
     f: impl FnOnce(&[(&'static str, String)]) -> T,
 ) -> (T, Vec<serde_json::Value>) {
-    use wiremock::matchers::{body_string_contains, method, path, path_regex};
+    use wiremock::matchers::{body_string_contains, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     let body = load_cassette(cassette);
@@ -668,9 +668,16 @@ fn serve_cassettes<T>(
     let server = rt.block_on(async {
         let server = MockServer::start().await;
         if let Some((marker, matched_status, matched_body)) = matching {
+            // A Responses-shaped answer is served only where that API lives, so
+            // a request sent to the wrong endpoint does not get it.
+            let endpoint = if matched_body["output"].is_array() {
+                "/responses"
+            } else {
+                "/chat/completions"
+            };
             // Priority 1 outranks the catch-all below (default priority 5).
             Mock::given(method("POST"))
-                .and(path_regex("^/(chat/completions|responses)$"))
+                .and(path(endpoint))
                 .and(body_string_contains(marker))
                 .respond_with(ResponseTemplate::new(matched_status).set_body_json(matched_body))
                 .with_priority(1)

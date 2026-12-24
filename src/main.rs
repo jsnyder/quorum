@@ -2370,16 +2370,8 @@ fn deep_review_failed(
     file_path: &std::path::Path,
     e: &anyhow::Error,
     model_calls_failed: &std::sync::atomic::AtomicUsize,
-    spent: &llm_client::TokenUsage,
-    failed_deep_usage: &std::sync::Mutex<llm_client::TokenUsage>,
 ) -> anyhow::Error {
     model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // #870: the turns answered before the failure were billed; the run's
-    // token totals include them although no file result carries them.
-    failed_deep_usage
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .accumulate(spent);
     let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
     eprintln!(
         "Error: --deep review of {} failed ({kind}): {detail}",
@@ -4422,10 +4414,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // calls (#809) and `--deep` reviews (#810). With the failed axis cells,
     // what the summary line's "all model calls failed" is decided from.
     let model_calls_failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // Tokens spent by `--deep` reviews that then failed (#870). A failed file
-    // pushes no result, so the run totals add this to `file_results`' usage.
-    let failed_deep_usage =
-        std::sync::Arc::new(std::sync::Mutex::new(llm_client::TokenUsage::default()));
 
     // Linter coverage discovery, scoped to whichever project the first
     // reviewed file lives in. Nothing here runs the linters -- only reports
@@ -4591,13 +4579,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                     Err(e) => {
                         progress.clear_line();
-                        let e = deep_review_failed(
-                            file_path,
-                            &e,
-                            &model_calls_failed,
-                            &outcome.usage,
-                            &failed_deep_usage,
-                        );
+                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
                         had_errors = true;
                         failed_files.push(format!("{}: {e}", file_path.display()));
                         continue;
@@ -4897,7 +4879,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
             let model_calls_failed = model_calls_failed.clone();
-            let failed_deep_usage = failed_deep_usage.clone();
             let repo_scopes = repo_scopes.clone();
             let deep_exclusions = deep_exclusions.clone();
             let cache_warmup = cache_warmup.clone();
@@ -4982,8 +4963,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                     &file_path,
                                     &e,
                                     &model_calls_failed,
-                                    &outcome.usage,
-                                    &failed_deep_usage,
                                 )),
                             );
                         }
@@ -5329,20 +5308,20 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
         },
     };
 
-    // What the run's model calls spent, as the provider reported it: every
-    // file result, plus the `--deep` files that failed after their turns
-    // were billed (#870). The summary line and the review log both read
-    // this, so the two cannot disagree (#875 review).
-    let run_usage = {
-        let mut total = failed_deep_usage
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        for r in &file_results {
-            total.accumulate(&r.usage);
-        }
-        total
-    };
+    // What the run's model calls spent, as the provider reported it. The
+    // summary line and the review log both read this, so the two cannot
+    // disagree (#875 review). The client counts every request it had
+    // answered, the judge's and failed files' included (#961).
+    let usage_by_model = llm_client
+        .as_deref()
+        .map(llm_client::OpenAiClient::usage_by_model)
+        .unwrap_or_default();
+    let mut run_usage = llm_client::TokenUsage::default();
+    for u in &usage_by_model {
+        run_usage.prompt_tokens += u.tokens_in;
+        run_usage.completion_tokens += u.tokens_out;
+        run_usage.cached_tokens += u.tokens_cache_read;
+    }
 
     // Aggregated end-of-run summary (one line, always printed to stderr).
     {
@@ -5707,6 +5686,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             },
             context: context_telem,
             finding_ids: quorum::finding::collect_finding_ids(&all_findings),
+            usage: usage_by_model,
         };
         if let Err(e) = review_log.record_with_meta(&record, &finding_meta) {
             eprintln!("Warning: failed to write review log: {}", e);
@@ -9219,6 +9199,7 @@ mod backfill_linkage_tests {
             mode: None,
             context: review_log::ContextTelemetry::default(),
             finding_ids: vec!["FIND1".into()],
+            usage: Vec::new(),
         };
         let meta = vec![review_log::FindingMeta {
             id: "FIND1".into(),
