@@ -109,10 +109,8 @@ jobs:
       # starts with no state, so the 7-day totals are this run's. tokens_cached
       # is the part of tokens_in the provider served from its prompt cache
       # (`// 0`: a quorum release without the field prints 0, not null). usd is
-      # an estimate from quorum's price table: the standard tier's prices, with
-      # cached input at full price. So the real bill is lower when
-      # tokens_cached is not 0, and half of that at tier=flex, unless the
-      # review's log says a request was served at another tier.
+      # an estimate from quorum's price table: each model's own rates, cached
+      # input included, at the tier the answers named (#961).
       - name: Review cost
         if: always()
         # Bookkeeping: a failure here must not fail the job the report waits on.
@@ -122,7 +120,7 @@ jobs:
             --arg tier "${QUORUM_SERVICE_TIER:-unset}" \
             --arg files "${QUORUM_COST_FILES:-0}" \
             --arg findings "$(jq '[.[] | .findings? // [] | length] | add // 0' findings.json 2> /dev/null || echo 0)" \
-            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d) usd_basis=standard-uncached tier=\($tier)"' \
+            '"quorum-cost mode=\($mode) model=\(.model) files=\($files) findings=\($findings) tokens_in=\(.tokens_in_7d) tokens_cached=\(.tokens_cache_read_7d // 0) tokens_out=\(.tokens_out_7d) usd=\(.cost_7d) usd_basis=\(.cost_7d_basis) tier=\($tier)"' \
             | tee -a "$GITHUB_STEP_SUMMARY"
       # #496: record the PR number here, where it is known.
       #
