@@ -4969,7 +4969,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 cal_suppressed,
                                 outcome.usage,
                             );
-result.deep_verdicts = outcome.verdicts;
+                            result.deep_verdicts = outcome.verdicts;
                             let suppressed = settle_file_findings(
                                 &mut result,
                                 &file_path,
