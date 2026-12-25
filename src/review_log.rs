@@ -356,6 +356,35 @@ pub struct ReviewRecord {
     /// (#961). Empty when no model was called, and for older records.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub usage: Vec<crate::llm_client::ModelUsage>,
+
+    /// How the review ran and how it ended (#961). `None` for older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ReviewOutcome>,
+}
+
+/// How a review ran and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewOutcome {
+    /// `deep`, `ensemble`, `axes`, `single` (one prompt per file), or `local`
+    /// when no model was configured.
+    pub strategy: String,
+    /// The effort [`ReviewRecord::model`] was asked for. `None` for `local`.
+    pub reasoning_effort: Option<String>,
+    pub files_failed: usize,
+    /// Findings the calibrator, the integrator or a project rule dropped.
+    pub suppressed: usize,
+    /// What the verify turns ruled, over all files. `None` without `--deep`.
+    pub deep: Option<DeepVerdicts>,
+    /// Of the review itself, before any posting to GitHub.
+    pub exit_code: i32,
+}
+
+/// Verdicts on the candidates `--deep` listed. Refuted ones are not kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepVerdicts {
+    pub confirmed: usize,
+    pub unconfirmed: usize,
+    pub unanswered: usize,
 }
 
 impl ReviewRecord {
@@ -399,6 +428,7 @@ struct RawReviewRow {
     mode: Option<String>,
     context_json: String,
     usage_json: String,
+    outcome_json: Option<String>,
 }
 
 impl RawReviewRow {
@@ -440,6 +470,13 @@ impl RawReviewRow {
             )
         })?;
 
+        let outcome = self
+            .outcome_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .with_context(|| format!("invalid outcome JSON in review {}", self.run_id))?;
+
         let finding_ids = finding_map.remove(&self.run_id).unwrap_or_default();
 
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -474,6 +511,7 @@ impl RawReviewRow {
             context,
             finding_ids,
             usage,
+            outcome,
         };
         Ok(record)
     }
@@ -891,6 +929,11 @@ impl ReviewLog {
 
         let context_json = serde_json::to_string(&entry.context)?;
         let usage_json = serde_json::to_string(&entry.usage)?;
+        let outcome_json = entry
+            .outcome
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let suppressed_json = serde_json::to_string(&entry.suppressed_by_rule)?;
         let ts = entry.timestamp.to_rfc3339();
 
@@ -905,7 +948,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context, usage
+                mode, context, usage, outcome
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
@@ -913,7 +956,7 @@ impl ReviewLog {
                 ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22,
-                ?23, ?24, ?25
+                ?23, ?24, ?25, ?26
             )",
             params![
                 entry.run_id,
@@ -941,6 +984,7 @@ impl ReviewLog {
                 entry.mode,
                 context_json,
                 usage_json,
+                outcome_json,
             ],
         )?;
 
@@ -972,6 +1016,11 @@ impl ReviewLog {
 
         let context_json = serde_json::to_string(&entry.context)?;
         let usage_json = serde_json::to_string(&entry.usage)?;
+        let outcome_json = entry
+            .outcome
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let suppressed_json = serde_json::to_string(&entry.suppressed_by_rule)?;
         let ts = entry.timestamp.to_rfc3339();
 
@@ -984,7 +1033,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context, usage
+                mode, context, usage, outcome
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6,
                 ?7, ?8, ?9,
@@ -992,7 +1041,7 @@ impl ReviewLog {
                 ?15,
                 ?16, ?17, ?18, ?19,
                 ?20, ?21, ?22,
-                ?23, ?24, ?25
+                ?23, ?24, ?25, ?26
             )",
             params![
                 entry.run_id,
@@ -1020,6 +1069,7 @@ impl ReviewLog {
                 entry.mode,
                 context_json,
                 usage_json,
+                outcome_json,
             ],
         )?;
 
@@ -1085,7 +1135,7 @@ impl ReviewLog {
                 suppressed_by_rule,
                 tokens_in, tokens_out, tokens_cache_read, duration_ms,
                 flag_deep, flag_parallel_n, flag_ensemble,
-                mode, context, usage
+                mode, context, usage, outcome
             FROM reviews
             ORDER BY timestamp ASC",
         )?;
@@ -1118,6 +1168,7 @@ impl ReviewLog {
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
                     usage_json: row.get(24)?,
+                    outcome_json: row.get(25)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -1176,7 +1227,7 @@ impl ReviewLog {
                     suppressed_by_rule,
                     tokens_in, tokens_out, tokens_cache_read, duration_ms,
                     flag_deep, flag_parallel_n, flag_ensemble,
-                    mode, context, usage
+                    mode, context, usage, outcome
                 FROM reviews
                 ORDER BY timestamp DESC, run_id DESC
                 LIMIT ?1",
@@ -1208,6 +1259,7 @@ impl ReviewLog {
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
                     usage_json: row.get(24)?,
+                    outcome_json: row.get(25)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -1266,7 +1318,7 @@ impl ReviewLog {
                     suppressed_by_rule,
                     tokens_in, tokens_out, tokens_cache_read, duration_ms,
                     flag_deep, flag_parallel_n, flag_ensemble,
-                    mode, context, usage
+                    mode, context, usage, outcome
                 FROM reviews
                 WHERE timestamp >= ?1
                 ORDER BY timestamp ASC",
@@ -1298,6 +1350,7 @@ impl ReviewLog {
                     mode: row.get(22)?,
                     context_json: row.get(23)?,
                     usage_json: row.get(24)?,
+                    outcome_json: row.get(25)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -1403,21 +1456,66 @@ pub fn detect_invoked_from(caller_override: Option<&str>) -> String {
     )
 }
 
-/// Walk parents of the given path looking for a `.git` directory.
-/// Returns the basename of the repo root, or None if not in a git repo.
+/// The name of the repository `start` is in: the last part of the `origin`
+/// remote's URL, else the folder of the main checkout, so that a worktree is
+/// not recorded under its own folder's name (#961). `None` outside a
+/// repository.
 pub fn detect_repo(start: &Path) -> Option<String> {
-    let start = if start.is_absolute() {
-        start.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(start)
-    };
-    let mut cur: &Path = &start;
-    loop {
-        if cur.join(".git").exists() {
-            return cur.file_name().and_then(|s| s.to_str()).map(String::from);
-        }
-        cur = cur.parent()?;
+    // Resolved, so a file reached through a symlink counts for the
+    // repository it is in.
+    let start = start
+        .canonicalize()
+        .or_else(|_| std::path::absolute(start))
+        .ok()?;
+    let root = start.ancestors().find(|p| p.join(".git").exists())?;
+    if let Some(url) = git_line(root, &["config", "--get", "remote.origin.url"])
+        && let Some(name) = repo_name_from_url(&url)
+    {
+        return Some(name);
     }
+    let git_dir = git_line(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    );
+    // `<main checkout>/.git`, or a bare repository: `widget.git`.
+    let main = match git_dir.as_deref().map(Path::new) {
+        Some(dir) if dir.ends_with(".git") => dir.parent()?,
+        Some(bare) => bare,
+        None => root,
+    };
+    let name = main.file_name()?.to_str()?;
+    Some(name.strip_suffix(".git").unwrap_or(name).to_owned())
+}
+
+/// The one line `git <args>` prints in `dir`; `None` when it fails.
+fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // Set inside a git hook, where they name the hook's repository.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let line = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!line.is_empty()).then_some(line)
+}
+
+/// `quorum` from `git@github.com:jsnyder/quorum.git` or an https URL. Only
+/// this part is kept: the rest of a URL can hold a credential.
+fn repo_name_from_url(url: &str) -> Option<String> {
+    let url = url.split(['?', '#']).next()?;
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => url,
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let name = path.rsplit(['/', ':', '\\']).next()?;
+    (!name.is_empty() && !name.contains('@')).then(|| name.to_owned())
 }
 
 /// Deterministic sha256 hex digest of a rendered context block. Used as
@@ -1475,6 +1573,18 @@ mod tests {
             context: ContextTelemetry::default(),
             finding_ids: Vec::new(),
             usage: Vec::new(),
+            outcome: Some(ReviewOutcome {
+                strategy: "deep".into(),
+                reasoning_effort: Some("none".into()),
+                files_failed: 1,
+                suppressed: 2,
+                deep: Some(DeepVerdicts {
+                    confirmed: 3,
+                    unconfirmed: 4,
+                    unanswered: 5,
+                }),
+                exit_code: 3,
+            }),
         }
     }
 
@@ -1694,6 +1804,98 @@ mod tests {
             .unwrap()
             .to_string();
         assert_eq!(got, expected);
+    }
+
+    /// A worktree is recorded as its repository, not under its own folder's
+    /// name (#961).
+    #[test]
+    fn a_worktree_is_named_after_its_repository() {
+        let dir = TempDir::new().unwrap();
+        let main = dir.path().join("main-checkout");
+        let worktree = dir.path().join("some-branch");
+        std::fs::create_dir(&main).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&main)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "c"]);
+        git(&["worktree", "add", "-q", worktree.to_str().unwrap()]);
+        let file = worktree.join("src/a.rs");
+        assert_eq!(detect_repo(&file).as_deref(), Some("main-checkout"));
+
+        // A worktree of a bare repository, and a file reached by symlink.
+        let bare = dir.path().join("bare-one.git");
+        git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        let from_bare = dir.path().join("other-branch");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["worktree", "add", "-q", from_bare.to_str().unwrap()])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // A clone has an `origin`: the checkout it was made from, `.`'s path.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["remote", "remove", "origin"])
+            .output();
+        assert_eq!(detect_repo(&from_bare).as_deref(), Some("bare-one"));
+        #[cfg(unix)]
+        {
+            let link = from_bare.join("link");
+            let sub = main.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            assert_eq!(detect_repo(&link).as_deref(), Some("main-checkout"));
+        }
+
+        git(&["remote", "add", "origin", "git@example.com:me/widget.git"]);
+        assert_eq!(detect_repo(&file).as_deref(), Some("widget"));
+        assert_eq!(detect_repo(&main).as_deref(), Some("widget"));
+    }
+
+    /// Only the last part of the URL is recorded: the rest can hold a token.
+    #[test]
+    fn a_remote_url_gives_only_the_repository_name() {
+        for (url, want) in [
+            (
+                "https://user:secret@example.com/me/widget.git",
+                Some("widget"),
+            ),
+            ("https://example.com/me/widget/", Some("widget")),
+            ("git@example.com:widget.git", Some("widget")),
+            ("ssh://git@example.com:22/me/widget", Some("widget")),
+            ("/srv/git/widget.git", Some("widget")),
+            (
+                "https://example.com/me/widget.git?token=secret",
+                Some("widget"),
+            ),
+            ("https://user:secret@example.com", None),
+            ("https://example.com:8443/", None),
+            ("", None),
+        ] {
+            assert_eq!(repo_name_from_url(url).as_deref(), want, "{url}");
+        }
     }
 
     #[test]
@@ -2158,6 +2360,7 @@ mod tests {
             context: ContextTelemetry::default(),
             finding_ids: vec![],
             usage: Vec::new(),
+            outcome: None,
         }
     }
 
@@ -2211,6 +2414,7 @@ mod tests {
             context: populated_context_telemetry(),
             finding_ids: vec!["fid-AAA".into(), "fid-BBB".into()],
             usage: Vec::new(),
+            outcome: None,
         };
 
         log.record(&rec).unwrap();
@@ -2454,6 +2658,7 @@ mod tests {
             context: ContextTelemetry::default(),
             finding_ids: vec![],
             usage: Vec::new(),
+            outcome: None,
         }
     }
 

@@ -190,6 +190,8 @@ pub struct FileReviewResult {
     /// of a [`ModelCallsFailed`], recovered with [`keep_partial`]; the CLI
     /// records these in `_meta.incomplete.files_failed` and exits 3.
     pub failed_model_calls: Vec<String>,
+    /// What `--deep`'s verify turn ruled on this file; zero elsewhere.
+    pub deep_verdicts: crate::review_log::DeepVerdicts,
 }
 
 /// #809: a single-prompt or ensemble model call failed or its answer did
@@ -1282,6 +1284,7 @@ pub async fn review_file(
         enrichment_metrics,
         judge_metrics,
         failed_model_calls: failed_calls.iter().map(|c| c.label.clone()).collect(),
+        deep_verdicts: Default::default(),
     };
     if failed_calls.is_empty() {
         Ok(result)

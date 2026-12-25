@@ -51,7 +51,7 @@ impl std::error::Error for FutureSchemaVersion {}
 /// nothing could compare an on-disk version against "what this build knows".
 /// `run_migrations` needs exactly that comparison to reject a database written
 /// by a newer binary, so the constant is now real.
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 
 /// Open (or create) the quorum SQLite database and run any pending
 /// migrations. Returns a shared connection handle ready for use.
@@ -133,7 +133,10 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
         // #551: a future schema version is NOT corruption. Falling through to
         // the recovery below would rename an intact database aside and create
         // an empty one, which is data loss on a version mismatch.
-        Err(e) if e.downcast_ref::<FutureSchemaVersion>().is_some() => return Err(e),
+        // Nor is anything else that leaves the file intact, such as a lock
+        // another quorum holds past the busy timeout while this one migrates
+        // (#971 review): only a damaged file is moved aside.
+        Err(e) if !is_corruption(&e) => return Err(e),
         Err(e) => {
             eprintln!(
                 "warning: could not open quorum.db: {}. Creating fresh database. \
@@ -205,6 +208,20 @@ fn archive_path(quorum_home: &Path, file_name: &str) -> std::path::PathBuf {
     quorum_home.join(format!("{file_name}.migrated.{nanos}"))
 }
 
+const INTEGRITY_FAILED: &str = "database integrity check failed";
+
+/// Whether SQLite says the file itself is damaged.
+fn is_corruption(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    e.to_string().starts_with(INTEGRITY_FAILED)
+        || e.chain().any(|cause| {
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code)
+                .is_some_and(|code| matches!(code, DatabaseCorrupt | NotADatabase))
+        })
+}
+
 fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open database: {}", db_path.display()))?;
@@ -218,7 +235,7 @@ fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     // Quick integrity check — catches corruption early.
     let ok: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if ok != "ok" {
-        anyhow::bail!("database integrity check failed: {}", ok);
+        anyhow::bail!("{INTEGRITY_FAILED}: {ok}");
     }
 
     run_migrations(&conn)?;
@@ -278,6 +295,9 @@ fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
     }
     if version < 9 {
         migrate_v8_to_v9(conn).context("schema migration v8 -> v9 failed")?;
+    }
+    if version < 10 {
+        migrate_v9_to_v10(conn).context("schema migration v9 -> v10 failed")?;
     }
 
     Ok(())
@@ -490,6 +510,18 @@ fn migrate_v8_to_v9(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE reviews ADD COLUMN usage TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(usage));",
     )?;
     tx.pragma_update(None, "user_version", 9)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v10 (#961): `reviews.outcome`, a JSON object: how the review ran and how it
+/// ended ([`crate::review_log::ReviewOutcome`]). Null for older reviews.
+fn migrate_v9_to_v10(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE reviews ADD COLUMN outcome TEXT CHECK(outcome IS NULL OR json_valid(outcome));",
+    )?;
+    tx.pragma_update(None, "user_version", 10)?;
     tx.commit()?;
     Ok(())
 }
@@ -1557,6 +1589,28 @@ mod tests {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         run_migrations(&conn).unwrap();
         assert_eq!(current_version(&conn).unwrap(), SCHEMA_VERSION);
+    }
+
+    /// Another quorum writing while this one migrates is not corruption: the
+    /// database was moved aside, its WAL deleted, and an empty one created.
+    #[test]
+    fn a_locked_database_is_left_alone_and_migrates_later() {
+        let dir = TempDir::new().unwrap();
+        drop(initialize(dir.path()).unwrap());
+        let other = Connection::open(dir.path().join("quorum.db")).unwrap();
+        other
+            .execute_batch(
+                "ALTER TABLE reviews DROP COLUMN outcome;
+                 PRAGMA user_version = 9;
+                 BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let err = initialize(dir.path()).expect_err("locked past the timeout");
+        assert!(format!("{err:#}").contains("locked"), "{err:#}");
+        assert!(!dir.path().join("quorum.db.corrupt").exists());
+        other.execute_batch("COMMIT;").unwrap();
+        let conn = initialize(dir.path()).unwrap();
+        assert_eq!(current_version(&conn.lock().unwrap()).unwrap(), 10);
     }
 
     #[test]

@@ -2445,6 +2445,7 @@ fn file_result_from_findings(
         enrichment_metrics: Default::default(),
         judge_metrics: Default::default(),
         failed_model_calls: Vec::new(),
+        deep_verdicts: Default::default(),
     }
 }
 
@@ -3915,6 +3916,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             return 3;
         }
     };
+    let by_axes = resolved_axes.is_some();
 
     // Warn if --axes given but no LLM client.
     if resolved_axes.is_some() && llm_client.is_none() && !opts.axes.is_empty() {
@@ -4571,6 +4573,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                             cal_suppressed,
                             outcome.usage,
                         );
+                        result.deep_verdicts = outcome.verdicts;
                         let suppressed = settle_file_findings(
                             &mut result,
                             file_path,
@@ -4975,6 +4978,7 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                                 cal_suppressed,
                                 outcome.usage,
                             );
+                            result.deep_verdicts = outcome.verdicts;
                             let suppressed = settle_file_findings(
                                 &mut result,
                                 &file_path,
@@ -5340,6 +5344,31 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             judge_failed.sort();
             judge_failed
         },
+    };
+
+    // A review whose skill axes failed is not clean, even with no findings:
+    // that combination is exactly what hid the parser regression for two
+    // months. Applied before the GitHub branch too, which used to return the
+    // unfloored code.
+    //
+    // #753 / #761, fail fast: a file that failed to review, or any axis cell
+    // that failed, is a tool error whatever the other files found. A failed
+    // axis used to floor at 1, the same code as "warnings found", so a run
+    // whose model calls mostly failed (a spent budget) read as a normal
+    // review. Tolerance for transient failures belongs in an explicit retry,
+    // not a softer exit code.
+    //
+    // #801: a failed judge call too. Its findings keep their pre-judge
+    // disposition, which is not the review `--judge` asked for.
+    let floor_incomplete = |code: i32| {
+        if had_errors
+            || review_incomplete.axes_failed > 0
+            || !review_incomplete.judge_failed.is_empty()
+        {
+            3
+        } else {
+            code
+        }
     };
 
     // What the run's model calls spent, as the provider reported it. The
@@ -5721,6 +5750,39 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             context: context_telem,
             finding_ids: quorum::finding::collect_finding_ids(&all_findings),
             usage: usage_by_model,
+            outcome: Some(review_log::ReviewOutcome {
+                strategy: match llm_client {
+                    None => "local",
+                    Some(_) if opts.deep => "deep",
+                    Some(_) if opts.ensemble => "ensemble",
+                    Some(_) if by_axes => "axes",
+                    Some(_) => "single",
+                }
+                .to_owned(),
+                reasoning_effort: llm_client.as_deref().and_then(|c| {
+                    let model = pipeline_cfg.models.first()?;
+                    Some(c.effort_for(model).to_owned())
+                }),
+                // Not `failed_files`: an ensemble has an entry per failed call.
+                files_failed: opts.files.len().saturating_sub(
+                    file_results
+                        .iter()
+                        .filter(|r| r.failed_model_calls.is_empty())
+                        .count(),
+                ),
+                suppressed: file_results.iter().map(|r| r.suppressed).sum(),
+                deep: (opts.deep && llm_client.is_some()).then(|| {
+                    file_results.iter().map(|r| r.deep_verdicts).fold(
+                        review_log::DeepVerdicts::default(),
+                        |a, b| review_log::DeepVerdicts {
+                            confirmed: a.confirmed + b.confirmed,
+                            unconfirmed: a.unconfirmed + b.unconfirmed,
+                            unanswered: a.unanswered + b.unanswered,
+                        },
+                    )
+                }),
+                exit_code: floor_incomplete(output::compute_exit_code(&all_findings)),
+            }),
         };
         if let Err(e) = review_log.record_with_meta(&record, &finding_meta) {
             eprintln!("Warning: failed to write review log: {}", e);
@@ -5773,31 +5835,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             eprintln!("{}", line);
         }
     }
-
-    // A review whose skill axes failed is not clean, even with no findings:
-    // that combination is exactly what hid the parser regression for two
-    // months. Applied before the GitHub branch too, which used to return the
-    // unfloored code.
-    //
-    // #753 / #761, fail fast: a file that failed to review, or any axis cell
-    // that failed, is a tool error whatever the other files found. A failed
-    // axis used to floor at 1, the same code as "warnings found", so a run
-    // whose model calls mostly failed (a spent budget) read as a normal
-    // review. Tolerance for transient failures belongs in an explicit retry,
-    // not a softer exit code.
-    //
-    // #801: a failed judge call too. Its findings keep their pre-judge
-    // disposition, which is not the review `--judge` asked for.
-    let floor_incomplete = |code: i32| {
-        if had_errors
-            || review_incomplete.axes_failed > 0
-            || !review_incomplete.judge_failed.is_empty()
-        {
-            3
-        } else {
-            code
-        }
-    };
 
     // #811: `--github-pr` asked for a post, so a post that fails, at any
     // step, is exit 3 with the reason, whatever the review found. It used
@@ -9255,6 +9292,7 @@ mod backfill_linkage_tests {
             context: review_log::ContextTelemetry::default(),
             finding_ids: vec!["FIND1".into()],
             usage: Vec::new(),
+            outcome: None,
         };
         let meta = vec![review_log::FindingMeta {
             id: "FIND1".into(),

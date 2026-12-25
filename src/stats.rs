@@ -1852,6 +1852,7 @@ mod tests {
             context: Default::default(),
             finding_ids: Vec::new(),
             usage: Vec::new(),
+            outcome: None,
         }
     }
 
@@ -3151,6 +3152,7 @@ mod tests {
             context: Default::default(),
             finding_ids: vec!["fid-old".into()],
             usage: Vec::new(),
+            outcome: None,
         };
         log.record(&old).unwrap();
 

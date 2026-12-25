@@ -2,11 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Each review's record says how it ran and how it ended (#961).** `quorum.db` now holds the strategy, the reasoning effort, the number of files that failed, the findings suppressed, what `--deep`'s verify turns ruled, and the exit code. The database moves to version 10, which older quorum builds refuse to open: update every copy that shares a state directory together.
+
 ### Fixed
 
 - **`review --daemon` names the files it could not review in its JSON (#795).** They were only on stderr, so a partial result looked complete. An incomplete run now starts with the `_meta` element the normal review has, with `incomplete.files_failed`; a complete one is unchanged. A daemon that stops answering no longer discards the reviews already done.
 - **Feedback records that ended up on one line are all loaded (#526).** Two verdicts written at the same moment could share a line, and both were ignored.
 - **`quorum stats` priced a week's tokens wrongly (#961).** It charged all of them at the most used model's rates, cached input at full price, and ignored the service tier; a run's tokens were booked to its first model, and the judge's were not counted. Each review now records what every model used at the tier that served it, the judge included, and the cost adds those up at each model's own input, cached and output prices. A model or tier with no known price is named instead of guessed. Reviews recorded earlier are priced at their first model's standard rates, now with the cache discount, and `stats` says how many there are. In `stats --json`, `cost_7d_basis` is now `per-model-served-tier`, with new keys `cost_7d_unpriced_models`, `cost_7d_reviews_before_breakdown`, `cost_7d_calls_without_usage` and `cost_7d_calls_tier_unreported`.
+- **Claude's prompt-cache writes are priced at 1.25 times the input rate (#961).** They were priced as plain input, so a `--deep` review with a Claude model read as cheaper than it was.
+- **`stats --by-repo` names a repository by its `origin` remote (#961).** A git worktree was recorded under its own folder's name. Reviews already recorded keep their names.
 
 ## [0.40.1] - 2026-12-23
 

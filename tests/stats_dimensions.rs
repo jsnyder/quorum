@@ -7,19 +7,6 @@ use std::path::Path;
 use support::quorum;
 use tempfile::TempDir;
 
-/// Basename of the repo that contains the test fixtures — derived at test time
-/// so checkouts with a different directory name still work.
-fn current_repo_basename() -> String {
-    let cwd = std::env::current_dir().unwrap();
-    let mut cur: &Path = &cwd;
-    loop {
-        if cur.join(".git").exists() {
-            return cur.file_name().unwrap().to_string_lossy().into_owned();
-        }
-        cur = cur.parent().expect("not in a git repo?");
-    }
-}
-
 fn seed_reviews(home: &Path) {
     // Seed reviews.jsonl by actually running quorum review a few times.
     // Assert success on every seed run — a silently-failing seed would
@@ -106,20 +93,11 @@ fn stats_by_repo_json_returns_slices() {
     let slices = v["slices"].as_array().expect("slices array");
     assert!(!slices.is_empty(), "expected at least one repo slice");
 
-    // All seed reviews targeted tests/fixtures/rust/clean.rs which is inside the
-    // containing git repo — so we expect exactly one slice carrying all 5 reviews.
-    // Repo name is derived from the test's CWD so a forked checkout still works.
-    let repo = current_repo_basename();
-    let repo_slice = slices
-        .iter()
-        .find(|s| s["key"] == repo.as_str())
-        .unwrap_or_else(|| {
-            panic!(
-                "expected a '{}' repo slice, got {:?}",
-                repo,
-                slices.iter().map(|s| s["key"].as_str()).collect::<Vec<_>>()
-            )
-        });
+    // All seed reviews targeted tests/fixtures/rust/clean.rs, one file of one
+    // repository, so one slice carries all five. How it is named is tested
+    // beside `detect_repo`.
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    let repo_slice = &slices[0];
     assert_eq!(
         repo_slice["n_reviews"].as_u64().unwrap(),
         5,
