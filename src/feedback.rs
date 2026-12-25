@@ -610,14 +610,19 @@ impl FeedbackStore {
                 // Two appends that raced share a line: `{A}{B}` (#526).
                 // Each JSON value on it counts for itself, so one bad value
                 // costs no good one. Text that is not JSON ends the line.
+                // Parsed from its own text, not from a `Value`, which would
+                // let the last of two `verdict` fields win.
                 Err(_) => {
-                    for value in
-                        serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>()
-                    {
-                        match value.and_then(serde_json::from_value) {
+                    let mut values = serde_json::Deserializer::from_str(line)
+                        .into_iter::<serde::de::IgnoredAny>();
+                    let mut start = 0;
+                    while let Some(value) = values.next() {
+                        let end = values.byte_offset();
+                        match value.and_then(|_| serde_json::from_str(&line[start..end])) {
                             Ok(entry) => entries.push(entry),
                             Err(_) => skipped += 1,
                         }
+                        start = end;
                     }
                 }
             }
@@ -2429,6 +2434,12 @@ mod tests {
             (format!("{a}garbage{b}\n"), vec!["a"], 1),
             // JSON that is no verdict costs only itself.
             (format!("{a}{{\"x\":1}}{b}\n"), vec!["a", "b"], 1),
+            // Which verdict was meant is not known, so neither is loaded.
+            (
+                format!("{}\n", a.replacen('{', "{\"verdict\":\"fp\",", 1)),
+                vec![],
+                1,
+            ),
         ] {
             std::fs::write(&store.path, &content).unwrap();
             let (entries, stats) = store.load_all_with_stats().unwrap();

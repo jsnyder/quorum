@@ -251,10 +251,10 @@ pub fn format_json(
     findings: &[Finding],
     incomplete: &quorum::finding::ReviewIncomplete,
 ) -> anyhow::Result<String> {
-    let mut out = Vec::new();
-    if incomplete.reportable() {
-        out.push(serde_json::json!({ "_meta": { "incomplete": incomplete } }));
+    if !incomplete.reportable() {
+        return Ok(serde_json::to_string_pretty(findings)?);
     }
+    let mut out = vec![serde_json::json!({ "_meta": { "incomplete": incomplete } })];
     for f in findings {
         out.push(serde_json::to_value(f)?);
     }

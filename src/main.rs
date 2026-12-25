@@ -1196,6 +1196,15 @@ fn collect_grouped(
     let mut merged = Vec::new();
     for entry in entries {
         let Some(findings_val) = entry.get("findings") else {
+            // `review --daemon --json` lists findings flat, after a `_meta`
+            // entry when the run was incomplete (#795).
+            if entry.get("title").is_some() {
+                merged.push(github_report::ReviewFinding {
+                    file_path: String::new(),
+                    finding: serde_json::from_value(entry.clone())
+                        .map_err(|e| format!("invalid finding: {e}"))?,
+                });
+            }
             continue;
         };
         let file_path = entry
@@ -6356,9 +6365,10 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
 
     for (index, file_path) in opts.files.iter().enumerate() {
         let mut failed = |reason: &str| {
-            failed_files.push(redact::for_log(
-                &format!("{}: {reason}", file_path.display()),
-                1024,
+            failed_files.push(format!(
+                "{}: {}",
+                file_path.display(),
+                redact::for_log(reason, 300)
             ));
         };
         let source = match std::fs::read_to_string(file_path) {
@@ -6580,12 +6590,11 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     }
 
     if let Some(index) = stopped_at {
-        failed_files.extend(opts.files[index + 1..].iter().map(|p| {
-            redact::for_log(
-                &format!("{}: not reviewed, the run stopped", p.display()),
-                1024,
-            )
-        }));
+        for path in &opts.files[index + 1..] {
+            let entry = format!("{}: not reviewed, the run stopped", path.display());
+            eprintln!("Error: {}", redact::for_log(&entry, 1024));
+            failed_files.push(entry);
+        }
     }
     let any_failed = !failed_files.is_empty();
 
@@ -9669,6 +9678,22 @@ mod report_payload_tests {
     /// description has since been reworded); only the shape is the claim. A hand-written fixture would have encoded my belief about the
     /// shape, and a wrong belief about the shape is the bug (#496).
     const REVIEW_JSON: &str = include_str!("../tests/fixtures/report/review_json_output.json");
+
+    /// An incomplete `review --daemon --json`: `_meta`, then flat findings
+    /// (#795). The posted review used to skip every one of them.
+    #[test]
+    fn report_keeps_the_findings_of_an_incomplete_daemon_review() {
+        let finding = quorum::finding::FindingBuilder::new().title("kept").build();
+        let incomplete = quorum::finding::ReviewIncomplete {
+            files_failed: vec!["b.rs: gone".into()],
+            ..Default::default()
+        };
+        let json = output::format_json(&[finding], &incomplete).unwrap();
+        let parsed = parse_findings_payload(&json).unwrap();
+        assert_eq!(parsed.len(), 1, "{json}");
+        assert_eq!(parsed[0].finding.title, "kept");
+        assert_eq!(parse_incomplete_meta(&json), Some(incomplete));
+    }
 
     #[test]
     fn incomplete_meta_is_read_from_review_json_and_absent_otherwise() {
