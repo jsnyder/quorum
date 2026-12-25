@@ -10,7 +10,7 @@ const SOURCE: &str = "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().u
 
 /// Runs one review off `cassette` in `project`; its record's outcome, after
 /// checking that the recorded exit code is the one the process ended with.
-fn outcome(cassette: Option<&str>, project: &Path, args: &[&str]) -> Value {
+fn outcome(cassette: Option<(u16, &str)>, project: &Path, args: &[&str]) -> Value {
     let home = tempfile::tempdir().unwrap();
     let run = |mut cmd: assert_cmd::Command| {
         cmd.current_dir(project)
@@ -20,7 +20,7 @@ fn outcome(cassette: Option<&str>, project: &Path, args: &[&str]) -> Value {
             .unwrap()
     };
     let out = match cassette {
-        Some(c) => support::with_cassette(home.path(), c, run).0,
+        Some((status, c)) => support::with_cassette_status(home.path(), status, c, run).0,
         None => run(support::quorum(home.path())),
     };
     let stored: String = rusqlite::Connection::open(home.path().join(".quorum/quorum.db"))
@@ -47,7 +47,7 @@ fn a_deep_run_records_its_verdicts_and_its_failed_file() {
     let dir = project();
     for parallel in ["1", "4"] {
         let got = outcome(
-            Some("deep_unanswered_candidates"),
+            Some((200, "deep_unanswered_candidates")),
             dir.path(),
             &[
                 "--deep",
@@ -84,7 +84,7 @@ fn an_axes_run_records_the_effort_asked_for_and_what_was_suppressed() {
     )
     .unwrap();
     let got = outcome(
-        Some("rust_unwrap_finding"),
+        Some((200, "rust_unwrap_finding")),
         dir.path(),
         &[
             "--axes",
@@ -107,4 +107,22 @@ fn a_run_without_a_model_is_local_and_has_no_effort() {
     let got = outcome(None, dir.path(), &["a.rs"]);
     assert_eq!(got["strategy"], "local");
     assert_eq!(got["reasoning_effort"], Value::Null);
+}
+
+/// Two models failing on one file are one failed file.
+#[test]
+fn a_file_two_models_failed_on_counts_once() {
+    let dir = project();
+    let got = outcome(
+        Some((400, "litellm_budget_exceeded")),
+        dir.path(),
+        &[
+            "--ensemble",
+            "--model",
+            "gpt-6.1-terra,claude-sonnet-5-6",
+            "a.rs",
+        ],
+    );
+    assert_eq!(got["strategy"], "ensemble");
+    assert_eq!(got["files_failed"], 1, "{got}");
 }

@@ -2887,9 +2887,7 @@ mod post_to_pr_tests {
     async fn a_malformed_pr_diff_is_exit_3_and_posts_nothing() {
         let server = wiremock::MockServer::start().await;
         let client = reqwest::Client::new();
-        let malformed = "--- a/a.rs\n+++ b/a.rs\nresult.deep_verdicts = outcome.verdicts;
- -1,3 +1,3 result.deep_verdicts = outcome.verdicts;
-\n-x\n";
+        let malformed = "--- a/a.rs\n+++ b/a.rs\n@@ -1,3 +1,3 @@\n-x\n";
         assert_eq!(
             post_to_pr(&client, &req(&server.uri(), malformed), 1).await,
             3
@@ -2903,9 +2901,7 @@ mod post_to_pr_tests {
         );
         // The server has no routes, so this post fails with a 404: a failed
         // post that was asked for is exit 3 too (#811), not the review's 1.
-        let fine = "--- a/a.rs\n+++ b/a.rs\nresult.deep_verdicts = outcome.verdicts;
- -1 +1 result.deep_verdicts = outcome.verdicts;
-\n-x\n+y\n";
+        let fine = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\n";
         assert_eq!(post_to_pr(&client, &req(&server.uri(), fine), 1).await, 3);
     }
 }
@@ -5758,7 +5754,13 @@ result.deep_verdicts = outcome.verdicts;
                     let model = pipeline_cfg.models.first()?;
                     Some(c.effort_for(model).to_owned())
                 }),
-                files_failed: failed_files.len(),
+                // Not `failed_files`: an ensemble has an entry per failed call.
+                files_failed: opts.files.len().saturating_sub(
+                    file_results
+                        .iter()
+                        .filter(|r| r.failed_model_calls.is_empty())
+                        .count(),
+                ),
                 suppressed: file_results.iter().map(|r| r.suppressed).sum(),
                 deep: (opts.deep && llm_client.is_some()).then(|| {
                     file_results.iter().map(|r| r.deep_verdicts).fold(

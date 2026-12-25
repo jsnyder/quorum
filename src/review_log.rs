@@ -368,7 +368,7 @@ pub struct ReviewOutcome {
     /// `deep`, `ensemble`, `axes`, `single` (one prompt per file), or `local`
     /// when no model was configured.
     pub strategy: String,
-    /// The effort the reviewer model was asked for. `None` for `local`.
+    /// The effort [`ReviewRecord::model`] was asked for. `None` for `local`.
     pub reasoning_effort: Option<String>,
     pub files_failed: usize,
     /// Findings the calibrator, the integrator or a project rule dropped.
@@ -1461,7 +1461,12 @@ pub fn detect_invoked_from(caller_override: Option<&str>) -> String {
 /// not recorded under its own folder's name (#961). `None` outside a
 /// repository.
 pub fn detect_repo(start: &Path) -> Option<String> {
-    let start = std::path::absolute(start).ok()?;
+    // Resolved, so a file reached through a symlink counts for the
+    // repository it is in.
+    let start = start
+        .canonicalize()
+        .or_else(|_| std::path::absolute(start))
+        .ok()?;
     let root = start.ancestors().find(|p| p.join(".git").exists())?;
     if let Some(url) = git_line(root, &["config", "--get", "remote.origin.url"])
         && let Some(name) = repo_name_from_url(&url)
@@ -1472,15 +1477,14 @@ pub fn detect_repo(start: &Path) -> Option<String> {
         root,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     );
-    // `<main checkout>/.git`; any other layout (a submodule, no git to ask)
-    // keeps the name of the folder that holds `.git`.
-    let main = git_dir
-        .as_deref()
-        .map(Path::new)
-        .filter(|d| d.ends_with(".git"))
-        .and_then(Path::parent)
-        .unwrap_or(root);
-    main.file_name().and_then(|s| s.to_str()).map(String::from)
+    // `<main checkout>/.git`, or a bare repository: `widget.git`.
+    let main = match git_dir.as_deref().map(Path::new) {
+        Some(dir) if dir.ends_with(".git") => dir.parent()?,
+        Some(bare) => bare,
+        None => root,
+    };
+    let name = main.file_name()?.to_str()?;
+    Some(name.strip_suffix(".git").unwrap_or(name).to_owned())
 }
 
 /// The one line `git <args>` prints in `dir`; `None` when it fails.
@@ -1503,7 +1507,12 @@ fn git_line(dir: &Path, args: &[&str]) -> Option<String> {
 /// `quorum` from `git@github.com:jsnyder/quorum.git` or an https URL. Only
 /// this part is kept: the rest of a URL can hold a credential.
 fn repo_name_from_url(url: &str) -> Option<String> {
-    let path = url.trim_end_matches('/');
+    let url = url.split(['?', '#']).next()?;
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => url,
+    };
+    let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
     let name = path.rsplit(['/', ':', '\\']).next()?;
     (!name.is_empty() && !name.contains('@')).then(|| name.to_owned())
@@ -1830,6 +1839,36 @@ mod tests {
         let file = worktree.join("src/a.rs");
         assert_eq!(detect_repo(&file).as_deref(), Some("main-checkout"));
 
+        // A worktree of a bare repository, and a file reached by symlink.
+        let bare = dir.path().join("bare-one.git");
+        git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        let from_bare = dir.path().join("other-branch");
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["worktree", "add", "-q", from_bare.to_str().unwrap()])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        // A clone has an `origin`: the checkout it was made from, `.`'s path.
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&bare)
+            .args(["remote", "remove", "origin"])
+            .output();
+        assert_eq!(detect_repo(&from_bare).as_deref(), Some("bare-one"));
+        #[cfg(unix)]
+        {
+            let link = from_bare.join("link");
+            let sub = main.join("sub");
+            std::fs::create_dir_all(&sub).unwrap();
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            assert_eq!(detect_repo(&link).as_deref(), Some("main-checkout"));
+        }
+
         git(&["remote", "add", "origin", "git@example.com:me/widget.git"]);
         assert_eq!(detect_repo(&file).as_deref(), Some("widget"));
         assert_eq!(detect_repo(&main).as_deref(), Some("widget"));
@@ -1847,7 +1886,12 @@ mod tests {
             ("git@example.com:widget.git", Some("widget")),
             ("ssh://git@example.com:22/me/widget", Some("widget")),
             ("/srv/git/widget.git", Some("widget")),
+            (
+                "https://example.com/me/widget.git?token=secret",
+                Some("widget"),
+            ),
             ("https://user:secret@example.com", None),
+            ("https://example.com:8443/", None),
             ("", None),
         ] {
             assert_eq!(repo_name_from_url(url).as_deref(), want, "{url}");

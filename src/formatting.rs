@@ -41,7 +41,8 @@ pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
     let fresh = u.tokens_in.saturating_sub(u.tokens_cache_read);
     // Claude charges 1.25x input for a cache write (5 minutes, the lifetime
     // quorum asks for).
-    let surcharge = if u.model.contains("claude-") {
+    let name = u.model.rsplit('/').next().unwrap_or_default();
+    let surcharge = if name.starts_with("claude-") {
         u.tokens_cache_write.min(fresh) as f64 * input * 0.25
     } else {
         0.0
@@ -300,6 +301,7 @@ mod tests {
         };
         assert_eq!(written("anthropic/claude-sonnet-5.6"), 6_340_000.0);
         assert_eq!(written("gpt-6.1-terra"), 3_120_000.0);
+        assert_eq!(written("claude-proxy/gpt-6.1-terra"), 3_120_000.0);
     }
 
     #[test]
