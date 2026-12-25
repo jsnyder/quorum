@@ -1146,6 +1146,7 @@ mod tests {
             context: Default::default(),
             finding_ids: Vec::new(),
             usage: Vec::new(),
+            outcome: None,
         }
     }
 

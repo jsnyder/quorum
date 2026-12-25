@@ -51,7 +51,7 @@ impl std::error::Error for FutureSchemaVersion {}
 /// nothing could compare an on-disk version against "what this build knows".
 /// `run_migrations` needs exactly that comparison to reject a database written
 /// by a newer binary, so the constant is now real.
-const SCHEMA_VERSION: u32 = 9;
+const SCHEMA_VERSION: u32 = 10;
 
 /// Open (or create) the quorum SQLite database and run any pending
 /// migrations. Returns a shared connection handle ready for use.
@@ -279,6 +279,9 @@ fn run_migrations(conn: &Connection) -> anyhow::Result<()> {
     if version < 9 {
         migrate_v8_to_v9(conn).context("schema migration v8 -> v9 failed")?;
     }
+    if version < 10 {
+        migrate_v9_to_v10(conn).context("schema migration v9 -> v10 failed")?;
+    }
 
     Ok(())
 }
@@ -490,6 +493,18 @@ fn migrate_v8_to_v9(conn: &Connection) -> anyhow::Result<()> {
         "ALTER TABLE reviews ADD COLUMN usage TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(usage));",
     )?;
     tx.pragma_update(None, "user_version", 9)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// v10 (#961): `reviews.outcome`, a JSON object: how the review ran and how it
+/// ended ([`crate::review_log::ReviewOutcome`]). Null for older reviews.
+fn migrate_v9_to_v10(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE reviews ADD COLUMN outcome TEXT CHECK(outcome IS NULL OR json_valid(outcome));",
+    )?;
+    tx.pragma_update(None, "user_version", 10)?;
     tx.commit()?;
     Ok(())
 }

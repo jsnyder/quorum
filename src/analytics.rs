@@ -921,6 +921,7 @@ mod tests {
             context: crate::review_log::ContextTelemetry::default(),
             finding_ids: ids.iter().map(|s| s.to_string()).collect(),
             usage: Vec::new(),
+            outcome: None,
             mode: None,
         }
     }

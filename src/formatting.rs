@@ -31,8 +31,6 @@ pub fn format_pct(ratio: f64) -> String {
 /// Estimated cost in USD of what one model used at one service tier. `None`
 /// when the model or the tier has no known price: a guess would be summed
 /// into a total that looks exact (#961).
-// ponytail: Claude's cache writes cost 1.25x input and are priced as plain
-// input; count `cache_creation_input_tokens` if that share matters.
 pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
     let (input, cached, output) = model_pricing(&u.model)?;
     let tier = match u.tier.as_deref() {
@@ -41,8 +39,18 @@ pub fn estimate_cost(u: &crate::llm_client::ModelUsage) -> Option<f64> {
         Some(_) => return None,
     };
     let fresh = u.tokens_in.saturating_sub(u.tokens_cache_read);
+    // Claude charges 1.25x input for a cache write (5 minutes, the lifetime
+    // quorum asks for).
+    let surcharge = if u.model.contains("claude-") {
+        u.tokens_cache_write.min(fresh) as f64 * input * 0.25
+    } else {
+        0.0
+    };
     Some(
-        (fresh as f64 * input + u.tokens_cache_read as f64 * cached + u.tokens_out as f64 * output)
+        (fresh as f64 * input
+            + surcharge
+            + u.tokens_cache_read as f64 * cached
+            + u.tokens_out as f64 * output)
             * tier
             / 1_000_000.0,
     )
@@ -277,6 +285,21 @@ mod tests {
                 "{tier:?}"
             );
         }
+    }
+
+    /// claude-sonnet-5-6: 0.6M fresh at $2, of which 0.2M written to the
+    /// cache at a quarter more, 0.4M cached at $0.1, 0.5M out at $10.
+    #[test]
+    fn a_claude_cache_write_costs_a_quarter_more() {
+        let written = |model: &str| {
+            let u = crate::llm_client::ModelUsage {
+                tokens_cache_write: 200_000,
+                ..used(model, None)
+            };
+            (estimate_cost(&u).unwrap() * 1e6).round()
+        };
+        assert_eq!(written("anthropic/claude-sonnet-5.6"), 6_340_000.0);
+        assert_eq!(written("gpt-6.1-terra"), 3_120_000.0);
     }
 
     #[test]

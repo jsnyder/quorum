@@ -47,6 +47,24 @@ pub struct ModelUsage {
     /// Subset of `tokens_in` served from the provider's prompt cache.
     #[serde(default)]
     pub tokens_cache_read: u64,
+    /// Subset of `tokens_in` the provider wrote to its prompt cache, for
+    /// which Claude charges more than for plain input.
+    #[serde(default)]
+    pub tokens_cache_write: u64,
+}
+
+/// Input tokens written to the prompt cache, included in the prompt total.
+/// LiteLLM and OpenRouter each have their own name for it.
+fn cache_write_tokens(answer: &serde_json::Value) -> u64 {
+    let details = &answer["usage"]["prompt_tokens_details"];
+    [
+        &details["cache_creation_tokens"],
+        &details["cache_write_tokens"],
+        &answer["usage"]["cache_creation_input_tokens"],
+    ]
+    .into_iter()
+    .find_map(|v| v.as_u64().filter(|n| *n > 0))
+    .unwrap_or(0)
 }
 
 /// Combined response from an LLM API call.
@@ -1179,7 +1197,7 @@ impl OpenAiClient {
 
     /// The effort a request to `model` carries: the one the user chose, else
     /// the model's default.
-    fn effort_for(&self, model: &str) -> &str {
+    pub fn effort_for(&self, model: &str) -> &str {
         self.reasoning_effort
             .as_deref()
             .unwrap_or_else(|| crate::config::default_reasoning_effort(model))
@@ -1501,6 +1519,7 @@ impl OpenAiClient {
                 row.tokens_in += u.prompt_tokens;
                 row.tokens_out += u.completion_tokens;
                 row.tokens_cache_read += u.cached_tokens;
+                row.tokens_cache_write += cache_write_tokens(answer);
             }
             None => row.calls_without_usage += 1,
         }
@@ -3074,6 +3093,33 @@ mod tests {
         assert_eq!(usage.prompt_tokens, 1500);
         assert_eq!(usage.completion_tokens, 200);
         assert_eq!(usage.cached_tokens, 1200);
+    }
+
+    #[test]
+    fn cache_writes_are_read_under_each_providers_name() {
+        for (usage, want) in [
+            (
+                serde_json::json!({"prompt_tokens_details": {"cache_creation_tokens": 7}}),
+                7,
+            ),
+            (
+                serde_json::json!({"prompt_tokens_details": {"cache_write_tokens": 7}}),
+                7,
+            ),
+            // Both spellings of one count are not two counts.
+            (
+                serde_json::json!({
+                    "prompt_tokens_details": {"cache_creation_tokens": 7},
+                    "cache_creation_input_tokens": 7
+                }),
+                7,
+            ),
+            (serde_json::json!({"cache_creation_input_tokens": 7}), 7),
+            (serde_json::json!({"prompt_tokens_details": null}), 0),
+        ] {
+            let answer = serde_json::json!({ "usage": usage });
+            assert_eq!(cache_write_tokens(&answer), want, "{answer}");
+        }
     }
 
     #[test]

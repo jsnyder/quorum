@@ -481,6 +481,8 @@ impl AgentState {
 pub struct AgentOutcome {
     pub findings: anyhow::Result<Vec<Finding>>,
     pub usage: crate::llm_client::TokenUsage,
+    /// What the verify turn ruled. All zero without a candidates turn.
+    pub verdicts: crate::review_log::DeepVerdicts,
 }
 
 /// One model turn, its reported usage added to the loop's running total.
@@ -578,10 +580,23 @@ pub fn agent_loop(
     config: &AgentConfig,
 ) -> AgentOutcome {
     let mut usage = crate::llm_client::TokenUsage::default();
+    let mut verdicts = crate::review_log::DeepVerdicts::default();
     let findings = run_agent_turns(
-        code, file_path, view, reviewer, model, tools, config, &mut usage,
+        code,
+        file_path,
+        view,
+        reviewer,
+        model,
+        tools,
+        config,
+        &mut usage,
+        &mut verdicts,
     );
-    AgentOutcome { findings, usage }
+    AgentOutcome {
+        findings,
+        usage,
+        verdicts,
+    }
 }
 
 /// The loop behind [`agent_loop`]. Every turn's usage is added to `usage`
@@ -596,6 +611,7 @@ fn run_agent_turns(
     tools: &ToolRegistry,
     config: &AgentConfig,
     usage: &mut crate::llm_client::TokenUsage,
+    verdicts: &mut crate::review_log::DeepVerdicts,
 ) -> anyhow::Result<Vec<Finding>> {
     let tool_defs = crate::llm_client::format_tools_for_api(&tools.tool_definitions());
 
@@ -633,6 +649,7 @@ fn run_agent_turns(
                         model,
                         "Your investigation is over.",
                         usage,
+                        verdicts,
                         file_path,
                         tools.root(),
                         &reads,
@@ -699,6 +716,7 @@ fn run_agent_turns(
                             model,
                             "Limit reached.",
                             usage,
+                            verdicts,
                             file_path,
                             tools.root(),
                             &reads,
@@ -724,6 +742,7 @@ fn run_agent_turns(
             model,
             "You've reached the investigation limit.",
             usage,
+            verdicts,
             file_path,
             tools.root(),
             &reads,
@@ -1490,6 +1509,7 @@ fn candidates_then_verify(
     model: &str,
     lead: &str,
     usage: &mut crate::llm_client::TokenUsage,
+    verdicts: &mut crate::review_log::DeepVerdicts,
     file_path: &str,
     tool_root: &std::path::Path,
     reads: &[String],
@@ -1531,10 +1551,15 @@ fn candidates_then_verify(
         "{}",
         candidates_line(file_path, &counts, result.is_err().then_some(stage), reads)
     );
-    if result.is_ok()
-        && let Some(note) = unanswered_note(file_path, &counts)
-    {
-        eprintln!("{note}");
+    if result.is_ok() {
+        if let Some(note) = unanswered_note(file_path, &counts) {
+            eprintln!("{note}");
+        }
+        *verdicts = crate::review_log::DeepVerdicts {
+            confirmed: counts.confirmed,
+            unconfirmed: counts.unconfirmed,
+            unanswered: counts.unanswered,
+        };
     }
     result
 }
