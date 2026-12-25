@@ -245,8 +245,20 @@ pub fn format_review(file_path: &str, findings: &[Finding], style: &Style) -> St
     out
 }
 
-pub fn format_json(findings: &[Finding]) -> anyhow::Result<String> {
-    Ok(serde_json::to_string_pretty(findings)?)
+/// The findings as one flat array (`review --daemon`). An incomplete review
+/// starts with the `_meta` element the grouped output has (#795).
+pub fn format_json(
+    findings: &[Finding],
+    incomplete: &quorum::finding::ReviewIncomplete,
+) -> anyhow::Result<String> {
+    let mut out = Vec::new();
+    if incomplete.reportable() {
+        out.push(serde_json::json!({ "_meta": { "incomplete": incomplete } }));
+    }
+    for f in findings {
+        out.push(serde_json::to_value(f)?);
+    }
+    Ok(serde_json::to_string_pretty(&out)?)
 }
 
 /// One-line severity legend for human review output. The same characters
@@ -903,7 +915,7 @@ mod tests {
     #[test]
     fn format_json_valid() {
         let findings = vec![FindingBuilder::new().title("Bug").build()];
-        let json = format_json(&findings).unwrap();
+        let json = format_json(&findings, &Default::default()).unwrap();
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0]["title"], "Bug");
@@ -912,13 +924,13 @@ mod tests {
     #[test]
     fn format_json_no_ansi_codes() {
         let findings = vec![FindingBuilder::new().build()];
-        let json = format_json(&findings).unwrap();
+        let json = format_json(&findings, &Default::default()).unwrap();
         assert!(!json.contains("\x1b["));
     }
 
     #[test]
     fn format_json_empty() {
-        let json = format_json(&[]).unwrap();
+        let json = format_json(&[], &Default::default()).unwrap();
         assert_eq!(json, "[]");
     }
 

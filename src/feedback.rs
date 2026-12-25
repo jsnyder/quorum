@@ -526,7 +526,7 @@ impl FeedbackStore {
                 kept = stats.kept,
                 skipped = stats.skipped,
                 path = %self.path.display(),
-                "feedback log contained {} unparseable line(s); skipping. Run `quorum feedback verify` to inspect.",
+                "feedback log contained {} unparseable record(s): left out here, and still in the file.",
                 stats.skipped
             );
         }
@@ -607,7 +607,19 @@ impl FeedbackStore {
             }
             match serde_json::from_str(line) {
                 Ok(entry) => entries.push(entry),
-                Err(_) => skipped += 1,
+                // Two appends that raced share a line: `{A}{B}` (#526).
+                // Each JSON value on it counts for itself, so one bad value
+                // costs no good one. Text that is not JSON ends the line.
+                Err(_) => {
+                    for value in
+                        serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>()
+                    {
+                        match value.and_then(serde_json::from_value) {
+                            Ok(entry) => entries.push(entry),
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                }
             }
         }
         let kept = entries.len();
@@ -2399,6 +2411,30 @@ mod tests {
             stats.skipped, 2,
             "two malformed lines must be counted (blank line is not 'skipped')"
         );
+    }
+
+    /// #526: two appends that raced leave `{A}{B}` on one line.
+    #[test]
+    fn records_joined_on_one_line_are_all_loaded() {
+        let (store, _dir) = test_store();
+        let line = |title: &str| {
+            let mut e = sample_entry(Verdict::Tp);
+            e.finding_title = title.into();
+            serde_json::to_string(&e).unwrap()
+        };
+        let (a, b) = (line("a"), line("b"));
+        for (content, want, skipped) in [
+            (format!("{a}{b}\n"), vec!["a", "b"], 0),
+            // The rest of a line that stops being JSON is one loss.
+            (format!("{a}garbage{b}\n"), vec!["a"], 1),
+            // JSON that is no verdict costs only itself.
+            (format!("{a}{{\"x\":1}}{b}\n"), vec!["a", "b"], 1),
+        ] {
+            std::fs::write(&store.path, &content).unwrap();
+            let (entries, stats) = store.load_all_with_stats().unwrap();
+            let titles: Vec<_> = entries.iter().map(|e| e.finding_title.as_str()).collect();
+            assert_eq!((titles, stats.skipped), (want, skipped), "{content}");
+        }
     }
 
     #[test]

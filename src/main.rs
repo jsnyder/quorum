@@ -6344,19 +6344,28 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
     let use_json = opts.json || !std::io::IsTerminal::is_terminal(&std::io::stdout());
     let style = output::Style::detect(opts.no_color);
     let mut all_findings = Vec::new();
-    let mut had_errors = false;
+    // `path: reason` for every file without a review, as on the CLI path
+    // (#795). Any entry makes the run exit 3.
+    let mut failed_files: Vec<String> = Vec::new();
     // Under --diff-file, any file the daemon fails to review stops the run
     // (#786): later files would fail the same way, or cost a review that
-    // is then refused. The files completed before it are still written,
-    // and the run exits 3 (CodeRabbit and quorum on #794).
-    let mut diff_failed = false;
+    // is then refused. So does a daemon that cannot be reached. The files
+    // completed before it are still written, and the run exits 3
+    // (CodeRabbit and quorum on #794).
+    let mut stopped_at = None;
 
-    for file_path in &opts.files {
+    for (index, file_path) in opts.files.iter().enumerate() {
+        let mut failed = |reason: &str| {
+            failed_files.push(redact::for_log(
+                &format!("{}: {reason}", file_path.display()),
+                1024,
+            ));
+        };
         let source = match std::fs::read_to_string(file_path) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("Error: Could not read {}: {}", file_path.display(), e);
-                had_errors = true;
+                failed(&e.to_string());
                 continue;
             }
         };
@@ -6416,9 +6425,9 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                 if diff_text.is_some() { " and diff" } else { "" },
                 request_limit / 1024
             );
-            had_errors = true;
+            failed("over the daemon's request size limit");
             if diff_text.is_some() {
-                diff_failed = true;
+                stopped_at = Some(index);
                 break;
             }
             continue;
@@ -6440,7 +6449,8 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                             "Error: the daemon on port {} did not confirm it reviewed {} against --diff-file; it is likely older than this client and reviewed the whole file. Restart it with `quorum daemon`, or drop --daemon.",
                             opts.daemon_port, shown_path
                         );
-                        diff_failed = true;
+                        failed("the daemon did not confirm the diff");
+                        stopped_at = Some(index);
                         break;
                     }
                     // A daemon that resolves the path differently (another
@@ -6458,7 +6468,8 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                                 "not named"
                             },
                         );
-                        diff_failed = true;
+                        failed("the daemon matched the file to the diff differently");
+                        stopped_at = Some(index);
                         break;
                     }
                     Ok(review) => {
@@ -6496,13 +6507,13 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         all_findings.extend(findings);
                     }
                     Err(e) => {
-                        had_errors = true;
+                        failed(&format!("invalid response from the daemon: {e}"));
                         eprintln!(
                             "Error: Invalid response from daemon for {}: {}",
                             shown_path, e
                         );
                         if diff_text.is_some() {
-                            diff_failed = true;
+                            stopped_at = Some(index);
                             break;
                         }
                     }
@@ -6522,11 +6533,11 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                     shown_path,
                     body_len / 1024
                 );
-                diff_failed = true;
+                failed("the daemon refused the request as too large (413)");
+                stopped_at = Some(index);
                 break;
             }
             Ok(resp) => {
-                had_errors = true;
                 // #758: the daemon's error body carries the reason (for
                 // example an unreadable feedback store). The status alone
                 // left the user with nothing to act on.
@@ -6542,6 +6553,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                     Err(e) => format!("(could not read the response body: {e})"),
                 };
                 let reason = reason.trim();
+                failed(format!("the daemon returned {status} {reason}").trim_end());
                 if reason.is_empty() {
                     eprintln!("Error: Daemon returned {status}");
                 } else {
@@ -6554,23 +6566,35 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                 // Under --diff-file any failed file stops the run with exit
                 // 3, as the diff failures above do.
                 if diff_text.is_some() {
-                    diff_failed = true;
+                    stopped_at = Some(index);
                     break;
                 }
             }
             Err(e) => {
                 eprintln!("Error: Failed to connect to daemon: {}", e);
-                if diff_text.is_some() {
-                    diff_failed = true;
-                    break;
-                }
-                return 3;
+                failed(&format!("the request to the daemon failed: {e}"));
+                stopped_at = Some(index);
+                break;
             }
         }
     }
 
+    if let Some(index) = stopped_at {
+        failed_files.extend(opts.files[index + 1..].iter().map(|p| {
+            redact::for_log(
+                &format!("{}: not reviewed, the run stopped", p.display()),
+                1024,
+            )
+        }));
+    }
+    let any_failed = !failed_files.is_empty();
+
     if use_json {
-        match output::format_json(&all_findings) {
+        let incomplete = quorum::finding::ReviewIncomplete {
+            files_failed: failed_files,
+            ..Default::default()
+        };
+        match output::format_json(&all_findings, &incomplete) {
             Ok(json) => println!("{}", json),
             Err(e) => {
                 eprintln!("Error: {}", e);
@@ -6587,13 +6611,10 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
         eprintln!("{suppressed_count} suppressed by the repository's .quorum rules");
     }
 
-    if diff_failed {
-        return 3;
-    }
     // #795: a file that failed to review makes the run exit 3 even when
     // other files have findings, as on the CLI path (#753). Completed files'
     // findings are still written above.
-    if had_errors {
+    if any_failed {
         3
     } else {
         output::compute_exit_code(&all_findings)
