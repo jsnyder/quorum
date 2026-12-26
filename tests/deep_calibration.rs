@@ -4,6 +4,10 @@
 //! dispute it on both routes, sequential and parallel; with no model the
 //! same finding survives (the control). Before #838 the agent's findings
 //! were grounded but never scored, so P(real) never disputed them.
+//!
+//! #973 narrows that: a finding the verify turn confirmed is scored and
+//! traced, but not disputed. A `--deep` run without a verify turn gives no
+//! verdict, so its findings are disputed like the axes'.
 mod support;
 
 const TITLE: &str = "unwrap() on a fallible parse can panic";
@@ -103,7 +107,10 @@ fn review(
 
 #[test]
 fn real_score_disputes_deep_findings_as_it_does_axes_findings() {
-    let routes: [&[&str]; 2] = [&["--axes", "correctness"], &["--deep"]];
+    let routes: [&[&str]; 2] = [
+        &["--axes", "correctness"],
+        &["--deep", "--deep-single-pass"],
+    ];
     for route in routes {
         for parallel in ["1", "4"] {
             let tmp = tempfile::tempdir().unwrap();
@@ -135,6 +142,31 @@ fn real_score_disputes_deep_findings_as_it_does_axes_findings() {
                     .unwrap_or_else(|| panic!("no real_p: {t}"));
                 assert!(p < 0.01, "{route:?} --parallel {parallel}: real_p {p}");
             }
+        }
+    }
+}
+
+/// #973: the same finding, the same model and the same score, but the verify
+/// turn confirmed it.
+#[test]
+fn a_finding_the_verify_turn_confirmed_is_scored_but_kept() {
+    for parallel in ["1", "4"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = subjects(tmp.path());
+        let home = tempfile::tempdir().unwrap();
+        deploy_real_score(home.path());
+        let (kept, traces) = review(home.path(), &["--deep"], parallel, &files);
+        assert_eq!(
+            kept, 2,
+            "--parallel {parallel}: a confirmed finding was removed"
+        );
+        assert_eq!(traces.len(), 2, "--parallel {parallel}: {traces:?}");
+        for t in &traces {
+            assert!(t["action"].is_null(), "--parallel {parallel}: {t}");
+            let p = t["real_p"]
+                .as_f64()
+                .unwrap_or_else(|| panic!("no real_p: {t}"));
+            assert!(p < 0.01, "--parallel {parallel}: real_p {p}");
         }
     }
 }
