@@ -9,9 +9,9 @@ Rust-native successor to [third-opinion](https://github.com/jsnyder/third-opinio
 quorum reviews code using four complementary sources:
 
 1. **Local AST analysis** (instant, free) -- tree-sitter patterns for 8 languages
-2. **LLM cold read** (12-20s) -- GPT-5.4/Claude/Gemini via any OpenAI-compatible endpoint
+2. **LLM cold read** (12-20s) -- GPT, Claude or Gemini via any OpenAI-compatible endpoint
 3. **Linter coverage hints** -- detect which linters a project has configured and flag the languages in a review that have none
-4. **ast-grep rules** (instant, extensible) -- 20 bundled + user-customizable YAML pattern rules
+4. **ast-grep rules** (instant, extensible) -- 88 bundled + user-customizable YAML pattern rules
 
 Findings are merged, deduplicated, and calibrated using your feedback history. Each review automatically trains the calibrator for better future results.
 
@@ -47,9 +47,6 @@ quorum review src/auth.py
 export QUORUM_API_KEY=sk-...
 export QUORUM_BASE_URL=https://your-llm-endpoint.com/v1
 quorum review src/auth.py
-
-# With o3 calibration (recommended)
-quorum review src/auth.py --calibration-model o3
 
 # Multi-file
 quorum review src/*.py
@@ -157,7 +154,7 @@ Under the hood the index is FTS5 + sqlite-vec with a reranker over BM25 / vector
 
 Configuration lives at `~/.quorum/sources.toml`; set `context.auto_inject = false` to disable injection without removing the indexes.
 
-**Tuning `inject_budget_tokens`** (default `1500`): the planner enforces a 40%-of-budget floor on the smallest chunk it will inject, so a chunk only lands when it contributes at least `0.4 × inject_budget_tokens` tokens. This prevents tiny stubs from displacing more substantial context. If your sources index short helpers (< 600 tokens), lower the budget (try `500`–`800`) until relevant chunks clear the floor. Watch `reviews.jsonl` → `context.injected_chunk_count` to validate.
+**Tuning `inject_budget_tokens`** (default `1500`): chunks that score at least `inject_min_score` are added whole, symbols before prose, until the budget or `inject_max_chunks` is reached. One too large for what is left is skipped and a smaller one can still fit. Watch `reviews.jsonl` → `context.injected_chunk_count` to validate.
 
 ## MCP Server (for Claude Code)
 
@@ -191,26 +188,16 @@ cp skills/quorum-cli/skill.md ~/.claude/skills/quorum-cli/
 
 Re-run after `git pull` to keep it in sync with the repo's source of truth.
 
-## Auto-Calibration
-
-Every LLM review automatically triages its own findings using a second model pass:
+## Reasoning Effort
 
 ```bash
-# Default: gpt-6.1-terra review (reasoning=low) + codex calibration
-quorum review file.py
-
-# With o3 calibration (more nuanced triage, slower)
-quorum review file.py --calibration-model o3
-
-# Disable for speed
-quorum review file.py --no-auto-calibrate
-
-# Control reasoning depth
 quorum review file.py --reasoning-effort high  # deep analysis, slower
 quorum review file.py --reasoning-effort none  # no reasoning: the default for gpt-6.1-terra
 ```
 
-Verdicts (tp/fp/partial/wontfix) accumulate in `~/.quorum/feedback.jsonl`. The calibrator uses them to suppress known FPs and boost known TPs on future reviews.
+## Calibration
+
+Verdicts (tp/fp/partial/wontfix) accumulate in `~/.quorum/feedback.jsonl`. Run `quorum calibrate` to train a score on them; reviews then hide findings that score low, never security ones. Without a trained score, similar past verdicts suppress or boost a finding.
 
 ## Feedback Loop
 
@@ -339,13 +326,7 @@ Matching: case-insensitive substring on title, exact on category, glob on file p
 
 ## Model Recommendations
 
-| Scenario | Review Model | Calibrator | Reasoning | Speed |
-|----------|-------------|-----------|-----------|-------|
-| **Default (recommended)** | gpt-6.1-terra | gpt-5.3-codex | low | ~2s |
-| Fast CI gate | gpt-5.3-codex | none | - | ~1s |
-| Deep audit | gpt-5.2 | o3 | high | ~100s |
-| Max coverage | claude-sonnet-4-6 | o3 | - | ~100s |
-| No gpt-5.4 available | gpt-5.2 | gpt-5.3-codex | low | ~26s |
+The default is gpt-6.1-terra. `--model` or `QUORUM_MODEL` picks another. `eval/` holds the measurements behind the default.
 
 ## Configuration
 
@@ -390,11 +371,11 @@ Code -> Parse (tree-sitter, cached) -> Hydrate (callee sigs, type defs)
   -> Truncate (500 lines max for LLM, annotates findings)
   -> Parallel reviewers:
     |-- Local AST patterns (instant, 8 languages)
-    |-- ast-grep rules (instant, 20 bundled + user rules)
-    |-- LLM cold read (GPT-5.4 + Context7 docs + suggested fixes)
+    |-- ast-grep rules (instant, 88 bundled + user rules)
+    |-- LLM cold read (gpt-6.1-terra by default + Context7 docs + suggested fixes)
   -> Merge/dedup -> Calibrate (feedback, soft-suppress auto-only FPs)
   -> Project suppress (.quorum/suppress.toml)
-  -> Auto-calibrate (o3 triage) -> Output (human/compact/JSON) -> Exit code
+  -> Output (human/compact/JSON) -> Exit code
 ```
 
 ## License

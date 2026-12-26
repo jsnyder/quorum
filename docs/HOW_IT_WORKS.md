@@ -1,10 +1,10 @@
 # How Quorum Works
 
-Quorum reviews code by combining three kinds of analysis: structural pattern matching against the syntax tree, judgment calls from a large language model, and output from conventional linters. It merges these into a single list of findings, then sharpens the list using a store of past human verdicts.
+Quorum reviews code by combining two kinds of analysis: structural pattern matching against the syntax tree and judgment calls from a large language model. It merges these into a single list of findings, then sharpens the list using a store of past human verdicts.
 
 ## The Review Pipeline
 
-A review proceeds in six stages. Each stage refines the signal from the last.
+A review proceeds in five stages. Each stage refines the signal from the last.
 
 ```
                         source file
@@ -12,15 +12,15 @@ A review proceeds in six stages. Each stage refines the signal from the last.
                       1. PARSE (tree-sitter)
                             |
                    +--------+--------+
-                   |        |        |
-              2. AST    3. LLM   4. LINTERS
-              patterns   review   (external)
-                   |        |        |
+                   |                 |
+              2. AST             3. LLM
+              patterns            review
+                   |                 |
                    +--------+--------+
                             |
-                      5. MERGE + DEDUP
+                      4. MERGE + DEDUP
                             |
-                      6. CALIBRATE
+                      5. CALIBRATE
                             |
                        findings out
 ```
@@ -29,7 +29,7 @@ A review proceeds in six stages. Each stage refines the signal from the last.
 
 Tree-sitter parses the source file into a concrete syntax tree. Quorum detects the language from the file extension and selects the appropriate grammar.
 
-Supported grammars: Rust, Python, TypeScript (also used for JavaScript), YAML, Bash, Dockerfile. Files with unrecognized extensions skip AST analysis and go straight to the LLM.
+Supported grammars: Rust, Python, TypeScript (also used for JavaScript), YAML, Bash, Dockerfile, Terraform, Go. Files with unrecognized extensions skip AST analysis and go straight to the LLM.
 
 In daemon mode, parsed trees are cached in a 256-entry LRU keyed by content hash. A changed file invalidates its cache entry automatically.
 
@@ -50,7 +50,11 @@ Two passes run over the syntax tree:
 | Bash | `eval`, `curl\|bash`, missing `set -e`, hardcoded secrets, `chmod 777`, missing shebang |
 | Dockerfile | `FROM :latest`, missing `USER`, missing `HEALTHCHECK`, secrets in `ENV`, `ADD` vs `COPY` |
 
-Every finding carries `source: LocalAst` so downstream stages can distinguish it from LLM or linter output.
+Every finding carries `source: LocalAst` so downstream stages can distinguish it from LLM output.
+
+**ast-grep rules** add to these. The bundled ones are compiled into the binary; add your own `.yml` files to `~/.quorum/rules/<language>/`.
+
+Quorum does not run linters. It says when a language in the review has none configured.
 
 ### 3. LLM Review
 
@@ -80,31 +84,13 @@ If an API key is configured, quorum sends the code to a language model for a col
 
 **Hydration** gives the model what a human reviewer gets from their IDE: the full signatures of functions being called, the definitions of types being used, and a list of callers that would break if this code changes. This is context completion, not priming — the model decides what matters.
 
-**Secret redaction** strips API keys, passwords, and tokens from the code before it leaves the machine. Seven regex patterns run against the source, the hydration context, and any auto-calibration output. Redaction is always on.
+**Secret redaction** strips API keys, passwords, and tokens from the code before it leaves the machine. Seven regex patterns run against the source and the hydration context. Redaction is always on.
 
 **Few-shot feedback injection** queries the feedback store for past findings on similar code. It selects up to three precedents — a mix of true positives and false positives — and injects them into the prompt. True positives teach the model what the team cares about. False positives teach it what not to flag. An explicit instruction prevents the model from anchoring on the examples.
 
 The model returns a JSON array of findings, each with title, description, severity, category, and line range. A parser recovers from markdown fences, control characters, and malformed JSON that reasoning models sometimes emit.
 
-### 4. Linters
-
-Quorum detects and runs external linters by scanning the project for configuration files:
-
-| Linter | Detection | Invocation |
-|--------|-----------|------------|
-| ruff | `ruff.toml` or `[tool.ruff]` in pyproject.toml | `ruff check --output-format=json` |
-| clippy | `Cargo.toml` present | `cargo clippy --message-format=json` |
-| eslint | `.eslintrc.*` or `eslint.config.*` | `eslint --format=json` |
-| yamllint | `.yamllint*` present | `yamllint -f parsable` |
-| shellcheck | `.sh` files in project root | `shellcheck --format=json1` |
-| hadolint | `.hadolint.*` or `Dockerfile` present | `hadolint --format tty` |
-| ast-grep | `rules/<lang>/*.yml` files present | `ast-grep scan --json=compact -r <rule>` |
-
-Each linter's output is normalized into the same `Finding` struct, tagged with `source: Linter("name")`. Linter exit code 1 (findings exist) is normal; exit code 2+ with empty output is an error.
-
-**ast-grep** deserves special mention. It runs user-extensible YAML rules that match structural patterns in the syntax tree. Ten rules ship with quorum. Users add their own by dropping `.yml` files into `~/.quorum/rules/<language>/`. Both the project-local `rules/` directory and the user-global directory are scanned.
-
-### 5. Merge and Deduplicate
+### 4. Merge and Deduplicate
 
 Findings from all sources are flattened into a single list, then deduplicated. For each candidate finding, quorum checks whether a sufficiently similar finding already exists in the merged list. Similarity is computed from title word overlap and line range overlap.
 
@@ -116,13 +102,15 @@ When two findings match:
 
 The merged list is sorted by severity (descending), then by line number.
 
-### 6. Calibrate
+### 5. Calibrate
+
+With a score trained by `quorum calibrate`, that score decides: a finding whose estimated chance of being real is below the threshold is hidden, except security findings. The rest of this section is what happens without one.
 
 The calibrator adjusts findings using a store of past human verdicts. The store lives at `~/.quorum/feedback.jsonl` and grows over time as users record whether findings were true positives, false positives, or not worth fixing.
 
 For each merged finding, the calibrator retrieves the most similar past verdicts. Two retrieval methods are available:
 
-**Semantic retrieval** (preferred) embeds finding titles with BGE small (bge-small-en-v1.5) and searches by cosine similarity. The threshold is 0.75 — high enough to avoid false associations, since BGE embeddings cluster tightly in positive space.
+**Semantic retrieval** (preferred) embeds finding titles with BGE small (bge-small-en-v1.5) and searches by cosine similarity. The threshold is 0.72 — high enough to avoid false associations, since BGE embeddings cluster tightly in positive space.
 
 **Jaccard fallback** computes word overlap between finding titles. The threshold is 0.5. This path activates when the embedding model is unavailable.
 
@@ -186,7 +174,7 @@ Finding {
     description:        "An empty catch block hides failures..."
     severity:           Medium          // Info | Low | Medium | High | Critical
     category:           "reliability"
-    source:             LocalAst        // or Llm("gpt-5.4") or Linter("eslint")
+    source:             LocalAst        // or Llm("gpt-6.1-terra")
     line_start:         14
     line_end:           16
     evidence:           ["catch (e) { }"]
@@ -195,11 +183,11 @@ Finding {
 }
 ```
 
-The `source` tag lets users and downstream tools distinguish between instant local analysis, model judgment, and linter output. The `calibrator_action` and `similar_precedent` fields show how feedback influenced the finding.
+The `source` tag lets users and downstream tools distinguish between instant local analysis and model judgment. The `calibrator_action` and `similar_precedent` fields show how feedback influenced the finding.
 
 ## Output
 
-When stdout is a terminal, quorum renders findings with colored severity badges, file paths, line ranges, and descriptions. When piped, it emits JSON grouped by file:
+When stdout is a terminal, quorum prints findings for people; when piped it prints JSON. If `CLAUDE_CODE`, `GEMINI_CLI`, `CODEX_CI`, `AGENT` or `GITHUB_ACTIONS` is set, it prints one compact line per finding in both cases. `--json` always gives JSON. JSON is grouped by file:
 
 ```json
 [
