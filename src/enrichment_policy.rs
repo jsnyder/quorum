@@ -113,13 +113,13 @@ pub enum UsageLevel {
     Heavy,
 }
 
-pub fn usage_relevance(dep_name: &str, imports: &[String]) -> UsageLevel {
+pub fn usage_relevance(dep_name: &str, language: &str, imports: &[String]) -> UsageLevel {
     let count = imports
         .iter()
         .filter(|imp| {
             crate::context_enrichment::normalize_import_to_dep_names(imp)
                 .iter()
-                .any(|n| n == dep_name)
+                .any(|n| crate::context_enrichment::is_imported_as(dep_name, language, n))
         })
         .count();
     match count {
@@ -153,7 +153,7 @@ impl EnrichmentPolicy {
     /// Tokens of documentation this dep may add to one search's budget; 0
     /// leaves it out of the library hints.
     pub fn token_budget_for(&self, dep_name: &str, language: &str, imports: &[String]) -> usize {
-        let usage = usage_relevance(dep_name, imports);
+        let usage = usage_relevance(dep_name, language, imports);
         if matches!(usage, UsageLevel::None) {
             return 0;
         }
@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn single_import_is_low_usage() {
         let imports = vec!["Deserialize: use serde::Deserialize;".into()];
-        assert_eq!(usage_relevance("serde", &imports), UsageLevel::Low);
+        assert_eq!(usage_relevance("serde", "rust", &imports), UsageLevel::Low);
     }
 
     #[test]
@@ -218,7 +218,10 @@ mod tests {
             "Serialize: use serde::Serialize;".into(),
             "Value: use serde_json::Value;".into(),
         ];
-        assert_eq!(usage_relevance("serde", &imports), UsageLevel::Meaningful);
+        assert_eq!(
+            usage_relevance("serde", "rust", &imports),
+            UsageLevel::Meaningful
+        );
     }
 
     #[test]
@@ -226,13 +229,19 @@ mod tests {
         let imports: Vec<String> = (0..5)
             .map(|i| format!("sym{i}: use tokio::sync::sym{i};"))
             .collect();
-        assert_eq!(usage_relevance("tokio", &imports), UsageLevel::Heavy);
+        assert_eq!(
+            usage_relevance("tokio", "rust", &imports),
+            UsageLevel::Heavy
+        );
     }
 
     #[test]
     fn no_matching_imports_is_none() {
         let imports = vec!["useState: import { useState } from 'react'".into()];
-        assert_eq!(usage_relevance("express", &imports), UsageLevel::None);
+        assert_eq!(
+            usage_relevance("express", "javascript", &imports),
+            UsageLevel::None
+        );
     }
 
     // EnrichmentPolicy integration tests

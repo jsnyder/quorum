@@ -104,7 +104,9 @@ impl Config {
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_else(|| Self::DEFAULT_BASE_URL.into());
 
-        Self::validate_url(&base_url)?;
+        // Only that it is a URL. Which schemes and hosts are allowed is
+        // `llm_client::validate_base_url`'s to say, when a client is built.
+        url::Url::parse(&base_url).map_err(|e| anyhow::anyhow!("Invalid QUORUM_BASE_URL: {e}"))?;
 
         let api_key = Self::get_trimmed(source, "QUORUM_API_KEY");
 
@@ -164,16 +166,6 @@ impl Config {
     pub fn resolve_reasoning_effort(&self, flag: Option<&str>) -> Option<String> {
         flag.or(self.reasoning_effort.as_deref())
             .map(str::to_string)
-    }
-
-    fn validate_url(base_url: &str) -> anyhow::Result<()> {
-        let parsed = url::Url::parse(base_url)
-            .map_err(|e| anyhow::anyhow!("Invalid QUORUM_BASE_URL: {e}"))?;
-        let is_local = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
-        if parsed.scheme() != "https" && !is_local {
-            anyhow::bail!("QUORUM_BASE_URL must use https (http allowed only for localhost)");
-        }
-        Ok(())
     }
 
     fn get_trimmed(source: &dyn ConfigSource, key: &str) -> Option<String> {
@@ -300,20 +292,8 @@ mod tests {
     }
 
     #[test]
-    fn config_rejects_http_url() {
-        let src = source_from(&[("QUORUM_BASE_URL", "http://insecure.example.com")]);
-        assert!(Config::load(&src).is_err());
-    }
-
-    #[test]
     fn config_accepts_https_url() {
         let src = source_from(&[("QUORUM_BASE_URL", "https://secure.example.com")]);
-        assert!(Config::load(&src).is_ok());
-    }
-
-    #[test]
-    fn config_accepts_localhost_http_for_development() {
-        let src = source_from(&[("QUORUM_BASE_URL", "http://localhost:8080")]);
         assert!(Config::load(&src).is_ok());
     }
 
@@ -401,11 +381,5 @@ mod tests {
         assert!(unset.resolve_bypass_proxy_cache(true));
         let env = Config::load(&source_from(&[("QUORUM_BYPASS_PROXY_CACHE", "1")])).unwrap();
         assert!(env.resolve_bypass_proxy_cache(false));
-    }
-
-    #[test]
-    fn config_accepts_127_http_for_development() {
-        let src = source_from(&[("QUORUM_BASE_URL", "http://127.0.0.1:4000")]);
-        assert!(Config::load(&src).is_ok());
     }
 }
