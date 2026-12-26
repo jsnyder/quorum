@@ -21,10 +21,8 @@ pub type StorageHandle = Arc<Mutex<Connection>>;
 
 /// The on-disk schema is newer than this build understands.
 ///
-/// A distinct type rather than a plain `anyhow!` so `initialize`'s corruption
-/// recovery can tell a version mismatch from a damaged file. Recovering from
-/// this would rename the user's database aside and create an empty one --
-/// data loss on a database that is perfectly intact.
+/// A distinct type rather than a plain `anyhow!`, so a caller can tell a
+/// version mismatch from a damaged file: this database is intact.
 #[derive(Debug)]
 pub struct FutureSchemaVersion {
     pub found: u32,
@@ -112,8 +110,7 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
     let db_path = quorum_home.join("quorum.db");
 
     // Two processes opening an old database at once both read its version
-    // and both migrate; the second fails (a duplicate column), and the
-    // recovery below would then move a healthy database aside (#868 review).
+    // and both migrate; the second fails (a duplicate column) (#868 review).
     // Opening and migrating hold this lock, so the second opener reads the
     // migrated version. Released when `_migration_lock` drops.
     let _migration_lock = {
@@ -131,7 +128,7 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
     // put in its place while the run carried on.
     let conn = open_and_migrate(&db_path).map_err(|e| {
         if is_corruption(&e) {
-            e.context(DAMAGED)
+            e.context(damaged(quorum_home))
         } else {
             e
         }
@@ -187,10 +184,19 @@ fn archive_path(quorum_home: &Path, file_name: &str) -> std::path::PathBuf {
     quorum_home.join(format!("{file_name}.migrated.{nanos}"))
 }
 
-const DAMAGED: &str = "the database is damaged, and quorum has not changed it. \
-     To recover its history, run `sqlite3 quorum.db .recover` and load the output into a new file; \
-     to start with an empty history, move quorum.db, quorum.db-wal and quorum.db-shm somewhere else \
-     (recorded feedback is in feedback.jsonl and is not affected)";
+/// What a damaged database is and the ways out. `.recover` is for a copy: run
+/// on the original it folds the WAL in and rewrites it.
+fn damaged(quorum_home: &Path) -> String {
+    format!(
+        "the database in {} is damaged, and quorum left it as it is. \
+         First copy quorum.db, quorum.db-wal and quorum.db-shm (those that exist) to another \
+         folder, then remove the originals: the next run starts with an empty history. To get the \
+         old history back, run `sqlite3 quorum.db .recover | sqlite3 recovered.db` in that \
+         folder and put recovered.db in place as quorum.db. Recorded feedback is in \
+         feedback.jsonl and is not affected",
+        quorum_home.display()
+    )
+}
 
 const INTEGRITY_FAILED: &str = "database integrity check failed";
 
@@ -216,9 +222,6 @@ fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     conn.set_db_config(no_checkpoint, true)
         .context("failed to configure the database")?;
 
-    // WAL mode for concurrent readers + single writer.
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .context("failed to set WAL journal mode")?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .context("failed to enable foreign keys")?;
 
@@ -227,6 +230,11 @@ fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     if ok != "ok" {
         anyhow::bail!("{INTEGRITY_FAILED}: {ok}");
     }
+
+    // WAL mode for concurrent readers + single writer. After the check:
+    // switching modes writes to the file.
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .context("failed to set WAL journal mode")?;
 
     run_migrations(&conn)?;
     conn.set_db_config(no_checkpoint, false)
@@ -1395,7 +1403,7 @@ mod tests {
         );
 
         // The assertion that actually matters. The first version of this guard
-        // bailed inside `run_migrations`, which `initialize` wraps in
+        // bailed inside `run_migrations`, which `initialize` then wrapped in
         // corruption recovery -- so it returned an error AND renamed the
         // database aside and created an empty one. Erroring is not enough; the
         // user's intact database has to still be there.
@@ -1498,8 +1506,8 @@ mod tests {
 
     /// #868 review: two processes opening a v7 database at once both read
     /// version 7 and both ran the v8 `ALTER`; the second failed on the
-    /// duplicate column, and a failed migration is treated as corruption
-    /// (the database is moved to `quorum.db.corrupt`). Opening and migrating
+    /// duplicate column, and a failed migration was then treated as corruption
+    /// (the database was moved to `quorum.db.corrupt`). Opening and migrating
     /// waits for `quorum.db.lock`, so the second opener sees version 8.
     #[test]
     fn initialize_waits_for_another_process_holding_the_migration_lock() {
@@ -1631,6 +1639,27 @@ mod tests {
         assert!(format!("{err:#}").contains("damaged"), "{err:#}");
         assert_eq!(std::fs::read(&db).unwrap(), bytes);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
+    }
+
+    /// #992: `sqlite3 .recover` writes a database that is not in WAL mode, and
+    /// switching a damaged one over would rewrite it.
+    #[test]
+    fn a_damaged_database_outside_wal_mode_is_left_as_it_was() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("quorum.db");
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("CREATE TABLE t (x); INSERT INTO t VALUES (1);")
+            .unwrap();
+        let mut bytes = std::fs::read(&db).unwrap();
+        for b in bytes.iter_mut().skip(4096) {
+            *b = 0xff;
+        }
+        std::fs::write(&db, &bytes).unwrap();
+
+        let err = initialize(dir.path()).expect_err("a damaged database must not open");
+        assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
     }
 
     #[test]

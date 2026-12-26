@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **A damaged `quorum.db` stops the run (#992).** It was moved to `quorum.db.corrupt`, over any earlier copy, its `-wal` file was deleted, and the run went on with an empty history. Now quorum exits 3, leaves the database and its `-wal` as they are, and says how to recover the history or start fresh.
+- **A damaged `quorum.db` stops the run (#992).** It was moved to `quorum.db.corrupt`, over any earlier copy, its `-wal` file was deleted, and the run went on with an empty history. Now quorum exits 3, leaves the database and its `-wal` as they are, and says how to start fresh or recover the history from a copy.
 - **`review` and `stats` stop when they cannot open `quorum.db` (#980).** They went on with an empty database in memory: the review's record was lost, and `stats` reported no reviews. Both now exit 3 and name the file. The same goes for a `feedback.jsonl` that cannot be read: `stats` reported no feedback, and `review` tried every file first.
 - **`review --daemon` names the files it could not review in its JSON (#795).** They were only on stderr, so a partial result looked complete. An incomplete run now starts with the `_meta` element the normal review has, with `incomplete.files_failed`; a complete one is unchanged. A daemon that stops answering no longer discards the reviews already done.
 - **Feedback records that ended up on one line are all loaded (#526).** Two verdicts written at the same moment could share a line, and both were ignored.

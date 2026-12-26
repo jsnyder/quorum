@@ -99,7 +99,13 @@ fn a_damaged_database_stops_the_run_and_is_left_alone() {
         let out = run();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
-        for part in ["quorum.db", "is damaged", "start with an empty history"] {
+        let at = state.to_str().unwrap();
+        for part in [
+            at,
+            "is damaged",
+            "First copy",
+            "starts with an empty history",
+        ] {
             assert!(stderr.contains(part), "{args:?}: no {part:?} in: {stderr}");
         }
         assert_eq!(std::fs::read(&db).unwrap(), garbage, "{args:?}");
