@@ -238,3 +238,13 @@ def test_a_calibrator_model_with_the_calibrator_off_stops_the_run(monkeypatch, t
     with pytest.raises(SystemExit) as e:
         run_cases.main()
     assert "QUORUM_DISABLE_CALIBRATOR" in str(e.value)
+
+
+def test_a_malformed_trace_makes_one_errored_case_not_a_lost_run(monkeypatch, tmp_path):
+    # First a record without its title, then a line cut short.
+    fake_review(monkeypatch, tmp_path, traces=[{"no": "title", "action": "disputed"}])
+    r = run_cases.review(CASE, "m", "quorum", calibrator_model=b"")
+    assert "calibrator traces" in r["error"]
+    monkeypatch.setattr(run_cases.json, "dumps", lambda t: '{"cut": ')
+    assert "calibrator traces" in run_cases.review(CASE, "m", "quorum", calibrator_model=b"")["error"]
+    assert "errored o/r#1@abc" in run_cases.summary("m", [r])
