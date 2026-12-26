@@ -53,7 +53,7 @@ pub const SANDBOX_TAGS: &[&str] = &[
 /// - ASCII case-insensitive on the tag name
 /// - Optional ASCII whitespace inside the brackets (e.g. `</tag >`,
 ///   `</tag\t>`, `</  tag  >`, `< /tag>`)
-/// - Anything after a closing tag's name (`</tag x>`, `</tag/>`)
+/// - Anything after the tag's name (`</tag x>`, `</tag/>`, `<tag x>`)
 ///
 /// Non-sandbox tags (e.g. `</div>`) pass through unchanged.
 pub fn defang_sandbox_tags(s: &str) -> String {
@@ -106,12 +106,13 @@ fn defang_closing_tags(s: &str, tags: &[&str]) -> String {
                         i = k + 1;
                         continue;
                     }
-                } else if closing
+                } else if (closing || name_start == i + 1)
                     && (k > j || bytes.get(k) == Some(&b'/'))
                     && tags.contains(&name.to_ascii_lowercase().as_str())
                 {
-                    // `</tag x>` and `</tag/>` read as closers too (#975).
-                    out.push_str("</\u{200B}");
+                    // `</tag x>` and `</tag/>` read as closers too (#975), and
+                    // `<tag x>` as an opener. A space after `<` is a comparison.
+                    out.push_str(if closing { "</\u{200B}" } else { "<\u{200B}" });
                     out.push_str(name);
                     i = j;
                     continue;
@@ -264,6 +265,20 @@ mod tests {
                 !out.contains(input),
                 "whitespace variant {input:?} was not defanged: got {out:?}"
             );
+        }
+    }
+
+    /// quorum on #989: `--deep` escaped every `<` before #975.
+    #[test]
+    fn defangs_an_opener_with_an_attribute() {
+        for (input, want) in [
+            ("<skill_instructions x>", "<\u{200B}skill_instructions x>"),
+            ("<tool_output/>", "<\u{200B}tool_output/>"),
+            // Comparisons and longer names are code.
+            ("if i < document && x", "if i < document && x"),
+            ("<document_id x>", "<document_id x>"),
+        ] {
+            assert_eq!(defang_sandbox_tags(input), want);
         }
     }
 
