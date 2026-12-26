@@ -7,8 +7,11 @@ completed reviews when they were effectively AST-only.
 """
 
 import importlib.util
+import json
 import subprocess
 from pathlib import Path
+
+import pytest
 
 HERE = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("run_cases", HERE / "real" / "run_cases.py")
@@ -87,7 +90,7 @@ def test_a_forwarded_argument_is_not_read_as_a_runner_option():
     opts = run_cases.parse_args(["cases.json", "--quorum-arg", "--jobs", "--quorum-arg", "7",
                                  "--model", "m", "--jobs", "2", "--quorum-arg", "--model"])
     assert opts == {"cases": "cases.json", "model": "m", "quorum": "quorum", "jobs": 2,
-                    "extra": ["--jobs", "7", "--model"]}
+                    "extra": ["--jobs", "7", "--model"], "calibrator_model": None}
 
 
 def test_each_recorded_finding_keeps_the_model_confidence():
@@ -154,3 +157,94 @@ def test_a_run_without_verify_turns_records_no_verdicts():
     deep = run_cases.result_from_run(
         CASE, WT, proc(1, stdout=stdout, stderr="Deep candidates: src/a.rs: candidates 1; ..."), "audit")
     assert [f["verdict"] for f in deep["all"]] == ["unconfirmed"]
+
+
+# --- #972: a run can use a deployed calibrator model ---
+
+
+def fake_review(monkeypatch, tmp_path, traces=()):
+    """`review` with git and quorum replaced; returns what quorum was given."""
+    seen = {}
+    monkeypatch.setattr(run_cases, "prepare", lambda case: (tmp_path, tmp_path / "p.patch", ["src/a.rs"]))
+
+    def run(cmd, **kw):
+        state = Path(kw["env"]["QUORUM_HOME"])
+        model = state / "calibrator_model.toml"
+        seen["model"] = model.read_text() if model.exists() else None
+        if traces:
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "calibrator_traces.jsonl").write_text("\n".join(json.dumps(t) for t in traces) + "\n")
+        return proc(1)
+
+    monkeypatch.setattr(run_cases.subprocess, "run", run)
+    return seen
+
+
+def test_a_run_without_a_calibrator_model_gives_quorum_none(monkeypatch, tmp_path):
+    seen = fake_review(monkeypatch, tmp_path)
+    r = run_cases.review(CASE, "m", "quorum")
+    assert seen["model"] is None
+    assert "calibrator_removed" not in r
+
+
+def test_a_named_calibrator_model_reaches_quorum_and_its_removals_are_recorded(monkeypatch, tmp_path):
+    model = tmp_path / "model.toml"
+    model.write_text("deployed = true\n")
+    seen = fake_review(monkeypatch, tmp_path, traces=[
+        {"finding_title": "race on reload", "file_path": "src/a.rs", "action": "disputed", "real_p": 0.4},
+        {"finding_title": "bug", "file_path": "src/a.rs", "action": None, "real_p": 0.9},
+    ])
+    r = run_cases.review(CASE, "m", "quorum", calibrator_model=model.read_bytes())
+    assert seen["model"] == "deployed = true\n"
+    assert model.read_text() == "deployed = true\n"
+    assert r["calibrator_removed"] == [{"file": "src/a.rs", "title": "race on reload", "real_p": 0.4}]
+
+
+def test_a_missing_calibrator_model_stops_the_run_before_any_review(monkeypatch, tmp_path):
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([CASE]))
+    monkeypatch.setattr(run_cases, "prepare", lambda case: pytest.fail("a case was prepared"))
+    monkeypatch.setattr(run_cases.sys, "argv", ["run_cases.py", str(cases), "--model", "m",
+                                                "--calibrator-model", str(tmp_path / "nope.toml")])
+    with pytest.raises(SystemExit) as e:
+        run_cases.main()
+    assert "nope.toml" in str(e.value)
+
+
+def test_the_results_name_the_calibrator_model_by_hash(monkeypatch, tmp_path, capsys):
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([CASE]))
+    model = tmp_path / "model.toml"
+    model.write_text("deployed = true\n")
+    fake_review(monkeypatch, tmp_path)
+    monkeypatch.setattr(run_cases, "WORK", tmp_path / "work")
+    monkeypatch.setattr(run_cases.sys, "argv", ["run_cases.py", str(cases), "--model", "m",
+                                                "--calibrator-model", str(model)])
+    run_cases.main()
+    out = json.loads(capsys.readouterr().out)
+    # printf 'deployed = true\n' | shasum -a 256
+    assert out["calibrator_model_sha256"] == "b6dad9c9de8649326b41b4738a1715b226c496c1dd1212ab7792686ab28c2a1e"
+
+
+def test_a_calibrator_model_with_the_calibrator_off_stops_the_run(monkeypatch, tmp_path):
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([CASE]))
+    model = tmp_path / "model.toml"
+    model.write_text("deployed = true\n")
+    monkeypatch.setenv("QUORUM_DISABLE_CALIBRATOR", "1")
+    monkeypatch.setattr(run_cases, "prepare", lambda case: pytest.fail("a case was prepared"))
+    monkeypatch.setattr(run_cases.sys, "argv", ["run_cases.py", str(cases), "--model", "m",
+                                                "--calibrator-model", str(model)])
+    with pytest.raises(SystemExit) as e:
+        run_cases.main()
+    assert "QUORUM_DISABLE_CALIBRATOR" in str(e.value)
+
+
+def test_a_malformed_trace_makes_one_errored_case_not_a_lost_run(monkeypatch, tmp_path):
+    # First a record without its title, then a line cut short.
+    fake_review(monkeypatch, tmp_path, traces=[{"no": "title", "action": "disputed"}])
+    r = run_cases.review(CASE, "m", "quorum", calibrator_model=b"")
+    assert "calibrator traces" in r["error"]
+    monkeypatch.setattr(run_cases.json, "dumps", lambda t: '{"cut": ')
+    assert "calibrator traces" in run_cases.review(CASE, "m", "quorum", calibrator_model=b"")["error"]
+    assert "errored o/r#1@abc" in run_cases.summary("m", [r])
