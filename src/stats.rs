@@ -326,10 +326,8 @@ pub fn compute_report(
     telemetry_store: &TelemetryStore,
     review_log: &ReviewLog,
 ) -> anyhow::Result<StatsReport> {
-    let feedback = feedback_store.load_all().unwrap_or_else(|e| {
-        tracing::warn!("Failed to load feedback data: {e}");
-        Vec::new()
-    });
+    // #980: an unreadable store is an error, not a report of zeros.
+    let feedback = feedback_store.load_all()?;
     let feedback_count = feedback.len();
     let tier_summary = analytics::compute_tier_stats(&feedback);
 
@@ -352,10 +350,7 @@ pub fn compute_report(
 
     // Telemetry: last 7 days
     let since_7d = chrono::Utc::now() - chrono::Duration::days(7);
-    let recent = telemetry_store.load_since(since_7d).unwrap_or_else(|e| {
-        tracing::warn!("Failed to load telemetry data: {e}");
-        Vec::new()
-    });
+    let recent = telemetry_store.load_since(since_7d)?;
     let reviews_7d = recent.len();
     let tokens_in_7d: u64 = recent.iter().map(|e| e.tokens_in).sum();
     let tokens_out_7d: u64 = recent.iter().map(|e| e.tokens_out).sum();

@@ -371,13 +371,9 @@ async fn main() -> anyhow::Result<()> {
             // hermetic tests and alternate installs). Falls back to
             // `$HOME/.quorum`, then to `./.quorum` as a last resort.
             let quorum_home = quorum_dir();
-            let storage_handle = quorum::storage::initialize(&quorum_home).unwrap_or_else(|e| {
-                eprintln!(
-                    "warning: failed to initialize storage: {}. Using in-memory database.",
-                    e
-                );
-                quorum::storage::in_memory_handle()
-            });
+            let Some(storage_handle) = storage_or_report(&quorum_home) else {
+                std::process::exit(3);
+            };
 
             // --join-health diagnostic: short-circuit normal dashboard, just
             // report reviews↔feedback finding_id linkage rate. Used to assess
@@ -3693,6 +3689,24 @@ mod skill_integration_tests {
     }
 }
 
+/// #980: open `quorum.db`, or print why it cannot be opened and give `None`,
+/// after which the caller exits 3. An in-memory stand-in lost the review's
+/// record and the finding ids later feedback links to, and `stats` reported
+/// zero reviews from it.
+fn storage_or_report(qhome: &std::path::Path) -> Option<quorum::storage::StorageHandle> {
+    match quorum::storage::initialize(qhome) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!(
+                "Error: cannot open {}: {e:#}\n\
+                 Fix the cause above, or point QUORUM_HOME at a directory quorum can write to.",
+                qhome.join("quorum.db").display()
+            );
+            None
+        }
+    }
+}
+
 /// #757: pass a calibrator state file result through, or print the error
 /// with its way out (worded in the lib, the same for every caller) and give
 /// `None`, after which the caller exits 3.
@@ -3984,13 +3998,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // stats/feedback. Without this, `review` could ingest from one inbox
     // and calibrate against a different feedback log (#95 review feedback).
     let qhome = quorum_dir();
-    let storage_handle = quorum::storage::initialize(&qhome).unwrap_or_else(|e| {
-        eprintln!(
-            "warning: failed to initialize storage: {}. Using in-memory database.",
-            e
-        );
-        quorum::storage::in_memory_handle()
-    });
+    let Some(storage_handle) = storage_or_report(&qhome) else {
+        return 3;
+    };
     let feedback_path = qhome.join("feedback.jsonl");
     // The related diff (#928): QUORUM_RELATED_DIFF=1, every mode. Read once
     // per run; a value other than 0 or 1 is exit 3.
@@ -4022,7 +4032,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     };
 
     let feedback_store = feedback::FeedbackStore::new(feedback_path.clone());
-    let feedback_entries = feedback_store.load_all().unwrap_or_default();
+    let feedback_entries = match feedback_store.load_all() {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!(
+                "Error: cannot read recorded feedback: {e:#}\n\
+                 Nothing was reviewed. Make {} readable, or move it aside to review without it.",
+                feedback_path.display()
+            );
+            return 3;
+        }
+    };
     if !feedback_entries.is_empty() {
         tracing::debug!(entries = feedback_entries.len(), "loaded feedback entries");
     }

@@ -2,11 +2,9 @@
 //! `ReviewLog::load_all` errors via `unwrap_or_default()`, silently producing
 //! empty stats when the reviews log was unreadable.
 //!
-//! With the SQLite migration (#326), the stats path gracefully falls back to
-//! an in-memory database when disk storage initialization fails. A directory
-//! at the old `reviews.jsonl` path is now simply ignored by the migration
-//! (not a regular file). These tests verify that stats commands still succeed
-//! cleanly under degraded storage conditions.
+//! Since the SQLite migration (#326) a directory at the old `reviews.jsonl`
+//! path is ignored by the migration (not a regular file), so stats commands
+//! succeed. A database that cannot open is an error: `unusable_state.rs`.
 //!
 //! The "missing file -> Ok(empty)" semantic is preserved: `stats` with no
 //! prior data exits 0.
