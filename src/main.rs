@@ -9154,12 +9154,9 @@ mod join_health_tests {
     #[test]
     fn join_health_surfaces_review_log_read_error_instead_of_silent_zeros() {
         // Regression: ensure format_join_health surfaces storage errors
-        // rather than silently reporting "0 reviews". Write corrupt data
-        // to quorum.db and block recovery by placing a directory at the
-        // backup path so rename fails and the corrupt file persists.
+        // rather than silently reporting "0 reviews".
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("quorum.db"), b"not a database").unwrap();
-        std::fs::create_dir(dir.path().join("quorum.db.corrupt")).unwrap();
 
         let read = format_join_health(dir.path());
         assert!(read.is_err(), "must surface read failure; got: {read:?}");
