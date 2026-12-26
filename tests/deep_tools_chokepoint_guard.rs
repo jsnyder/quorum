@@ -74,7 +74,8 @@ fn the_deep_tools_are_built_only_by_deep_tools() {
     assert_eq!(
         (
             main.matches("= deep_tools(").count(),
-            main.matches("= match deep_review(").count(),
+            // The definition is not a call.
+            main.matches("deep_review(").count() - main.matches("fn deep_review(").count(),
             main.matches("agent::agent_loop").count(),
         ),
         (1, 2, 1),

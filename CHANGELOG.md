@@ -6,6 +6,11 @@
 
 - **Each review's record says how it ran and how it ended (#961).** `quorum.db` now holds the strategy, the reasoning effort, the number of files that failed, the findings suppressed, what `--deep`'s verify turns ruled, and the exit code. The database moves to version 10, which older quorum builds refuse to open: update every copy that shares a state directory together.
 
+### Changed
+
+- **`--deep` also runs the local AST checks and ast-grep rules (#974).** It ran only the agent, so a file reviewed with `--deep` silently lost the rule findings a default review shows. A rule and the agent naming the same defect are one finding, and `--judge` and `--judge-model` now work with `--deep`. If the agent fails, the file is still reported as failed, with its rule findings kept. Expect more findings from `--deep` on files that rules match.
+- **`--parallel` also bounds the judge's model calls (#974).** Every file of a run could ask the judge at once.
+
 ### Fixed
 
 - **`--deep` shows the model code as it is written, with line numbers (#975).** The code and every tool result were HTML-escaped (`Vec&lt;T&gt;`), so text copied into `grep` matched nothing. Without `--diff-file` the code had no line numbers.

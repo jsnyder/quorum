@@ -192,6 +192,8 @@ pub struct FileReviewResult {
     pub failed_model_calls: Vec<String>,
     /// What `--deep`'s verify turn ruled on this file; zero elsewhere.
     pub deep_verdicts: crate::review_log::DeepVerdicts,
+    /// Whether the `--deep` agent reviewed this file (#974).
+    pub deep: bool,
 }
 
 /// #809: a single-prompt or ensemble model call failed or its answer did
@@ -1032,6 +1034,8 @@ pub async fn review_file(
                 ViewScope::WholeFile,
             )?;
             for source_findings in all_sources.iter_mut().skip(1) {
+                // The judge calls one at a time, so one permit bounds them (#974).
+                let _permit = acquire_llm_permit(&pipeline_config.semaphore).await;
                 let result = crate::judge::judge_findings(
                     source_findings,
                     source,
@@ -1285,6 +1289,7 @@ pub async fn review_file(
         judge_metrics,
         failed_model_calls: failed_calls.iter().map(|c| c.label.clone()).collect(),
         deep_verdicts: Default::default(),
+        deep: false,
     };
     if failed_calls.is_empty() {
         Ok(result)

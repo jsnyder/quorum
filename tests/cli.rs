@@ -918,7 +918,7 @@ fn deep_review_hides_findings_outside_the_diff() {
     let lib = proj.path().join("src").join("lib.rs");
     std::fs::write(
         &lib,
-        "pub fn untouched(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n\npub fn changed(v: Option<u32>) -> u32 {\n    v.unwrap_or(0)\n}\n",
+        "pub fn untouched(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n\npub fn changed(v: Option<u32>) -> u32 {\n    v.unwrap_or(0)\n}\n",
     )
     .unwrap();
     let diff = proj.path().join("change.patch");
@@ -1029,7 +1029,7 @@ fn deep_review_json_output_carries_its_findings() {
     let lib = proj.path().join("lib.rs");
     std::fs::write(
         &lib,
-        "pub fn parse(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+        "pub fn parse(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n",
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
