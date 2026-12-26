@@ -88,8 +88,8 @@ def review(case, model, quorum, extra=(), calibrator_model=None):
     if calibrator_model is not None:
         try:
             result["calibrator_removed"] = calibrator_removed(state)
-        except (ValueError, KeyError) as e:
-            # One case's bad line must not lose the results of a paid run.
+        except Exception as e:
+            # Whatever is wrong with it: one case's trace must not lose the results of a paid run.
             result["error"] = f"unreadable calibrator traces: {e!r}"
     return result
 

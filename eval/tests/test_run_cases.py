@@ -217,6 +217,7 @@ def test_the_results_name_the_calibrator_model_by_hash(monkeypatch, tmp_path, ca
     model = tmp_path / "model.toml"
     model.write_text("deployed = true\n")
     fake_review(monkeypatch, tmp_path)
+    monkeypatch.delenv("QUORUM_DISABLE_CALIBRATOR", raising=False)
     monkeypatch.setattr(run_cases, "WORK", tmp_path / "work")
     monkeypatch.setattr(run_cases.sys, "argv", ["run_cases.py", str(cases), "--model", "m",
                                                 "--calibrator-model", str(model)])
@@ -245,6 +246,7 @@ def test_a_malformed_trace_makes_one_errored_case_not_a_lost_run(monkeypatch, tm
     fake_review(monkeypatch, tmp_path, traces=[{"no": "title", "action": "disputed"}])
     r = run_cases.review(CASE, "m", "quorum", calibrator_model=b"")
     assert "calibrator traces" in r["error"]
-    monkeypatch.setattr(run_cases.json, "dumps", lambda t: '{"cut": ')
-    assert "calibrator traces" in run_cases.review(CASE, "m", "quorum", calibrator_model=b"")["error"]
+    for line in ('{"cut": ', "null"):
+        monkeypatch.setattr(run_cases.json, "dumps", lambda t: line)
+        assert "calibrator traces" in run_cases.review(CASE, "m", "quorum", calibrator_model=b"")["error"]
     assert "errored o/r#1@abc" in run_cases.summary("m", [r])
