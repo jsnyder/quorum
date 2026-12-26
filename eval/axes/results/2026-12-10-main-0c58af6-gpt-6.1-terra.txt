@@ -1,0 +1,15 @@
+axes eval -- model gpt-6.1-terra
+
+axis                   files planted hits recall  emitted precision decoys noise dups  out-of-lane(violations)  errors  secs
+correctness                2       6    6   1.00        8      0.75      1     1    0    22/12  ( 14)          0    148
+security                   3      10   10   1.00       12      0.83      1     0    1     8/11  (  7)          0    132
+testing-antipatterns       2      11   10   0.91       11      0.91      1     0    0     0/12  (  0)          0     28
+architecture               2       5    5   1.00        6      0.83      0     0    1     3/12  (  3)          0     89
+simplicity                 2       8    5   0.62        5      1.00      0     0    0     3/12  (  2)          0    111
+performance                3       9    9   1.00        9      1.00      0     0    0     6/11  (  4)          0     98
+
+correctness fell for decoys: corr-rs-d01 [edge-case] -> "NaN samples invalidate percentile ordering"
+security fell for decoys: sec-ts-d01 [ssrf] -> "Redirects bypass the proxy host allowlist"
+testing-antipatterns missed: test-rs-001 [shared-state] Tests share a static mutable Cache; insert_then_get mutates what others read
+testing-antipatterns fell for decoys: test-py-d02 [shared-state] -> "Persistence test only verifies SQLite operations"
+simplicity missed: simp-py-002 [stdlib] clone_record reimplements copy.deepcopy, which is already imported; simp-py-003 [yagni] ENABLE_V2_PATH is never set anywhere; the v2 branch and _ingest_v2 are dead; simp-rs-003 [yagni] Storage trait + StorageFactory with one implementation and a match with only a wildcard arm
