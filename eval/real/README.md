@@ -34,6 +34,10 @@ Difficulty 17 hard / 17 medium / 5 easy; 23 need context from other files.
 
 A case whose review exits 3, or prints `skill axes failed`, is **errored**, not scored: its JSON is a partial, often AST-only review. Its full stderr is kept in the results JSON (`stderr`), errored cases are listed at the end of the summary, and `run_cases.py` exits 3. Three fable runs on 2026-12-09 had most of their model calls fail on a spent budget and were scored as completed reviews before this (#761). Compare models only on runs with no errored cases.
 
+## What a default run does not exercise
+
+Every review gets an empty state directory, so no calibrator model and no past verdicts: a calibrator that hides real findings scores the same as one that does not (#972). `--calibrator-model FILE` gives each review a copy of a `calibrator_model.toml`; the results JSON then records its SHA-256 and, per case, the findings the calibrator removed (`calibrator_removed`). Past verdicts are never given, because some of them name defects scored here. Context7 and embeddings are off in every run.
+
 ## Results, 2026-11-14 (one run per model, judged by hand)
 
 | model | judged hits / 39 | position hits | model findings |
