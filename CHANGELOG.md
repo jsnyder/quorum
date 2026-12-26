@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **`QUORUM_ALLOW_PRIVATE_BASE_URL=1` allows an `http://` address on your network (#977).** An older check refused every `http://` address but localhost before the setting was read. Plain `http://` to a public host is still refused, except with `QUORUM_UNSAFE_BASE_URL=1`: that turns every check off, as documented, and the older check had ignored it. Without an API key no request is made, so the address is only checked for being a URL.
 - **The score trained by `quorum calibrate` no longer removes a finding `--deep` confirmed (#973).** It knows a finding only by its kind (such as category, file type and model), so it could remove every finding of a kind, including ones the verify turn had checked against the code. Confirmed findings are still scored and traced. Unconfirmed ones, and findings from other reviews, are treated as before.
 - **`review --daemon` names the files it could not review in its JSON (#795).** They were only on stderr, so a partial result looked complete. An incomplete run now starts with the `_meta` element the normal review has, with `incomplete.files_failed`; a complete one is unchanged. A daemon that stops answering no longer discards the reviews already done.
 - **Feedback records that ended up on one line are all loaded (#526).** Two verdicts written at the same moment could share a line, and both were ignored.
