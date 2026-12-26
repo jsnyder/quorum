@@ -1,5 +1,7 @@
 # Test Strategy: quorum Phase 0
 
+> History: written before the code. The current rules are in `CLAUDE.md` ("Quality gates" and "Integration tests"). Do not run the `cargo test -- --ignored` it recommends: the ignored tests include ones that rewrite checked-in fixtures.
+
 **Date**: 2026-03-23
 **Scope**: Phase 0 -- Rust Core Library (standalone crate)
 **Framework**: `cargo test` + supplementary crates

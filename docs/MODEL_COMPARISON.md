@@ -1,5 +1,7 @@
 # Model Comparison for Code Review
 
+> History. The models are old, and `--calibration-model` and `--no-auto-calibrate` no longer exist.
+
 **Date**: 2026-03-25
 **Test file**: nodriver_spider.py (705 lines, Scrapy + nodriver browser automation)
 **All models**: same prompt, same file, temperature 0.3, max_tokens 16384
