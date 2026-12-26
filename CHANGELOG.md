@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **`--deep` shows the model code as it is written, with line numbers (#975).** The code and every tool result were HTML-escaped (`Vec&lt;T&gt;`), so text copied into `grep` matched nothing. Without `--diff-file` the code had no line numbers.
 - **Python packages with a hyphen or capitals get library documentation (#981).** `pydantic-settings` is imported as `pydantic_settings`, so it never matched and Context7 was never asked about it.
 - **`review` and `stats` stop when they cannot open `quorum.db` (#980).** They went on with an empty database in memory: the review's record was lost, and `stats` reported no reviews. Both now exit 3 and name the file. The same goes for a `feedback.jsonl` that cannot be read: `stats` reported no feedback, and `review` tried every file first.
 - **The MCP tools `chat`, `debug` and `testgen` answer the request (#978).** They sent the review instructions, which ask for a JSON list of findings and nothing else.
