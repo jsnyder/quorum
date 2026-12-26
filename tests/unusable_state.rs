@@ -52,18 +52,20 @@ fn review_stops_when_recorded_feedback_cannot_be_read() {
 #[test]
 fn stats_stops_when_its_data_cannot_be_read() {
     for broken in ["quorum.db", "feedback.jsonl"] {
-        let home = home_with_directory_at(broken);
-        let out = support::quorum_std(home.path())
-            .arg("stats")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(3), "{broken}: {stderr}");
-        assert!(
-            stderr
-                .lines()
-                .any(|l| l.starts_with("Error") && l.contains(broken)),
-            "{broken}: {stderr}"
-        );
+        for args in [&["stats"][..], &["stats", "--join-health"]] {
+            let home = home_with_directory_at(broken);
+            let out = support::quorum_std(home.path())
+                .args(args)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(3), "{args:?} {broken}: {stderr}");
+            assert!(
+                stderr
+                    .lines()
+                    .any(|l| l.starts_with("Error") && l.contains(broken)),
+                "{args:?} {broken}: {stderr}"
+            );
+        }
     }
 }
