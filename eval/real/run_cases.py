@@ -12,12 +12,18 @@ Clones and worktrees live under $QUORUM_EVAL_REAL_CACHE (default
 
 This spends money: every case is a live review with --no-cache.
 
-usage: run_cases.py cases.json --model M [--quorum BIN] [--jobs N] [--quorum-arg ARG ...] > results.json
+usage: run_cases.py cases.json --model M [--quorum BIN] [--jobs N] [--quorum-arg ARG ...]
+                    [--calibrator-model FILE] > results.json
 
 --quorum-arg passes one more argument to every `quorum review` (repeatable),
 e.g. `--quorum-arg --no-whole-diff` for the before/after of #800.
+
+--calibrator-model gives every review a copy of this calibrator_model.toml, so
+P(real) decides as it does in a deployed quorum (#972). Without it no
+calibrator model runs. Past verdicts are never given: they name some of the
+defects scored here.
 """
-import json, os, subprocess, sys, tempfile
+import hashlib, json, os, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -57,14 +63,18 @@ def prepare(case):
     return wt, patch, [f for f in files if (wt / f).exists()]
 
 
-def review(case, model, quorum, extra=()):
+def review(case, model, quorum, extra=(), calibrator_model=None):
     wt, patch, files = prepare(case)
     home = Path(tempfile.mkdtemp(prefix="qcase-"))
     env = dict(os.environ, HOME=str(home), QUORUM_HOME=str(home / ".quorum"),
                QUORUM_DISABLE_EMBEDDINGS="1")
     cmd = [quorum, "review", *files, "--diff-file", str(patch), "--json", "--no-cache",
            "--skip-context7", "--show-out-of-diff", "--model", model, *extra]
-    audit = str(home / ".quorum")
+    state = home / ".quorum"
+    audit = str(state)
+    if calibrator_model is not None:
+        state.mkdir()
+        shutil.copyfile(calibrator_model, state / "calibrator_model.toml")
     try:
         p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=TIMEOUT)
     except subprocess.TimeoutExpired as e:
@@ -74,7 +84,21 @@ def review(case, model, quorum, extra=()):
         return {"case": case["id"], "returncode": None, "audit": audit, "files": len(files),
                 "defects": len(case["defects"]),
                 "error": f"timed out after {TIMEOUT} s", "stderr": err, "hits": [], "findings": 0}
-    return {**result_from_run(case, wt, p, audit), "files": len(files)}
+    result = {**result_from_run(case, wt, p, audit), "files": len(files)}
+    if calibrator_model is not None:
+        result["calibrator_removed"] = calibrator_removed(state)
+    return result
+
+
+def calibrator_removed(state):
+    """The findings the calibrator removed from one run's output, from its
+    traces. A run that calibrated nothing writes none."""
+    traces = state / "calibrator_traces.jsonl"
+    if not traces.exists():
+        return []
+    rows = [json.loads(l) for l in traces.read_text().splitlines() if l.strip()]
+    return [{"file": t.get("file_path"), "title": t["finding_title"], "real_p": t.get("real_p")}
+            for t in rows if t.get("action") == "disputed"]
 
 
 # A failed skill axis prints this on stderr. Older binaries exited 1 on it,
@@ -167,6 +191,9 @@ def summary(model, results):
     rate = 100 * len(done) // len(results) if results else 0
     lines.append(f"  {len(done)} of {len(results)} case(s) completed ({rate}%); "
                  f"conservative recall {hit}/{every} (errored cases' defects counted as misses)")
+    removed = [r["calibrator_removed"] for r in results if "calibrator_removed" in r]
+    if removed:
+        lines.append(f"  calibrator removed {sum(map(len, removed))} finding(s), listed per case in the results JSON")
     if errored:
         lines += [f"  errored {r['case']}: exit {r['returncode']}: {r['error']}" for r in errored]
         # Last, so any tail of the .err file shows it.
@@ -177,15 +204,18 @@ def summary(model, results):
 
 def parse_args(argv):
     """Left to right, so a `--quorum-arg` value is never read as an option."""
-    opts = {"cases": None, "model": None, "quorum": "quorum", "jobs": 4, "extra": []}
+    opts = {"cases": None, "model": None, "quorum": "quorum", "jobs": 4, "extra": [],
+            "calibrator_model": None}
     it = iter(argv)
     for a in it:
-        if a in ("--model", "--quorum", "--jobs", "--quorum-arg"):
+        if a in ("--model", "--quorum", "--jobs", "--quorum-arg", "--calibrator-model"):
             v = next(it, None)
             if v is None:
                 sys.exit(f"{a} needs a value\n{__doc__}")
             if a == "--quorum-arg":
                 opts["extra"].append(v)
+            elif a == "--calibrator-model":
+                opts["calibrator_model"] = Path(v)
             else:
                 opts[a[2:]] = int(v) if a == "--jobs" else v
         elif opts["cases"] is None and not a.startswith("--"):
@@ -201,13 +231,18 @@ def main():
     opts = parse_args(sys.argv[1:])
     cases = json.loads(Path(opts["cases"]).read_text())
     model, quorum, jobs, extra = opts["model"], opts["quorum"], opts["jobs"], opts["extra"]
+    calibrator_model, run = opts["calibrator_model"], {}
+    if calibrator_model is not None:
+        if not calibrator_model.is_file():
+            sys.exit(f"--calibrator-model {calibrator_model}: no such file")
+        run["calibrator_model_sha256"] = hashlib.sha256(calibrator_model.read_bytes()).hexdigest()
     WORK.mkdir(parents=True, exist_ok=True)
     for c in cases:  # worktrees serially: git locks the repo
         prepare(c)
     with ThreadPoolExecutor(jobs) as ex:
-        results = list(ex.map(lambda c: review(c, model, quorum, extra), cases))
+        results = list(ex.map(lambda c: review(c, model, quorum, extra, calibrator_model), cases))
     print(summary(model, results), file=sys.stderr)
-    json.dump({"model": model, "quorum_args": extra, "results": results}, sys.stdout, indent=1)
+    json.dump({"model": model, "quorum_args": extra, **run, "results": results}, sys.stdout, indent=1)
     # A run with errored cases is not a result to compare; say so in the
     # exit status too, for run_models.sh and anything else that scripts it.
     if any("error" in r for r in results):
