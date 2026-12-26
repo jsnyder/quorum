@@ -194,7 +194,7 @@ def test_a_named_calibrator_model_reaches_quorum_and_its_removals_are_recorded(m
         {"finding_title": "race on reload", "file_path": "src/a.rs", "action": "disputed", "real_p": 0.4},
         {"finding_title": "bug", "file_path": "src/a.rs", "action": None, "real_p": 0.9},
     ])
-    r = run_cases.review(CASE, "m", "quorum", calibrator_model=model)
+    r = run_cases.review(CASE, "m", "quorum", calibrator_model=model.read_bytes())
     assert seen["model"] == "deployed = true\n"
     assert model.read_text() == "deployed = true\n"
     assert r["calibrator_removed"] == [{"file": "src/a.rs", "title": "race on reload", "real_p": 0.4}]
@@ -224,3 +224,17 @@ def test_the_results_name_the_calibrator_model_by_hash(monkeypatch, tmp_path, ca
     out = json.loads(capsys.readouterr().out)
     # printf 'deployed = true\n' | shasum -a 256
     assert out["calibrator_model_sha256"] == "b6dad9c9de8649326b41b4738a1715b226c496c1dd1212ab7792686ab28c2a1e"
+
+
+def test_a_calibrator_model_with_the_calibrator_off_stops_the_run(monkeypatch, tmp_path):
+    cases = tmp_path / "cases.json"
+    cases.write_text(json.dumps([CASE]))
+    model = tmp_path / "model.toml"
+    model.write_text("deployed = true\n")
+    monkeypatch.setenv("QUORUM_DISABLE_CALIBRATOR", "1")
+    monkeypatch.setattr(run_cases, "prepare", lambda case: pytest.fail("a case was prepared"))
+    monkeypatch.setattr(run_cases.sys, "argv", ["run_cases.py", str(cases), "--model", "m",
+                                                "--calibrator-model", str(model)])
+    with pytest.raises(SystemExit) as e:
+        run_cases.main()
+    assert "QUORUM_DISABLE_CALIBRATOR" in str(e.value)

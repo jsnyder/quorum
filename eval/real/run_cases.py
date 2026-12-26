@@ -23,7 +23,7 @@ P(real) decides as it does in a deployed quorum (#972). Without it no
 calibrator model runs. Past verdicts are never given: they name some of the
 defects scored here.
 """
-import hashlib, json, os, shutil, subprocess, sys, tempfile
+import hashlib, json, os, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -74,7 +74,7 @@ def review(case, model, quorum, extra=(), calibrator_model=None):
     audit = str(state)
     if calibrator_model is not None:
         state.mkdir()
-        shutil.copyfile(calibrator_model, state / "calibrator_model.toml")
+        (state / "calibrator_model.toml").write_bytes(calibrator_model)
     try:
         p = subprocess.run(cmd, cwd=wt, capture_output=True, text=True, env=env, timeout=TIMEOUT)
     except subprocess.TimeoutExpired as e:
@@ -235,7 +235,11 @@ def main():
     if calibrator_model is not None:
         if not calibrator_model.is_file():
             sys.exit(f"--calibrator-model {calibrator_model}: no such file")
-        run["calibrator_model_sha256"] = hashlib.sha256(calibrator_model.read_bytes()).hexdigest()
+        if "QUORUM_DISABLE_CALIBRATOR" in os.environ:
+            sys.exit("--calibrator-model has no effect with QUORUM_DISABLE_CALIBRATOR set; unset one")
+        # Read once, so every case gets the bytes the hash names.
+        calibrator_model = calibrator_model.read_bytes()
+        run["calibrator_model_sha256"] = hashlib.sha256(calibrator_model).hexdigest()
     WORK.mkdir(parents=True, exist_ok=True)
     for c in cases:  # worktrees serially: git locks the repo
         prepare(c)
