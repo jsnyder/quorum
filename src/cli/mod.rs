@@ -731,8 +731,8 @@ pub struct ReviewOpts {
     #[arg(long)]
     pub trace: bool,
 
-    /// Skip fastembed model (saves ~1.5 GB RAM, ~15 s startup). Calibrator
-    /// falls back to Jaccard word-overlap matching on feedback titles.
+    /// Skip fastembed model (saves ~1.5 GB RAM, ~15 s startup). Past
+    /// verdicts are then matched by shared words, and few reach the prompt.
     #[arg(long)]
     pub fast: bool,
 
