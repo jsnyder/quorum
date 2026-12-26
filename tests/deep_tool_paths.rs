@@ -60,9 +60,8 @@ fn the_tools_accept_the_path_the_prompt_shows() {
 
     let after_tools = &sent[1];
     let read = tool_output(after_tools, "call_read_invoked_path");
-    // Tool output is XML-escaped inside its wrapper.
     assert!(
-        read.contains("text.parse::&lt;i32&gt;().unwrap()"),
+        read.contains("text.parse::<i32>().unwrap()"),
         "read_file of the shown path did not return the file: {read}"
     );
     assert!(!read.contains("Error:"), "{read}");
