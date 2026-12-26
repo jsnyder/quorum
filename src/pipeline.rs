@@ -516,10 +516,16 @@ fn truncate_for_review(source: &str, max_lines: usize) -> (String, Option<String
     (truncated, Some(notice))
 }
 
+/// The least similar past verdict worth a place in the prompt (#979). On the
+/// recorded corpus, text that has nothing to do with code scored up to 0.60
+/// against its best match, and below 0.65 a verdict agreed with its neighbour's
+/// about as often as chance.
+const FEW_SHOT_MIN_SIMILARITY: f32 = 0.65;
+
 /// Select up to 3 few-shot precedents from pre-filtered candidates.
 ///
 /// Selection rules (issue #264):
-/// 1. Candidates must pass a relative similarity threshold (>= 60% of best score).
+/// 1. Candidates have already passed [`FEW_SHOT_MIN_SIMILARITY`].
 /// 2. Take candidates in similarity-rank order (highest first).
 /// 3. Diversity floor: if both TP and FP exist in candidates, the final
 ///    selection must contain at least 1 of each. When filling the 3rd slot
@@ -549,27 +555,15 @@ fn select_few_shot_precedents(
         "select_few_shot_precedents expects candidates sorted by descending similarity"
     );
 
-    let best_score = candidates[0].similarity;
-    let threshold = best_score * 0.6;
-
-    let viable: Vec<_> = candidates
-        .iter()
-        .filter(|s| s.similarity >= threshold)
-        .collect();
-
-    if viable.is_empty() {
-        return Vec::new();
-    }
-
-    let has_tp = viable.iter().any(|s| s.entry.verdict == Verdict::Tp);
-    let has_fp = viable.iter().any(|s| s.entry.verdict == Verdict::Fp);
+    let has_tp = candidates.iter().any(|s| s.entry.verdict == Verdict::Tp);
+    let has_fp = candidates.iter().any(|s| s.entry.verdict == Verdict::Fp);
     let mixed = has_tp && has_fp;
 
     let mut selected: Vec<&crate::feedback_index::SimilarEntry> = Vec::new();
     let mut got_tp = false;
     let mut got_fp = false;
 
-    for candidate in &viable {
+    for candidate in candidates {
         if selected.len() >= 3 {
             break;
         }
@@ -594,11 +588,11 @@ fn select_few_shot_precedents(
     if selected.len() < 3 {
         let selected_ptrs: Vec<*const crate::feedback_index::SimilarEntry> =
             selected.iter().map(|s| *s as *const _).collect();
-        for candidate in &viable {
+        for candidate in candidates {
             if selected.len() >= 3 {
                 break;
             }
-            let ptr = *candidate as *const _;
+            let ptr = candidate as *const _;
             if !selected_ptrs.contains(&ptr) {
                 selected.push(candidate);
             }
@@ -648,19 +642,16 @@ fn apply_same_file_boost(
 /// After `select_few_shot_precedents` picks the top-3, this function checks
 /// whether any of them share a file path with the file under review. If not,
 /// it looks for the highest-similarity same-file candidate from the full pool
-/// that passes the 60%-of-best threshold, and swaps it in for the
-/// lowest-similarity selected entry -- but only if doing so preserves the
-/// diversity floor (at least 1 TP + 1 FP when both exist).
+/// and swaps it in for the lowest-similarity selected entry -- but only if
+/// doing so preserves the diversity floor (at least 1 TP + 1 FP when both exist).
 fn apply_same_file_reservation<'a>(
     mut selected: Vec<&'a crate::feedback_index::SimilarEntry>,
     all_candidates: &'a [crate::feedback_index::SimilarEntry],
     review_file: &str,
-    best_score: f32,
 ) -> Vec<&'a crate::feedback_index::SimilarEntry> {
     use crate::feedback::Verdict;
 
     let norm_review = normalize_file_path(review_file);
-    let threshold = best_score * 0.6;
 
     // Already has same-file? No reservation needed.
     if selected
@@ -670,11 +661,10 @@ fn apply_same_file_reservation<'a>(
         return selected;
     }
 
-    // Find best same-file candidate above threshold from the full pool.
+    // Find best same-file candidate from the full pool.
     let best_same_file = all_candidates
         .iter()
         .filter(|s| normalize_file_path(&s.entry.file_path) == norm_review)
-        .filter(|s| s.similarity >= threshold)
         .max_by(|a, b| {
             a.similarity
                 .partial_cmp(&b.similarity)
@@ -769,6 +759,8 @@ fn query_feedback_precedents(
         .into_iter()
         .filter(|s| matches!(s.entry.provenance, Provenance::Human | Provenance::PostFix))
         .filter(|s| matches!(s.entry.verdict, Verdict::Tp | Verdict::Fp))
+        // Before the same-file boost, which must not lift a weak match over it.
+        .filter(|s| s.similarity >= FEW_SHOT_MIN_SIMILARITY)
         .collect();
 
     // #124: Deterministic tie-breaking before any selection
@@ -781,11 +773,10 @@ fn query_feedback_precedents(
     let selected = select_few_shot_precedents(&candidates);
 
     // #124: Same-file reservation (diversity-safe)
-    let best_score = candidates.first().map(|s| s.similarity).unwrap_or(0.0);
     let pre_reservation_has_same_file = selected
         .iter()
         .any(|s| normalize_file_path(&s.entry.file_path) == normalize_file_path(file_path));
-    let selected = apply_same_file_reservation(selected, &candidates, file_path, best_score);
+    let selected = apply_same_file_reservation(selected, &candidates, file_path);
     let reservation_applied = !pre_reservation_has_same_file
         && selected
             .iter()
@@ -3685,18 +3676,6 @@ mod tests {
     }
 
     #[test]
-    fn few_shot_relative_threshold_filters_weak_matches() {
-        let candidates = vec![
-            sim_entry(Verdict::Tp, 1.0, "tp-strong"),
-            sim_entry(Verdict::Fp, 0.70, "fp-ok"),
-            sim_entry(Verdict::Tp, 0.59, "tp-weak"),
-        ];
-        let selected = select_few_shot_precedents(&candidates);
-        assert_eq!(selected.len(), 2, "weak match below 60% of best excluded");
-        assert!(selected.iter().all(|s| s.entry.finding_title != "tp-weak"));
-    }
-
-    #[test]
     fn few_shot_empty_candidates_returns_empty() {
         let candidates: Vec<crate::feedback_index::SimilarEntry> = vec![];
         let selected = select_few_shot_precedents(&candidates);
@@ -3723,16 +3702,6 @@ mod tests {
     }
 
     #[test]
-    fn few_shot_threshold_boundary_exactly_60_pct_included() {
-        let candidates = vec![
-            sim_entry(Verdict::Tp, 1.0, "best"),
-            sim_entry(Verdict::Fp, 0.6, "boundary"),
-        ];
-        let selected = select_few_shot_precedents(&candidates);
-        assert_eq!(selected.len(), 2, "0.6 is exactly 60% of 1.0 — include it");
-    }
-
-    #[test]
     fn few_shot_diversity_skip_finds_fp_past_position_3() {
         let candidates = vec![
             sim_entry(Verdict::Tp, 0.95, "tp-1"),
@@ -3748,22 +3717,6 @@ mod tests {
             .count();
         assert_eq!(fp_count, 1, "must find FP at position 4");
         assert_eq!(selected[2].entry.finding_title, "fp-4");
-    }
-
-    #[test]
-    fn few_shot_diversity_skipped_when_minority_below_threshold() {
-        let candidates = vec![
-            sim_entry(Verdict::Tp, 1.0, "tp-1"),
-            sim_entry(Verdict::Tp, 0.90, "tp-2"),
-            sim_entry(Verdict::Tp, 0.85, "tp-3"),
-            sim_entry(Verdict::Fp, 0.50, "fp-weak"),
-        ];
-        let selected = select_few_shot_precedents(&candidates);
-        assert_eq!(selected.len(), 3);
-        assert!(
-            selected.iter().all(|s| s.entry.verdict == Verdict::Tp),
-            "FP below threshold must not be pulled in by diversity floor"
-        );
     }
 
     // ---------------------------------------------------------------
@@ -3871,12 +3824,7 @@ mod tests {
                 .all(|s| s.entry.file_path != "src/target.rs")
         );
 
-        let reserved = apply_same_file_reservation(
-            selected,
-            &candidates,
-            "src/target.rs",
-            candidates[0].similarity,
-        );
+        let reserved = apply_same_file_reservation(selected, &candidates, "src/target.rs");
         assert_eq!(reserved.len(), 3);
         assert!(
             reserved
@@ -3898,12 +3846,7 @@ mod tests {
             sim_entry_file(Verdict::Tp, 0.70, "tp-same", "src/target.rs"),
         ];
         let selected = select_few_shot_precedents(&candidates);
-        let reserved = apply_same_file_reservation(
-            selected,
-            &candidates,
-            "src/target.rs",
-            candidates[0].similarity,
-        );
+        let reserved = apply_same_file_reservation(selected, &candidates, "src/target.rs");
         assert!(
             reserved.iter().any(|s| s.entry.verdict == Verdict::Fp),
             "diversity floor must be preserved — cannot displace the only FP"
@@ -3927,12 +3870,7 @@ mod tests {
             sim_entry_file(Verdict::Fp, 0.70, "fp-same", "src/target.rs"),
         ];
         let selected = select_few_shot_precedents(&candidates);
-        let reserved = apply_same_file_reservation(
-            selected,
-            &candidates,
-            "src/target.rs",
-            candidates[0].similarity,
-        );
+        let reserved = apply_same_file_reservation(selected, &candidates, "src/target.rs");
         assert!(
             reserved.iter().any(|s| s.entry.verdict == Verdict::Tp),
             "diversity floor must be preserved — cannot displace the only TP"
@@ -3955,12 +3893,7 @@ mod tests {
             sim_entry_file(Verdict::Tp, 0.85, "tp-cross", "src/other.rs"),
         ];
         let selected = select_few_shot_precedents(&candidates);
-        let reserved = apply_same_file_reservation(
-            selected.clone(),
-            &candidates,
-            "src/target.rs",
-            candidates[0].similarity,
-        );
+        let reserved = apply_same_file_reservation(selected.clone(), &candidates, "src/target.rs");
         assert_eq!(
             reserved
                 .iter()
@@ -3974,33 +3907,10 @@ mod tests {
     }
 
     #[test]
-    fn reservation_skipped_when_same_file_below_threshold() {
-        let candidates = vec![
-            sim_entry_file(Verdict::Tp, 0.95, "tp-cross-1", "src/other.rs"),
-            sim_entry_file(Verdict::Fp, 0.90, "fp-cross", "src/other.rs"),
-            sim_entry_file(Verdict::Tp, 0.85, "tp-cross-2", "src/other.rs"),
-            sim_entry_file(Verdict::Tp, 0.40, "tp-same-weak", "src/target.rs"),
-        ];
-        let selected = select_few_shot_precedents(&candidates);
-        let reserved = apply_same_file_reservation(
-            selected,
-            &candidates,
-            "src/target.rs",
-            candidates[0].similarity,
-        );
-        assert!(
-            reserved
-                .iter()
-                .all(|s| s.entry.file_path != "src/target.rs"),
-            "below-threshold same-file must not be injected"
-        );
-    }
-
-    #[test]
     fn reservation_empty_candidates_returns_selected() {
         let candidates: Vec<crate::feedback_index::SimilarEntry> = vec![];
         let selected: Vec<&crate::feedback_index::SimilarEntry> = vec![];
-        let reserved = apply_same_file_reservation(selected, &candidates, "src/target.rs", 0.0);
+        let reserved = apply_same_file_reservation(selected, &candidates, "src/target.rs");
         assert!(reserved.is_empty());
     }
 
@@ -4024,9 +3934,7 @@ mod tests {
 
         let boosted = apply_same_file_boost(&candidates, "src/llm_client.rs");
         let selected = select_few_shot_precedents(&boosted);
-        let best_score = boosted.first().map(|s| s.similarity).unwrap_or(0.0);
-        let final_selection =
-            apply_same_file_reservation(selected, &boosted, "src/llm_client.rs", best_score);
+        let final_selection = apply_same_file_reservation(selected, &boosted, "src/llm_client.rs");
 
         assert!(
             final_selection
@@ -6086,5 +5994,34 @@ mod tests {
             let path = format!("src/{}.rs", "a".repeat(pad));
             let _ = query_feedback_precedents(&mut idx, &path, "rust", &code);
         }
+    }
+
+    /// #979: the best match used to score 1.0 however weak it was, so every
+    /// prompt carried past verdicts, related or not.
+    #[test]
+    fn only_a_similar_past_verdict_enters_the_prompt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::feedback::FeedbackStore::new(tmp.path().join("feedback.jsonl"));
+        for title in ["SQL injection in login query", "Mutex held across await"] {
+            store
+                .record(&sim_entry(Verdict::Tp, 0.0, title).entry)
+                .unwrap();
+        }
+        let mut idx = crate::feedback_index::FeedbackIndex::build_bm25(&store).unwrap();
+        // Shares one word, "query", with the first title.
+        let weak = "// Parses the query string of a page address";
+        let none = query_feedback_precedents(&mut idx, "src/page.rs", "rust", weak);
+        assert!(none.is_empty(), "{none:?}");
+        let close = "// Regression: SQL injection in the login query";
+        let found = query_feedback_precedents(&mut idx, "src/login.rs", "rust", close);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("SQL injection"), "{found:?}");
+        // Five of eight words is 0.625: the same-file boost does not lift it.
+        store
+            .record(&sim_entry_file(Verdict::Tp, 0.0, "a b c d e one two three", "src/x.rs").entry)
+            .unwrap();
+        let mut idx = crate::feedback_index::FeedbackIndex::build_bm25(&store).unwrap();
+        let near = query_feedback_precedents(&mut idx, "src/x.rs", "rust", "a b c d e");
+        assert!(near.is_empty(), "{near:?}");
     }
 }
