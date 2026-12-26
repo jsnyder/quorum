@@ -651,7 +651,13 @@ fn import_matched_deps<'a>(
         for name in normalize_import_to_dep_names(imp) {
             if let Some(dep) = deps
                 .iter()
-                .find(|d| is_imported_as(&d.name, &d.language, &name))
+                // The exact name first: a Python `foo-bar` must not take the
+                // import of an npm `foo_bar` listed after it.
+                .find(|d| d.name == name)
+                .or_else(|| {
+                    deps.iter()
+                        .find(|d| is_imported_as(&d.name, &d.language, &name))
+                })
                 .or_else(|| match_go_import_to_dep(&name, deps))
                 && !matched.iter().any(|d| d.name == dep.name)
             {
@@ -1918,6 +1924,15 @@ primary = "Review it."
         let imports = ["x: import { x } from 'foo_bar'".to_string()];
         let p = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
         assert!(p.hints.is_empty(), "{:?}", p.hints);
+        // In a repository with both, the exact name wins over an earlier one.
+        let dep = |name: &str, language: &str| crate::dep_manifest::Dependency {
+            name: name.into(),
+            language: language.into(),
+            version: None,
+        };
+        let deps = [dep("foo-bar", "python"), dep("foo_bar", "javascript")];
+        let p = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
+        assert_eq!(p.hints, ["foo_bar"]);
     }
 
     #[test]
