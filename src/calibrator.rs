@@ -526,7 +526,11 @@ fn calibrate_core_decision(
             Some(t) => 1.0 - p_real > t,
             None => p_real < rs.threshold,
         };
-        let disputed = below && finding.category != Category::Security;
+        // #973: every input to the score is a group label (category, file
+        // type, model). A `confirmed` verdict is about this finding's code,
+        // so the group does not outvote it.
+        let confirmed = finding.verify_verdict == Some(crate::finding::VerifyVerdict::Confirmed);
+        let disputed = below && !confirmed && finding.category != Category::Security;
         if disputed {
             finding.calibrator_action = Some(CalibratorAction::Disputed);
         }
@@ -6309,6 +6313,44 @@ mod tests {
         let d = decide(&real_score_config(), "noisy-rule: flagged", "security");
         assert!(!d.suppressed);
         assert!(d.trace.real_p.unwrap() < 0.5, "score still traced");
+    }
+
+    /// #973: P(real) knows only the finding's group. The verify turn looked
+    /// at this finding's code and confirmed it, so the group does not remove
+    /// it. Any other verdict, and no verdict, leaves the score deciding.
+    #[test]
+    fn real_score_does_not_dispute_a_finding_the_verify_turn_confirmed() {
+        use crate::finding::VerifyVerdict;
+        let config = real_score_config();
+        let run = |verdict: Option<VerifyVerdict>| {
+            let mut f = finding_at(
+                "noisy-rule: flagged",
+                "maintainability",
+                Severity::High,
+                "x",
+            );
+            if let Some(v) = verdict {
+                f.set_verify_verdict(v);
+            }
+            calibrate(vec![f], &[], &config, "src/a.rs")
+        };
+        let kept = run(Some(VerifyVerdict::Confirmed));
+        assert_eq!(kept.findings.len(), 1, "a confirmed finding was removed");
+        assert_eq!(kept.suppressed, 0);
+        assert!(kept.findings[0].calibrator_action.is_none());
+        assert!(
+            kept.traces[0].real_p.unwrap() < 0.5,
+            "the score is still traced"
+        );
+        for verdict in [
+            None,
+            Some(VerifyVerdict::Unconfirmed),
+            Some(VerifyVerdict::Unanswered),
+        ] {
+            let r = run(verdict);
+            assert!(r.findings.is_empty(), "{verdict:?} was kept");
+            assert_eq!(r.suppressed, 1);
+        }
     }
 
     #[test]
