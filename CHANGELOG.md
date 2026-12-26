@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- **`review` and `stats` stop when they cannot open `quorum.db` (#980).** They went on with an empty database in memory: the review's record was lost, and `stats` reported no reviews. Both now exit 3 and name the file. The same goes for a `feedback.jsonl` that cannot be read: `stats` reported no feedback, and `review` tried every file first.
 - **The MCP tools `chat`, `debug` and `testgen` answer the request (#978).** They sent the review instructions, which ask for a JSON list of findings and nothing else.
 - **`QUORUM_ALLOW_PRIVATE_BASE_URL=1` allows an `http://` address on your network (#977).** An older check refused every `http://` address but localhost before the setting was read. Plain `http://` to a public host is still refused, except with `QUORUM_UNSAFE_BASE_URL=1`: that turns every check off, as documented, and the older check had ignored it. Without an API key no request is made, so the address is only checked for being a URL.
 - **The score trained by `quorum calibrate` no longer removes a finding `--deep` confirmed (#973).** It knows a finding only by its kind (such as category, file type and model), so it could remove every finding of a kind, including ones the verify turn had checked against the code. Confirmed findings are still scored and traced. Unconfirmed ones, and findings from other reviews, are treated as before.

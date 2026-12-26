@@ -165,7 +165,7 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
 }
 
 /// Create an in-memory database with the full schema applied.
-/// Used as a fallback when the on-disk database cannot be opened.
+/// For tests: a review or `stats` that cannot open its database stops (#980).
 pub fn in_memory_handle() -> StorageHandle {
     let conn = Connection::open_in_memory().expect("in-memory DB");
     run_migrations(&conn).expect("in-memory schema migration");
