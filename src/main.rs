@@ -713,7 +713,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Error: {}", e);
+                    eprintln!("Error: {e:#}");
                     std::process::exit(3);
                 }
             }

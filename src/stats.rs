@@ -353,7 +353,7 @@ pub fn compute_report(
     let since_7d = chrono::Utc::now() - chrono::Duration::days(7);
     let recent = telemetry_store
         .load_since(since_7d)
-        .context("cannot read the last week's telemetry from quorum.db")?;
+        .context("cannot read the last week's telemetry")?;
     let reviews_7d = recent.len();
     let tokens_in_7d: u64 = recent.iter().map(|e| e.tokens_in).sum();
     let tokens_out_7d: u64 = recent.iter().map(|e| e.tokens_out).sum();
@@ -399,12 +399,11 @@ pub fn compute_report(
         .unwrap_or_default();
 
     // Dimensional highlights: load all for repo/caller bucketing.
-    // Best-effort: missing reviews.jsonl yields empty vectors, which
-    // the renderer treats as "no data" and hides.
-    let review_records = review_log.load_all().unwrap_or_else(|e| {
-        tracing::warn!("Failed to load review log: {e}");
-        Vec::new()
-    });
+    // An empty log is "no data", which the renderer hides; an unreadable one
+    // is an error.
+    let review_records = review_log
+        .load_all()
+        .context("cannot read the review log")?;
     let tokens_cache_read_7d = cache_read_since(&review_records, since_7d);
     let cost_7d = cost_since(&review_records, since_7d);
     let top_repos = take_top(dimensions::group_by_repo(&review_records), HIGHLIGHT_TOP_N);
@@ -415,17 +414,15 @@ pub fn compute_report(
 
     // Rolling windows: only need last N * ROLLING_WINDOWS records.
     let rolling_needed = ROLLING_N.saturating_mul(ROLLING_WINDOWS);
-    let rolling_records = review_log.load_recent(rolling_needed).unwrap_or_else(|e| {
-        tracing::warn!("Failed to load recent review records: {e}");
-        Vec::new()
-    });
+    let rolling_records = review_log
+        .load_recent(rolling_needed)
+        .context("cannot read the recent reviews")?;
     let rolling_windows = dimensions::rolling_window(&rolling_records, ROLLING_N, ROLLING_WINDOWS);
 
     // Linkage: only needs finding_ids, not full records.
-    let finding_ids = review_log.load_all_finding_ids().unwrap_or_else(|e| {
-        tracing::warn!("Failed to load finding IDs for linkage: {e}");
-        std::collections::HashSet::new()
-    });
+    let finding_ids = review_log
+        .load_all_finding_ids()
+        .context("cannot read the recorded finding IDs")?;
     let link = analytics::linkage_stats_from_ids(&finding_ids, &feedback);
     let linkage_rate = link.rate();
     let headline_trend_uses_finding_id = linkage_rate >= 0.85;
@@ -3116,6 +3113,27 @@ mod tests {
     }
 
     // ─── SQLite migration Task 6: targeted-query wiring ───
+
+    /// #980: each of the dashboard's own reads used to become "no data".
+    #[test]
+    fn a_table_that_cannot_be_read_is_an_error_not_an_empty_report() {
+        for table in ["telemetry", "reviews", "review_finding_ids"] {
+            let handle = crate::storage::in_memory_handle();
+            let log = crate::review_log::ReviewLog::with_storage(handle.clone());
+            let telem = crate::telemetry::TelemetryStore::with_storage(handle.clone());
+            let dir = tempfile::TempDir::new().unwrap();
+            let fb = crate::feedback::FeedbackStore::new(dir.path().join("feedback.jsonl"));
+            assert!(compute_report(&fb, &telem, &log).is_ok(), "{table}");
+            // Renamed, not dropped: another table may refer to it.
+            handle
+                .lock()
+                .unwrap()
+                .execute_batch(&format!("ALTER TABLE {table} RENAME TO gone"))
+                .unwrap();
+            let e = compute_report(&fb, &telem, &log).err().expect(table);
+            assert!(format!("{e:#}").contains("no such table"), "{table}: {e:#}");
+        }
+    }
 
     #[test]
     fn compute_report_produces_valid_output_with_mixed_age_records() {
