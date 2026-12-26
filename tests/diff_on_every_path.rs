@@ -517,12 +517,11 @@ fn deep_keeps_the_diff_when_a_large_view_is_cut() {
     );
 }
 
-/// When the diff alone outgrows `--deep`'s byte budget (here `<`, which
-/// the agent escapes to four bytes), the diff itself is cut. The request
-/// must say so instead of letting `diff_follows` promise it (quorum on
-/// #787).
+/// A file's diff is capped at 64 KiB, under `--deep`'s 100,000-byte budget, so
+/// it arrives whole and the code before it is cut. HTML-escaping used to make
+/// a diff full of `<` four times as long, and the diff was cut (#975).
 #[test]
-fn deep_says_so_when_the_diff_itself_is_cut() {
+fn deep_keeps_a_diff_full_of_angle_brackets_whole() {
     let (dir, _subject, diff_path) = project();
     let big = dir.path().join("src").join("angle.rs");
     let line = "<".repeat(150);
@@ -557,12 +556,12 @@ fn deep_says_so_when_the_diff_itself_is_cut() {
         "the view carries hunks:\n{stderr}"
     );
     assert!(
-        prompt.contains("The size limit cut this view"),
-        "the request must say the diff is cut"
+        !prompt.contains("The size limit cut this view"),
+        "the diff fits, so the request must not say it is cut"
     );
     assert!(
-        prompt.contains("the diff after the code is cut too"),
-        "the cut note must name the diff"
+        prompt.contains("truncated: code size limit reached"),
+        "the cut in the code must be stated"
     );
 }
 
