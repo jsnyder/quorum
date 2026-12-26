@@ -69,3 +69,45 @@ fn stats_stops_when_its_data_cannot_be_read() {
         }
     }
 }
+
+/// #992: a damaged database used to be moved aside and replaced by an empty
+/// one, and the run carried on.
+#[test]
+fn a_damaged_database_stops_the_run_and_is_left_alone() {
+    let garbage = b"this is not a sqlite database";
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.rs");
+    std::fs::write(&file, "pub fn one() -> i32 {\n    1\n}\n").unwrap();
+    let file = file.to_str().unwrap();
+    for args in [
+        &["review", file][..],
+        &["stats"],
+        &["stats", "--join-health"],
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".quorum");
+        let db = state.join("quorum.db");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&db, garbage).unwrap();
+        let run = || {
+            support::quorum_std(home.path())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let out = run();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "{args:?}: {stderr}");
+        for part in ["quorum.db", "is damaged", "start with an empty history"] {
+            assert!(stderr.contains(part), "{args:?}: no {part:?} in: {stderr}");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), garbage, "{args:?}");
+        assert!(!state.join("quorum.db.corrupt").exists(), "{args:?}");
+
+        // The way out the message gives works.
+        std::fs::rename(&db, state.join("kept.db")).unwrap();
+        let out = run();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {out:?}");
+    }
+}

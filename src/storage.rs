@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use rusqlite::Connection;
+use rusqlite::config::DbConfig;
 use rusqlite::params;
 
 /// Shared, thread-safe database connection handle.
@@ -59,14 +60,11 @@ const SCHEMA_VERSION: u32 = 10;
 /// The database file lives at `<quorum_home>/quorum.db`. The parent
 /// directory is created if it does not exist.
 ///
-/// If the database file exists but is corrupt (cannot be opened, fails
-/// integrity check, or migrations fail), the corrupt file is renamed to
-/// `quorum.db.corrupt` and a fresh database is created.
-///
 /// # Errors
 ///
-/// Returns an error if the directory cannot be created, or if a fresh
-/// database cannot be created after corruption recovery.
+/// Returns an error if the directory cannot be created or the database
+/// cannot be opened or migrated. A damaged database is left as it is, and
+/// the error says how to repair it or start fresh (#992).
 /// Refuse to open the developer's real `~/.quorum` from a test (#503).
 ///
 /// This is the function that actually opens the SQLite mapping, so it is the
@@ -128,35 +126,16 @@ pub fn initialize(quorum_home: &Path) -> anyhow::Result<StorageHandle> {
         f
     };
 
-    let conn = match open_and_migrate(&db_path) {
-        Ok(conn) => conn,
-        // #551: a future schema version is NOT corruption. Falling through to
-        // the recovery below would rename an intact database aside and create
-        // an empty one, which is data loss on a version mismatch.
-        // Nor is anything else that leaves the file intact, such as a lock
-        // another quorum holds past the busy timeout while this one migrates
-        // (#971 review): only a damaged file is moved aside.
-        Err(e) if !is_corruption(&e) => return Err(e),
-        Err(e) => {
-            eprintln!(
-                "warning: could not open quorum.db: {}. Creating fresh database. \
-                 Your previous review/telemetry data may need recovery.",
-                e
-            );
-            let backup = quorum_home.join("quorum.db.corrupt");
-            if let Err(re) = std::fs::rename(&db_path, &backup) {
-                eprintln!("warning: failed to rename corrupt database: {}", re);
-            }
-            for ext in &["-wal", "-shm"] {
-                let sidecar = quorum_home.join(format!("quorum.db{ext}"));
-                if sidecar.exists() {
-                    let _ = std::fs::remove_file(&sidecar);
-                }
-            }
-            open_and_migrate(&db_path)
-                .context("failed to create fresh database after corruption recovery")?
+    // #992: a damaged file is reported and left alone. It used to be moved
+    // aside (over any earlier copy), its WAL deleted, and an empty database
+    // put in its place while the run carried on.
+    let conn = open_and_migrate(&db_path).map_err(|e| {
+        if is_corruption(&e) {
+            e.context(DAMAGED)
+        } else {
+            e
         }
-    };
+    })?;
 
     migrate_reviews_jsonl(&conn, quorum_home)?;
     migrate_telemetry_jsonl(&conn, quorum_home)?;
@@ -208,6 +187,11 @@ fn archive_path(quorum_home: &Path, file_name: &str) -> std::path::PathBuf {
     quorum_home.join(format!("{file_name}.migrated.{nanos}"))
 }
 
+const DAMAGED: &str = "the database is damaged, and quorum has not changed it. \
+     To recover its history, run `sqlite3 quorum.db .recover` and load the output into a new file; \
+     to start with an empty history, move quorum.db, quorum.db-wal and quorum.db-shm somewhere else \
+     (recorded feedback is in feedback.jsonl and is not affected)";
+
 const INTEGRITY_FAILED: &str = "database integrity check failed";
 
 /// Whether SQLite says the file itself is damaged.
@@ -226,6 +210,12 @@ fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     let conn = Connection::open(db_path)
         .with_context(|| format!("failed to open database: {}", db_path.display()))?;
 
+    // Closing the last connection copies the WAL into the database and deletes
+    // it. Not into a damaged one: a repair needs both as they are (#992).
+    let no_checkpoint = DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+    conn.set_db_config(no_checkpoint, true)
+        .context("failed to configure the database")?;
+
     // WAL mode for concurrent readers + single writer.
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("failed to set WAL journal mode")?;
@@ -239,6 +229,8 @@ fn open_and_migrate(db_path: &Path) -> anyhow::Result<Connection> {
     }
 
     run_migrations(&conn)?;
+    conn.set_db_config(no_checkpoint, false)
+        .context("failed to configure the database")?;
     Ok(conn)
 }
 
@@ -1607,30 +1599,38 @@ mod tests {
             .unwrap();
         let err = initialize(dir.path()).expect_err("locked past the timeout");
         assert!(format!("{err:#}").contains("locked"), "{err:#}");
-        assert!(!dir.path().join("quorum.db.corrupt").exists());
         other.execute_batch("COMMIT;").unwrap();
         let conn = initialize(dir.path()).unwrap();
         assert_eq!(current_version(&conn.lock().unwrap()).unwrap(), 10);
     }
 
+    /// #992: damage inside a real database, with committed rows still in the
+    /// WAL. Both files must survive the failed open byte for byte.
     #[test]
-    fn corrupt_db_creates_fresh() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("quorum.db");
-
-        // Write garbage to simulate corruption
-        std::fs::write(&db_path, b"this is not a sqlite database").unwrap();
-
-        // Should recover by creating fresh database
-        let handle = initialize(dir.path()).unwrap();
-        let conn = handle.lock().unwrap();
-        let version: u32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
+    fn a_damaged_database_and_its_wal_are_left_as_they_were() {
+        let (src, dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        drop(initialize(src.path()).unwrap());
+        let live = Connection::open(src.path().join("quorum.db")).unwrap();
+        live.execute_batch("CREATE TABLE in_wal (x); INSERT INTO in_wal VALUES (1);")
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        let (db, wal) = (
+            dir.path().join("quorum.db"),
+            dir.path().join("quorum.db-wal"),
+        );
+        let mut bytes = std::fs::read(src.path().join("quorum.db")).unwrap();
+        // Page 1 holds the header; break every page after it.
+        for b in bytes.iter_mut().skip(4096) {
+            *b = 0xff;
+        }
+        std::fs::write(&db, &bytes).unwrap();
+        std::fs::copy(src.path().join("quorum.db-wal"), &wal).unwrap();
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        assert!(!wal_bytes.is_empty(), "the fixture needs rows in the WAL");
 
-        // Corrupt file should be saved
-        assert!(dir.path().join("quorum.db.corrupt").exists());
+        let err = initialize(dir.path()).expect_err("a damaged database must not open");
+        assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
     }
 
     #[test]
