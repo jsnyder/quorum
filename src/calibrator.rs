@@ -2441,6 +2441,26 @@ mod tests {
 
     // -- No feedback: passthrough --
 
+    /// #979: without a P(real) model, three false-positive verdicts on another
+    /// subject used to suppress a finding, the best of them scoring 1.0.
+    #[test]
+    fn an_unrelated_best_match_is_not_a_precedent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::feedback::FeedbackStore::new(dir.path().join("fb.jsonl"));
+        for _ in 0..3 {
+            store
+                .record(&fb("Unused import in helper module", "style", Verdict::Fp))
+                .unwrap();
+        }
+        let mut index = crate::feedback_index::FeedbackIndex::build_bm25(&store).unwrap();
+        let mut run = |title: &str| {
+            let finding = FindingBuilder::new().title(title).build();
+            calibrate_with_index(vec![finding], &mut index, &CalibratorConfig::default(), "")
+        };
+        assert_eq!(run("Race condition in cache module").suppressed, 0);
+        assert_eq!(run("Unused import in the helper module").suppressed, 1);
+    }
+
     #[test]
     fn calibrator_config_has_separate_thresholds() {
         let config = CalibratorConfig::default();
