@@ -2511,4 +2511,49 @@ mod tests {
             "{window}"
         );
     }
+
+    /// #982: the README told a new user to run `--calibration-model o3`, a
+    /// flag removed long before.
+    #[test]
+    fn every_flag_the_docs_use_exists() {
+        use clap::CommandFactory;
+        let mut checked = 0;
+        for (doc, text) in [
+            ("README.md", include_str!("../../README.md")),
+            ("docs/GUIDE.md", include_str!("../../docs/GUIDE.md")),
+        ] {
+            // A command may go on after a backslash.
+            for line in text.replace("\\\n", " ").lines() {
+                // From `quorum` to the end of the command: a comment, a pipe,
+                // a chained command or the closing backtick.
+                let Some((_, rest)) = line.split_once("quorum ") else {
+                    continue;
+                };
+                let command = rest.split(['#', '|', '&', ';', '`']).next().unwrap();
+                let root = super::Args::command();
+                let mut at = &root;
+                for word in command.split_whitespace() {
+                    if let Some(sub) = at.find_subcommand(word) {
+                        at = sub;
+                    } else if let Some(flag) = word.strip_prefix("--")
+                        // A bare `--` is a dash in prose.
+                        && !flag.is_empty()
+                    {
+                        let flag = flag.split('=').next().unwrap();
+                        let known = at
+                            .get_arguments()
+                            .chain(root.get_arguments())
+                            .any(|a| a.get_long() == Some(flag));
+                        assert!(
+                            known || ["help", "version"].contains(&flag),
+                            "{doc}: `{}` has no --{flag}: {line}",
+                            at.get_name()
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 20, "only {checked} flags found in the docs");
+    }
 }

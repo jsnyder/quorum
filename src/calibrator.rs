@@ -39,7 +39,7 @@ pub struct CalibratorConfig {
     /// Ablation override for `QUORUM_DISABLE_CALIBRATOR`. When `Some(b)`, the
     /// calibrator uses `b` directly. When `None` (default), it consults the
     /// env var. Tests should prefer `Some(true)` over mutating the env to
-    /// avoid the cross-test race documented in `docs/TEST_STRATEGY.md`
+    /// avoid the cross-test race documented in `docs/archive/TEST_STRATEGY.md`
     /// ("Env var leakage between tests").
     pub disable_calibrator: Option<bool>,
     /// Data-driven suppress threshold (PR3): full-suppress when
@@ -979,7 +979,7 @@ pub fn calibrate(
     // `calibrator_disabled` checks `config.disable_calibrator` first, then
     // falls back to the `QUORUM_DISABLE_CALIBRATOR` env var. Tests should
     // prefer the config field to avoid env mutation races (CR review on
-    // PR #189, citing docs/TEST_STRATEGY.md).
+    // PR #189, citing docs/archive/TEST_STRATEGY.md).
     if calibrator_disabled(config) {
         return CalibrationResult {
             findings,
@@ -2678,7 +2678,7 @@ mod tests {
             fb("Buffer overflow", "security", Verdict::Tp),
         ];
         // Use the config override instead of std::env::set_var to avoid the
-        // cross-test race documented in docs/TEST_STRATEGY.md (CR review on
+        // cross-test race documented in docs/archive/TEST_STRATEGY.md (CR review on
         // PR #189). Production still honors QUORUM_DISABLE_CALIBRATOR.
         let config = CalibratorConfig {
             disable_calibrator: Some(true),
@@ -4828,7 +4828,7 @@ mod tests {
                 .build(),
         ];
         // Use the config override instead of std::env::set_var to avoid the
-        // cross-test race documented in docs/TEST_STRATEGY.md (CR review on
+        // cross-test race documented in docs/archive/TEST_STRATEGY.md (CR review on
         // PR #189). Production still honors QUORUM_DISABLE_CALIBRATOR.
         let config = CalibratorConfig {
             disable_calibrator: Some(true),

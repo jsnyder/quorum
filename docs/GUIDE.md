@@ -93,7 +93,7 @@ quorum review src/auth.py src/db.py src/api.py
 
 ## JSON Output
 
-When piped or passed `--json`, quorum emits structured JSON grouped by file:
+When stdout is a terminal, quorum prints findings for people; when piped it prints JSON. If `CLAUDE_CODE`, `GEMINI_CLI`, `CODEX_CI`, `AGENT` or `GITHUB_ACTIONS` is set, it prints one compact line per finding in both cases. `--json` always gives JSON. JSON is grouped by file:
 
 ```bash
 quorum review src/auth.py --json
@@ -120,8 +120,7 @@ quorum review src/auth.py --json
 
 The `source` field tells you where each finding came from:
 - `local-ast` -- tree-sitter pattern match (instant, deterministic)
-- `{"llm": "gpt-5.4"}` -- language model judgment
-- `{"linter": "ruff"}` -- external linter output
+- `{"llm": "gpt-6.1-terra"}` -- language model judgment
 
 This makes quorum composable with `jq`:
 
@@ -185,29 +184,18 @@ The agent can read additional files, search the codebase, and follow call chains
 
 ### Model Recommendations
 
-| Scenario | Model | Calibrator | Speed |
-|----------|-------|-----------|-------|
-| Default | gpt-6.1-terra | auto | ~2s |
-| Fast CI gate | gpt-5.3-codex | none | ~1s |
-| Deep audit | gpt-5.2 | o3 | ~100s |
-| Max coverage | --ensemble | o3 | ~100s |
-
-### Calibration Model
-
-Override the auto-calibration model:
-
-```bash
-# Use o3 for more nuanced triage
-quorum review src/auth.py --calibration-model o3
-
-# Disable auto-calibration for speed
-quorum review src/auth.py --no-auto-calibrate
-```
+| Scenario | Command |
+|----------|---------|
+| Default: correctness, security, and testing on test files | `quorum review file.py` |
+| All six axes | `quorum review file.py --axes audit` |
+| Investigates the repository | `quorum review file.py --deep` |
+| Several models | `quorum review file.py --ensemble` |
 
 ## Custom ast-grep Rules
 
-Quorum runs [ast-grep](https://ast-grep.github.io/) rules from two locations:
-- `rules/<language>/` in the project directory (ships with 10 bundled rules)
+Quorum runs [ast-grep](https://ast-grep.github.io/) rules from three places:
+- 88 bundled rules, compiled into the binary
+- `rules/<language>/` in the project directory
 - `~/.quorum/rules/<language>/` for user-global rules (`$QUORUM_HOME/rules/<language>/` when `QUORUM_HOME` is set)
 
 ### Example: Adding a Custom Rule
@@ -274,7 +262,7 @@ Verdicts: `tp` (true positive), `fp` (false positive), `partial` (partly right),
 
 ### Feedback Store
 
-Stored at `~/.quorum/feedback.jsonl`. Grows automatically through auto-calibration and manual verdicts.
+Stored at `~/.quorum/feedback.jsonl`. Grows as you and other tools record verdicts.
 
 ## MCP Server (Claude Code Integration)
 
@@ -344,7 +332,7 @@ fi
 
 **No findings on a file with obvious issues**: Check that the file extension is recognized. Use `quorum review file.py --json` and check the `source` field — if only LLM findings appear, the AST parser may not support the language.
 
-**"command not found" for a linter**: Quorum detects linters from config files but requires them in PATH. Install ruff/clippy/eslint as needed.
+**A hint that a linter is missing**: quorum looks for linter config files and names languages without one. It does not run linters; run them yourself or in CI.
 
 **Feedback not affecting results**: Run with stderr visible (`quorum review file.py 2>&1`) and look for "Loaded N feedback entries". If N is 0, check that `~/.quorum/feedback.jsonl` exists and is valid JSON-per-line.
 
