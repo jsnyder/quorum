@@ -628,6 +628,19 @@ struct SearchPlan {
     allowed: Option<Vec<&'static str>>,
 }
 
+/// Whether the manifest's `dep_name` is what code imports as `import_name`.
+/// Python installs `pydantic-settings` and imports `pydantic_settings`, and
+/// its package names ignore case; every other language must match exactly.
+/// Compared here, not rewritten in the manifest parser as Cargo's names are,
+/// because Context7 is asked for the name as the manifest spells it.
+pub fn is_imported_as(dep_name: &str, language: &str, import_name: &str) -> bool {
+    dep_name == import_name
+        || (language == "python"
+            && dep_name
+                .replace('-', "_")
+                .eq_ignore_ascii_case(&import_name.replace('-', "_")))
+}
+
 /// Import-matched dependencies, in import order, deduplicated.
 fn import_matched_deps<'a>(
     deps: &'a [crate::dep_manifest::Dependency],
@@ -638,7 +651,7 @@ fn import_matched_deps<'a>(
         for name in normalize_import_to_dep_names(imp) {
             if let Some(dep) = deps
                 .iter()
-                .find(|d| d.name == name)
+                .find(|d| is_imported_as(&d.name, &d.language, &name))
                 .or_else(|| match_go_import_to_dep(&name, deps))
                 && !matched.iter().any(|d| d.name == dep.name)
             {
@@ -760,7 +773,13 @@ fn collect_symbols(
 ) {
     for imp in imports {
         let names = normalize_import_to_dep_names(imp);
-        let from_package = packages.iter().any(|p| names.iter().any(|n| n == p))
+        let from_package = names.iter().any(|n| packages.contains(&n.as_str()))
+            || deps.iter().any(|d| {
+                packages.contains(&d.name.as_str())
+                    && names
+                        .iter()
+                        .any(|n| is_imported_as(&d.name, &d.language, n))
+            })
             || match_go_import_to_dep(imp, deps)
                 .is_some_and(|d| packages.contains(&d.name.as_str()));
         if from_package
@@ -1868,6 +1887,37 @@ primary = "Review it."
             let plan = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
             assert_eq!(plan.version.as_deref(), sent, "manifest value {spec:?}");
         }
+    }
+
+    /// #981: the import of `pydantic-settings` is `pydantic_settings`. npm
+    /// treats the two spellings as different packages.
+    #[test]
+    fn a_python_package_matches_its_import_despite_hyphens_and_case() {
+        let policy = crate::enrichment_policy::EnrichmentPolicy;
+        let imports = ["Limiter: from flask_limiter import Limiter".to_string()];
+        for (manifest, text) in [
+            (
+                "pyproject.toml",
+                "[project]\ndependencies = [\"Flask-Limiter>=3\"]\n",
+            ),
+            ("requirements.txt", "Flask-Limiter>=3\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(manifest), text).unwrap();
+            let deps = crate::dep_manifest::parse_dependencies(dir.path());
+            let p = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
+            assert_eq!(p.hints, ["Flask-Limiter"], "{manifest}: its own spelling");
+            assert_eq!(p.symbols, ["Limiter"], "{manifest}");
+            assert!(p.budget > 0, "{manifest}");
+        }
+        let deps = [crate::dep_manifest::Dependency {
+            name: "foo-bar".into(),
+            language: "javascript".into(),
+            version: None,
+        }];
+        let imports = ["x: import { x } from 'foo_bar'".to_string()];
+        let p = plan_search(&deps, &[], &BTreeMap::new(), &imports, &policy);
+        assert!(p.hints.is_empty(), "{:?}", p.hints);
     }
 
     #[test]
