@@ -142,6 +142,7 @@ fn judge_calls_are_bounded_by_parallel() {
                 .unwrap()
         });
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
     assert_eq!(
         stub.total(),
         8,

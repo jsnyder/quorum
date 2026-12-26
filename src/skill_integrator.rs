@@ -730,11 +730,18 @@ fn axis_within(axis: &Finding, rule: &Finding) -> bool {
 fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
     // A model finding with no axis is the `--deep` agent's (#974).
     let axis_name = axis.originating_skill.as_deref().filter(|s| !s.is_empty());
-    let producer = axis_name.map_or_else(|| "--deep agent".to_owned(), |s| format!("{s} axis"));
-    let axis_name = axis_name.unwrap_or("--deep agent").to_owned();
+    let verified = !axis.is_unverified();
+    let agent = if verified {
+        "--deep agent"
+    } else {
+        "--deep agent, unconfirmed"
+    };
+    let producer = axis_name.map_or_else(|| agent.to_owned(), |s| format!("{s} axis"));
+    let axis_name = axis_name.unwrap_or(agent).to_owned();
 
-    // What the agent could not verify adds its text, never weight (#974).
-    if !axis.is_unverified() {
+    // What the agent could not verify adds its text, labelled, and nothing
+    // that reads as the rule's own: no weight, evidence or fix (#974).
+    if verified {
         if axis.severity > rule.severity {
             rule.severity = axis.severity.clone();
         }
@@ -746,13 +753,16 @@ fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
         if !known.is_empty() {
             rule.confidence = Some(noisy_or(&known) as f32);
         }
-    }
-
-    for ev in &axis.evidence {
-        if !rule.evidence.contains(ev) {
-            rule.evidence.push(ev.clone());
+        for ev in &axis.evidence {
+            if !rule.evidence.contains(ev) {
+                rule.evidence.push(ev.clone());
+            }
+        }
+        if rule.suggested_fix.is_none() {
+            rule.suggested_fix.clone_from(&axis.suggested_fix);
         }
     }
+
     let agreement = sanitize_output(&format!("Also flagged by the {producer}"));
     if !rule.evidence.contains(&agreement) {
         rule.evidence.push(agreement);
@@ -770,10 +780,6 @@ fn absorb_axis_finding(rule: &mut Finding, axis: Finding) {
         )
     };
     rule.description.push_str(&sanitize_output(&trailer));
-
-    if rule.suggested_fix.is_none() {
-        rule.suggested_fix.clone_from(&axis.suggested_fix);
-    }
 
     // The axis finding itself, whole: its producer stays structured.
     rule.folded.push(axis);
@@ -2913,13 +2919,25 @@ mod tests {
     }
 
     /// #974: the `--deep` agent's unverified finding is recorded on the rule
-    /// finding, but does not raise its severity or confidence.
+    /// finding and labelled, but lends it no severity, confidence, evidence or fix.
     #[test]
     fn folding_an_unverified_finding_adds_no_weight() {
         use crate::finding::VerifyVerdict;
-        for (verdict, severity, confidence) in [
-            (VerifyVerdict::Unconfirmed, Severity::Low, Some(0.2)),
-            (VerifyVerdict::Confirmed, Severity::High, Some(0.6)),
+        for (verdict, severity, confidence, producer, kept) in [
+            (
+                VerifyVerdict::Unconfirmed,
+                Severity::Low,
+                Some(0.2),
+                "--deep agent, unconfirmed",
+                false,
+            ),
+            (
+                VerifyVerdict::Confirmed,
+                Severity::High,
+                Some(0.6),
+                "--deep agent",
+                true,
+            ),
         ] {
             let mut rule = rule_finding(RULE_TITLE, 2);
             rule.severity = Severity::Low;
@@ -2927,16 +2945,30 @@ mod tests {
             let mut agent = axis_finding(AXIS_TITLE, 2);
             agent.originating_skill = None;
             agent.confidence = Some(0.5);
+            agent.evidence = vec!["agent evidence".into()];
+            agent.suggested_fix = Some("agent fix".into());
             agent.set_verify_verdict(verdict);
             let mut findings = vec![rule];
             assert_eq!(fold_axes_into_rule_findings(&mut findings, vec![agent]), 1);
             assert_eq!(findings[0].severity, severity, "{verdict:?}");
             assert_eq!(findings[0].confidence, confidence, "{verdict:?}");
+            let f = &findings[0];
             assert!(
-                findings[0]
-                    .evidence
-                    .contains(&"Also flagged by the --deep agent".to_owned())
+                f.evidence
+                    .contains(&format!("Also flagged by the {producer}")),
+                "{:?}",
+                f.evidence
             );
+            assert!(
+                f.description
+                    .contains(&format!("Also flagged by: {producer} (")),
+                "{}",
+                f.description
+            );
+            // Its evidence and fix stay with the folded finding.
+            assert_eq!(f.evidence.contains(&"agent evidence".to_owned()), kept);
+            assert_eq!(f.suggested_fix.is_some(), kept, "{verdict:?}");
+            assert_eq!(f.folded[0].suggested_fix.as_deref(), Some("agent fix"));
         }
     }
 

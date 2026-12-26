@@ -8,7 +8,7 @@
 
 ### Changed
 
-- **`--deep` also runs the local AST checks and ast-grep rules (#974).** It ran only the agent, so a file reviewed with `--deep` silently lost the rule findings a default review shows. A rule and the agent naming the same defect are one finding, and `--judge` and `--judge-model` now work with `--deep`. If the agent fails, the file is still reported as failed, with its rule findings kept. Expect more findings from `--deep` on files that rules match.
+- **`--deep` also runs the local AST checks and ast-grep rules (#974).** It ran only the agent, so a file reviewed with `--deep` silently lost the rule findings a default review shows. A rule and the agent naming the same defect are one finding (what the agent could not confirm is labelled so), and `--judge` and `--judge-model` now work with `--deep`. If the agent fails, the file is still reported as failed, with its rule findings kept. Expect more findings from `--deep` on files that rules match.
 - **`--parallel` also bounds the judge's model calls (#974).** Every file of a run could ask the judge at once.
 
 ### Fixed
