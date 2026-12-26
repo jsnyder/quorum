@@ -2529,7 +2529,9 @@ mod tests {
                 let Some((_, rest)) = line.split_once("quorum ") else {
                     continue;
                 };
-                let command = rest.split(['#', '|', '&', ';', '`']).next().unwrap();
+                // Quoted text is an argument's value: `"Fixed in PR #200"`.
+                let unquoted: String = rest.split('"').step_by(2).collect();
+                let command = unquoted.split(['#', '|', '&', ';', '`']).next().unwrap();
                 let root = super::Args::command();
                 let mut at = &root;
                 for word in command.split_whitespace() {
@@ -2545,7 +2547,7 @@ mod tests {
                             .chain(root.get_arguments())
                             .any(|a| a.get_long() == Some(flag));
                         assert!(
-                            known || ["help", "version"].contains(&flag),
+                            known || flag == "help",
                             "{doc}: `{}` has no --{flag}: {line}",
                             at.get_name()
                         );
