@@ -3856,7 +3856,7 @@ mod tests {
         // Slightly different title -> similarity ~0.83, fp_weight ~0.83.
         store
             .record(&fb(
-                "Function `helper` has cyclomatic complexity 12",
+                "Function `createFood` has cyclomatic complexity 12",
                 "complexity",
                 Verdict::Fp,
             ))
