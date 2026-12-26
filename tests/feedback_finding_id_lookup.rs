@@ -89,8 +89,7 @@ fn a_candidate_row_that_does_not_decode_fails_feedback_with_exit_3() {
 
 #[test]
 fn a_review_log_that_cannot_be_opened_fails_feedback_with_exit_3() {
-    // A schema written by a later quorum is the open failure `initialize`
-    // does not recover from (a damaged file is renamed aside, with a warning).
+    // A schema written by a later quorum is one that `initialize` refuses.
     let (home, _) = seeded_home();
     Connection::open(home.path().join("quorum.db"))
         .unwrap()

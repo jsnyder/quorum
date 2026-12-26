@@ -103,7 +103,8 @@ fn a_damaged_database_stops_the_run_and_is_left_alone() {
         for part in [
             at,
             "is damaged",
-            "First copy",
+            "First stop every running quorum",
+            "before you run quorum again",
             "starts with an empty history",
         ] {
             assert!(stderr.contains(part), "{args:?}: no {part:?} in: {stderr}");

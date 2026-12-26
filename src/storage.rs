@@ -189,11 +189,12 @@ fn archive_path(quorum_home: &Path, file_name: &str) -> std::path::PathBuf {
 fn damaged(quorum_home: &Path) -> String {
     format!(
         "the database in {} is damaged, and quorum left it as it is. \
-         First copy quorum.db, quorum.db-wal and quorum.db-shm (those that exist) to another \
-         folder, then remove the originals: the next run starts with an empty history. To get the \
-         old history back, run `sqlite3 quorum.db .recover | sqlite3 recovered.db` in that \
-         folder and put recovered.db in place as quorum.db. Recorded feedback is in \
-         feedback.jsonl and is not affected",
+         First stop every running quorum, the daemon and MCP server included. Copy quorum.db, \
+         quorum.db-wal and quorum.db-shm (those that exist) to another folder, then remove the \
+         originals: the next run starts with an empty history. To keep the old history, before you \
+         run quorum again run `sqlite3 quorum.db .recover | sqlite3 recovered.db` in that folder \
+         and put recovered.db in place as quorum.db. Recorded feedback is in feedback.jsonl and \
+         is not affected",
         quorum_home.display()
     )
 }
