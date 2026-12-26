@@ -371,13 +371,9 @@ async fn main() -> anyhow::Result<()> {
             // hermetic tests and alternate installs). Falls back to
             // `$HOME/.quorum`, then to `./.quorum` as a last resort.
             let quorum_home = quorum_dir();
-            let storage_handle = quorum::storage::initialize(&quorum_home).unwrap_or_else(|e| {
-                eprintln!(
-                    "warning: failed to initialize storage: {}. Using in-memory database.",
-                    e
-                );
-                quorum::storage::in_memory_handle()
-            });
+            let Some(storage_handle) = storage_or_report(&quorum_home) else {
+                std::process::exit(3);
+            };
 
             // --join-health diagnostic: short-circuit normal dashboard, just
             // report reviews↔feedback finding_id linkage rate. Used to assess
@@ -717,7 +713,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 Err(e) => {
-                    eprintln!("Error: {}", e);
+                    eprintln!("Error: {e:#}");
                     std::process::exit(3);
                 }
             }
@@ -771,51 +767,16 @@ async fn main() -> anyhow::Result<()> {
 ///
 /// Pure function — reads the JSONL files but produces a String rather than
 /// printing, so unit tests can pin the contract on a tempdir fixture.
-fn format_join_health(quorum_home: &std::path::Path) -> String {
+fn format_join_health(quorum_home: &std::path::Path) -> anyhow::Result<String> {
+    use anyhow::Context;
     use std::fmt::Write;
 
-    let storage_handle = match quorum::storage::initialize(quorum_home) {
-        Ok(h) => h,
-        Err(e) => {
-            let mut out = String::new();
-            writeln!(out, "Linkage health").unwrap();
-            writeln!(out, "  ERROR: failed to read reviews: {e}").unwrap();
-            return out;
-        }
-    };
-    let log = review_log::ReviewLog::with_storage(storage_handle);
-    let review_count = match log.count() {
-        Ok(n) => n,
-        Err(e) => {
-            let mut out = String::new();
-            writeln!(out, "Linkage health").unwrap();
-            writeln!(out, "  ERROR: failed to read reviews: {e}").unwrap();
-            return out;
-        }
-    };
-    let finding_ids = match log.load_all_finding_ids() {
-        Ok(ids) => ids,
-        Err(e) => {
-            // Surface the failure rather than rendering a misleading
-            // "0 reviews" line. The diagnostic exists to assess data
-            // health — silent zeros would defeat the point.
-            let mut out = String::new();
-            writeln!(out, "Linkage health").unwrap();
-            writeln!(out, "  ERROR: failed to read reviews: {e}").unwrap();
-            return out;
-        }
-    };
-
-    let store = feedback::FeedbackStore::new(quorum_home.join("feedback.jsonl"));
-    let feedback = match store.load_all() {
-        Ok(f) => f,
-        Err(e) => {
-            let mut out = String::new();
-            writeln!(out, "Linkage health").unwrap();
-            writeln!(out, "  ERROR: failed to read feedback.jsonl: {e}").unwrap();
-            return out;
-        }
-    };
+    let log = review_log::ReviewLog::with_storage(quorum::storage::initialize(quorum_home)?);
+    let review_count = log.count().context("failed to read reviews")?;
+    let finding_ids = log
+        .load_all_finding_ids()
+        .context("failed to read reviews")?;
+    let feedback = feedback::FeedbackStore::new(quorum_home.join("feedback.jsonl")).load_all()?;
 
     let stats = analytics::linkage_stats_from_ids(&finding_ids, &feedback);
     let total_findings = finding_ids.len();
@@ -855,7 +816,7 @@ fn format_join_health(quorum_home: &std::path::Path) -> String {
         )
         .unwrap();
     }
-    out
+    Ok(out)
 }
 
 /// `quorum stats --join-health` — diagnostic that reports the
@@ -863,11 +824,19 @@ fn format_join_health(quorum_home: &std::path::Path) -> String {
 /// per-finding precision math (Phase A headline trend) is trustworthy or
 /// should fall back to entry-level with a banner.
 ///
-/// Exit code is always 0 — this is a diagnostic, not a check. A low
-/// linkage rate is a real-world condition during rollout, not a failure.
+/// A low linkage rate exits 0: it is a condition to report, not a failure.
+/// Data that cannot be read exits 3 (#980).
 fn run_join_health(quorum_home: &std::path::Path) -> i32 {
-    print!("{}", format_join_health(quorum_home));
-    0
+    match format_join_health(quorum_home) {
+        Ok(report) => {
+            print!("{report}");
+            0
+        }
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            3
+        }
+    }
 }
 
 /// Translate clap args for `quorum context ...` into a `ContextCmd` and run
@@ -3694,6 +3663,24 @@ mod skill_integration_tests {
     }
 }
 
+/// #980: open `quorum.db`, or print why it cannot be opened and give `None`,
+/// after which the caller exits 3. An in-memory stand-in lost the review's
+/// record and the finding ids later feedback links to, and `stats` reported
+/// zero reviews from it.
+fn storage_or_report(qhome: &std::path::Path) -> Option<quorum::storage::StorageHandle> {
+    match quorum::storage::initialize(qhome) {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            eprintln!(
+                "Error: cannot open {}: {e:#}\n\
+                 Fix the cause above, or point QUORUM_HOME at a directory quorum can write to.",
+                qhome.join("quorum.db").display()
+            );
+            None
+        }
+    }
+}
+
 /// #757: pass a calibrator state file result through, or print the error
 /// with its way out (worded in the lib, the same for every caller) and give
 /// `None`, after which the caller exits 3.
@@ -3985,13 +3972,9 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     // stats/feedback. Without this, `review` could ingest from one inbox
     // and calibrate against a different feedback log (#95 review feedback).
     let qhome = quorum_dir();
-    let storage_handle = quorum::storage::initialize(&qhome).unwrap_or_else(|e| {
-        eprintln!(
-            "warning: failed to initialize storage: {}. Using in-memory database.",
-            e
-        );
-        quorum::storage::in_memory_handle()
-    });
+    let Some(storage_handle) = storage_or_report(&qhome) else {
+        return 3;
+    };
     let feedback_path = qhome.join("feedback.jsonl");
     // The related diff (#928): QUORUM_RELATED_DIFF=1, every mode. Read once
     // per run; a value other than 0 or 1 is exit 3.
@@ -4023,7 +4006,17 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
     };
 
     let feedback_store = feedback::FeedbackStore::new(feedback_path.clone());
-    let feedback_entries = feedback_store.load_all().unwrap_or_default();
+    let feedback_entries = match feedback_store.load_all() {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!(
+                "Error: cannot read recorded feedback: {e:#}\n\
+                 Nothing was reviewed. Make {} readable, or move it aside to review without it.",
+                feedback_path.display()
+            );
+            return 3;
+        }
+    };
     if !feedback_entries.is_empty() {
         tracing::debug!(entries = feedback_entries.len(), "loaded feedback entries");
     }
@@ -9117,7 +9110,7 @@ mod join_health_tests {
     #[test]
     fn join_health_empty_dir_reports_no_feedback() {
         let dir = TempDir::new().unwrap();
-        let out = format_join_health(dir.path());
+        let out = format_join_health(dir.path()).unwrap();
         assert!(out.contains("Linkage health"));
         assert!(out.contains("Reviews: 0"));
         assert!(out.contains("Feedback: 0"));
@@ -9145,7 +9138,7 @@ mod join_health_tests {
             ],
         );
 
-        let out = format_join_health(dir.path());
+        let out = format_join_health(dir.path()).unwrap();
         assert!(out.contains("Reviews: 1 with 1 findings"), "got:\n{out}");
         assert!(
             out.contains("Feedback: 2 entries (1 linked, 1 unlinked legacy)"),
@@ -9168,15 +9161,8 @@ mod join_health_tests {
         std::fs::write(dir.path().join("quorum.db"), b"not a database").unwrap();
         std::fs::create_dir(dir.path().join("quorum.db.corrupt")).unwrap();
 
-        let out = format_join_health(dir.path());
-        assert!(
-            out.to_lowercase().contains("error"),
-            "must surface read failure; got:\n{out}"
-        );
-        assert!(
-            !out.contains("Reviews: 0 with"),
-            "must not falsely report empty dataset; got:\n{out}"
-        );
+        let read = format_join_health(dir.path());
+        assert!(read.is_err(), "must surface read failure; got: {read:?}");
     }
 
     #[test]
@@ -9206,7 +9192,7 @@ mod join_health_tests {
         let fb_refs: Vec<&str> = fb_lines.iter().map(|s| s.as_str()).collect();
         write_jsonl(dir.path(), "feedback.jsonl", &fb_refs);
 
-        let out = format_join_health(dir.path());
+        let out = format_join_health(dir.path()).unwrap();
         assert!(
             out.contains("below 85% threshold"),
             "84.5% must trigger fallback banner; got:\n{out}"
@@ -9241,7 +9227,7 @@ mod join_health_tests {
         let fb_refs: Vec<&str> = fb_lines.iter().map(|s| s.as_str()).collect();
         write_jsonl(dir.path(), "feedback.jsonl", &fb_refs);
 
-        let out = format_join_health(dir.path());
+        let out = format_join_health(dir.path()).unwrap();
         assert!(out.contains("90%"), "rate must show as 90%: got:\n{out}");
         assert!(
             !out.contains("below 85% threshold"),
