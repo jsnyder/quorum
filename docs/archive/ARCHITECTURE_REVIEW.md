@@ -2,7 +2,7 @@
 
 **Date**: 2026-03-25
 **Reviewer**: GPT-5.4 (via PAL)
-**Scope**: Current implementation vs original ARCHITECTURE.md vision
+**Scope**: Current implementation vs the original proposal ([2026-03-23-port-proposal.md](2026-03-23-port-proposal.md))
 
 ## Phase Completion
 
