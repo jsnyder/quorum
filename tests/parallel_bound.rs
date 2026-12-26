@@ -115,6 +115,46 @@ fn deep_parallel_two_over_four_files_never_has_more_than_two_model_calls_in_flig
     assert!(peak >= 2, "--deep files ran one at a time");
 }
 
+/// #974: the judge's calls count too. They took no permit, so every file of
+/// a `--parallel` run could ask the judge at once.
+#[test]
+fn judge_calls_are_bounded_by_parallel() {
+    if !support::require_ast_grep("no rule hit reaches the judge") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let files = small_files(tmp.path(), 4);
+    let home = tempfile::tempdir().unwrap();
+    let rules = home.path().join(".quorum/rules/rust");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::write(
+        rules.join("qh-probe.yml"),
+        "id: qh-probe\nlanguage: Rust\nseverity: warning\nmessage: \"qh-probe fired\"\n\
+         rule:\n  pattern: $A.len()\nmetadata:\n  precision: speculative\n  judge: optional\n",
+    )
+    .unwrap();
+    let (out, stub) =
+        support::with_cassette_in_flight(home.path(), "judge_tp_dual_shape", HOLD, |mut cmd| {
+            cmd.args(["review", "--json", "--skip-context7", "--judge"])
+                .args(["--axes", "correctness", "--parallel", "2"])
+                .args(&files)
+                .output()
+                .unwrap()
+        });
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(matches!(out.status.code(), Some(0..=2)), "{stderr}");
+    assert_eq!(
+        stub.total(),
+        8,
+        "a judge and an axis call per file: {stderr}"
+    );
+    let peak = stub.max_in_flight();
+    assert_eq!(
+        peak, 2,
+        "--parallel 2 had {peak} model calls in flight: {stderr}"
+    );
+}
+
 #[test]
 fn a_single_file_parallel_one_run_sends_its_context7_searches_one_at_a_time() {
     let proj = tempfile::tempdir().unwrap();

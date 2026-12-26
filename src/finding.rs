@@ -237,8 +237,9 @@ pub struct Finding {
     /// for now for consumers that read titles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_verdict: Option<VerifyVerdict>,
-    /// Axis findings folded into this rule finding because they describe
-    /// the same defect on its lines (#829), as they were before the fold.
+    /// Axis (or `--deep` agent, #974) findings folded into this rule finding
+    /// because they describe the same defect on its lines (#829), as they
+    /// were before the fold.
     /// Kept whole so their producer stays structured: the review record
     /// writes each one's attribution, so a verdict still reaches the axis.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

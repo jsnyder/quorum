@@ -2227,12 +2227,12 @@ fn settle_file_findings(
     // #829: fold each axis finding into the rule finding it duplicates, once
     // every finding has been hidden or suppressed on its own terms: a
     // suppression naming only one of the two must not reach the other.
-    // Only the skill executor sets `originating_skill`, so this folds axis
-    // findings and nothing else.
-    let (axis, mut kept): (Vec<_>, Vec<_>) = sup
-        .kept
-        .into_iter()
-        .partition(|f| f.originating_skill.is_some());
+    // Only the skill executor sets `originating_skill`. On a `--deep` file
+    // every model finding is the agent's (#974).
+    let (axis, mut kept): (Vec<_>, Vec<_>) = sup.kept.into_iter().partition(|f| {
+        f.originating_skill.is_some()
+            || (result.deep && matches!(f.source, finding::Source::Llm(_)))
+    });
     quorum::skill_integrator::fold_axes_into_rule_findings(&mut kept, axis);
     result.findings = kept;
     result.suppressed += sup.suppressed.len();
@@ -2302,12 +2302,15 @@ struct DeepSettings {
 }
 
 /// One file's `--deep` review, on the sequential and the parallel path: what
-/// the agent is given, then the loop. The findings are grounded, stamped and
-/// calibrated like the axes' (#693, #838); returned with them, how many the
-/// calibrator suppressed. An error is a file whose diff view cannot be built;
-/// nothing was sent.
+/// the agent is given, then the loop. Its findings are grounded, stamped and
+/// calibrated like the axes' (#693, #838) and added to `result`, the file's
+/// rule findings (#974); `settle_file_findings` folds those that name the
+/// same defect. An agent that failed is a failed model call of `result`,
+/// which keeps the rule findings. An error is a file whose diff view cannot
+/// be built; nothing was sent.
 #[allow(clippy::too_many_arguments)]
 fn deep_review(
+    mut result: pipeline::FileReviewResult,
     file_path: &std::path::Path,
     source: &str,
     lang: Option<parser::Language>,
@@ -2317,7 +2320,7 @@ fn deep_review(
     exclusions: &std::sync::Arc<tools::ModelExclusions>,
     settings: DeepSettings,
     client: &dyn agent::AgentReviewer,
-) -> anyhow::Result<(agent::AgentOutcome, usize)> {
+) -> anyhow::Result<pipeline::FileReviewResult> {
     let tools = deep_tools(file_path, exclusions, settings.find_definition);
     let config = agent::AgentConfig {
         whole_diff: pipeline_cfg.section_for(file_path),
@@ -2330,7 +2333,7 @@ fn deep_review(
     let view = review_view_for(file_path, source, lang, parse_cache, pipeline_cfg)?;
     let (code, view) = deep_input(view.as_ref(), source);
     let file_display = file_path.to_string_lossy();
-    let mut outcome = agent::agent_loop(
+    let outcome = agent::agent_loop(
         &code,
         &file_display,
         view.as_ref(),
@@ -2339,42 +2342,64 @@ fn deep_review(
         &tools,
         &config,
     );
-    let mut suppressed = 0;
-    outcome.findings = outcome.findings.map(|findings| {
-        // It builds no hydration context, so only the file itself counts.
-        let (findings, dropped) = pipeline::finish_integrated_findings(
-            findings,
-            source,
-            None,
-            pipeline_cfg,
-            &file_display,
-        );
-        suppressed = dropped;
-        findings
-    });
-    Ok((outcome, suppressed))
+    result.deep = true;
+    result.usage = outcome.usage;
+    result.deep_verdicts = outcome.verdicts;
+    match outcome.findings {
+        Ok(findings) => {
+            // It builds no hydration context, so only the file itself counts.
+            let (findings, dropped) = pipeline::finish_integrated_findings(
+                findings,
+                source,
+                None,
+                pipeline_cfg,
+                &file_display,
+            );
+            result.findings.extend(findings);
+            result.suppressed += dropped;
+        }
+        Err(e) => result
+            .failed_model_calls
+            .push(deep_review_failed(&file_display, &e)),
+    }
+    Ok(result)
+}
+
+/// A file's local AST checks and ast-grep rules, with `--judge` when asked:
+/// the pipeline with no reviewer, as the axes route runs it. `--deep` runs it
+/// before the agent (#974), so a rules directory that cannot be read fails
+/// the file before any agent turn is paid for.
+async fn rule_findings(
+    file_path: &std::path::Path,
+    source: &str,
+    lang: Option<parser::Language>,
+    parse_cache: &cache::ParseCache,
+    pipeline_cfg: &PipelineConfig,
+) -> anyhow::Result<pipeline::FileReviewResult> {
+    match lang {
+        Some(l) => {
+            pipeline::review_source(file_path, source, l, None, pipeline_cfg, Some(parse_cache))
+                .await
+        }
+        None => pipeline::review_file(file_path, source, None, None, pipeline_cfg).await,
+    }
 }
 
 /// #810: a `--deep` review that failed is a failed file. It used to fall
 /// back to a standard review with a warning, so the run read as complete
 /// although the review asked for never ran. Prints the failure's kind and
 /// the provider's message (redacted and capped) once, and returns the
-/// reason the file is recorded with in `_meta.incomplete.files_failed`.
-fn deep_review_failed(
-    file_path: &std::path::Path,
-    e: &anyhow::Error,
-    model_calls_failed: &std::sync::atomic::AtomicUsize,
-) -> anyhow::Error {
-    model_calls_failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// label the file is recorded with in `_meta.incomplete.files_failed`.
+fn deep_review_failed(file: &str, e: &anyhow::Error) -> String {
     let (kind, detail) = quorum::skill_executor::describe_call_failure(e);
     eprintln!(
         "Error: --deep review of {} failed ({kind}): {detail}",
-        redact::for_log(&file_path.display().to_string(), 1024)
+        redact::for_log(file, 1024)
     );
-    anyhow::anyhow!("--deep review failed ({kind}); no standard review was run in its place")
+    format!("{file}: --deep review failed ({kind}); only local rule findings are shown")
 }
 
-/// The single-prompt model calls of `result` that failed (#809), recorded
+/// The model calls of `result` that failed (#809; an agent loop, #974), recorded
 /// as failed files: the run exits 3 and `_meta.incomplete` names them. The
 /// completed part of the file's review is still shown.
 fn record_failed_model_calls(
@@ -2393,29 +2418,24 @@ fn record_failed_model_calls(
     }
 }
 
-/// Already finished findings as a file result, for `settle_file_findings`:
-/// a deep review's (grounded, `in_diff`-stamped and calibrated by
-/// `pipeline::finish_integrated_findings`, #838; `usage` is what the
-/// agent's turns spent, #870) and a daemon review's (#786, stamped by the
-/// daemon; no model call here, so no usage). `suppressed` is what
-/// calibration removed.
+/// A daemon review's findings as a file result, for `settle_file_findings`
+/// (#786): stamped by the daemon; no model call here, so no usage.
 fn file_result_from_findings(
     findings: Vec<finding::Finding>,
     file_display: &str,
-    suppressed: usize,
-    usage: llm_client::TokenUsage,
 ) -> pipeline::FileReviewResult {
     pipeline::FileReviewResult {
         file_path: file_display.to_owned(),
         findings,
-        usage,
-        suppressed,
+        usage: Default::default(),
+        suppressed: 0,
         hidden_out_of_diff: Vec::new(),
         context_telemetry: None,
         enrichment_metrics: Default::default(),
         judge_metrics: Default::default(),
         failed_model_calls: Vec::new(),
         deep_verdicts: Default::default(),
+        deep: false,
     }
 }
 
@@ -4539,35 +4559,31 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 && !deep_excluded
                 && let Some(client) = skill_adapter.as_ref()
             {
-                let (outcome, cal_suppressed) = match deep_review(
-                    file_path,
-                    &source,
-                    lang,
-                    &parse_cache,
-                    &pipeline_cfg,
-                    &repo_scopes,
-                    &deep_exclusions,
-                    deep_settings,
-                    client,
-                ) {
-                    Ok(reviewed) => reviewed,
-                    Err(e) => {
-                        progress.clear_line();
-                        eprintln!("Error: {e}");
-                        had_errors = true;
-                        failed_files.push(quorum::redact::for_log(&e.to_string(), 300));
-                        continue;
-                    }
-                };
-                match outcome.findings {
-                    Ok(findings) => {
-                        let mut result = file_result_from_findings(
-                            findings,
-                            &file_display,
-                            cal_suppressed,
-                            outcome.usage,
+                let reviewed = rule_findings(file_path, &source, lang, &parse_cache, &pipeline_cfg)
+                    .await
+                    .and_then(|rules| {
+                        deep_review(
+                            rules,
+                            file_path,
+                            &source,
+                            lang,
+                            &parse_cache,
+                            &pipeline_cfg,
+                            &repo_scopes,
+                            &deep_exclusions,
+                            deep_settings,
+                            client,
+                        )
+                    });
+                match reviewed {
+                    Ok(mut result) => {
+                        let deep_failed = !result.failed_model_calls.is_empty();
+                        record_failed_model_calls(
+                            &result,
+                            &mut had_errors,
+                            &mut failed_files,
+                            &model_calls_failed,
                         );
-                        result.deep_verdicts = outcome.verdicts;
                         let suppressed = settle_file_findings(
                             &mut result,
                             file_path,
@@ -4605,17 +4621,20 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                         // Before #639 this path never pushed a result, so
                         // `--deep --json` on one file printed no findings.
                         file_results.push(result);
-                        deep_llm_ran.store(true, std::sync::atomic::Ordering::Relaxed);
-                        continue;
+                        deep_llm_ran.fetch_or(!deep_failed, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => {
                         progress.clear_line();
-                        let e = deep_review_failed(file_path, &e, &model_calls_failed);
+                        eprintln!("Error: Review failed for {}: {e}", file_path.display());
                         had_errors = true;
-                        failed_files.push(format!("{}: {e}", file_path.display()));
-                        continue;
+                        failed_files.push(format!(
+                            "{}: {}",
+                            file_path.display(),
+                            quorum::redact::for_log(&e.to_string(), 300)
+                        ));
                     }
                 }
+                continue;
             }
 
             // Run pipeline: full (AST + LLM) for supported languages, LLM-only for others.
@@ -4909,7 +4928,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
             let skill_cells_total = skill_cells_total.clone();
             let failed_cells = failed_cells.clone();
             let deep_llm_ran = deep_llm_ran.clone();
-            let model_calls_failed = model_calls_failed.clone();
             let repo_scopes = repo_scopes.clone();
             let deep_exclusions = deep_exclusions.clone();
             let cache_warmup = cache_warmup.clone();
@@ -4935,7 +4953,6 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                     }
                 };
                 let lang = parser::Language::from_path(&file_path);
-                let file_display = file_path.to_string_lossy().to_string();
                 let parse_cache = cache::ParseCache::new(128);
 
                 // #890: as on the sequential path.
@@ -4950,55 +4967,49 @@ async fn run_review(opts: cli::ReviewOpts) -> i32 {
                 {
                     // #849: every agent turn takes a permit of the run's semaphore.
                     let client = BoundedClient::new(client.clone(), &pipeline_cfg, cache_warmup.clone());
-                    let (outcome, cal_suppressed) = match deep_review(
-                        &file_path,
-                        &source,
-                        lang,
-                        &parse_cache,
-                        &pipeline_cfg,
-                        &repo_scopes,
-                        &deep_exclusions,
-                        deep_settings,
-                        &client,
-                    ) {
-                        Ok(reviewed) => reviewed,
-                        Err(e) => return (idx, Err(e)),
-                    };
-                    match outcome.findings {
-                        Ok(findings) => {
-                            let mut result = file_result_from_findings(
-                                findings,
-                                &file_display,
-                                cal_suppressed,
-                                outcome.usage,
-                            );
-                            result.deep_verdicts = outcome.verdicts;
-                            let suppressed = settle_file_findings(
-                                &mut result,
+                    let reviewed = tokio::runtime::Handle::current()
+                        .block_on(rule_findings(
+                            &file_path,
+                            &source,
+                            lang,
+                            &parse_cache,
+                            &pipeline_cfg,
+                        ))
+                        .and_then(|rules| {
+                            deep_review(
+                                rules,
                                 &file_path,
                                 &source,
                                 lang,
                                 &parse_cache,
-                                hide_out_of_diff
-                                    .then_some(pipeline_cfg.diff_ranges.as_ref())
-                                    .flatten(),
-                                &repo_scopes.suppress_rules_for(&file_path, &suppress_rules),
-                            );
-                            // See `deep_llm_ran` below.
-                            deep_llm_ran.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return (idx, Ok((result, suppressed)));
-                        }
-                        Err(e) => {
-                            return (
-                                idx,
-                                Err(deep_review_failed(
-                                    &file_path,
-                                    &e,
-                                    &model_calls_failed,
-                                )),
-                            );
-                        }
-                    }
+                                &pipeline_cfg,
+                                &repo_scopes,
+                                &deep_exclusions,
+                                deep_settings,
+                                &client,
+                            )
+                        });
+                    let mut result = match reviewed {
+                        Ok(result) => result,
+                        Err(e) => return (idx, Err(e)),
+                    };
+                    let suppressed = settle_file_findings(
+                        &mut result,
+                        &file_path,
+                        &source,
+                        lang,
+                        &parse_cache,
+                        hide_out_of_diff
+                            .then_some(pipeline_cfg.diff_ranges.as_ref())
+                            .flatten(),
+                        &repo_scopes.suppress_rules_for(&file_path, &suppress_rules),
+                    );
+                    // See `deep_llm_ran` below.
+                    deep_llm_ran.fetch_or(
+                        result.failed_model_calls.is_empty(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    return (idx, Ok((result, suppressed)));
                 }
 
                 // Standard review path. When skills are active, suppress single-prompt LLM.
@@ -6518,12 +6529,7 @@ fn run_review_via_daemon(opts: &cli::ReviewOpts) -> i32 {
                         // change are hidden here, and the repository's
                         // suppressions applied, in the one settle step.
                         let file_str = file_path.to_string_lossy();
-                        let mut settled = file_result_from_findings(
-                            review.findings,
-                            &file_str,
-                            0,
-                            Default::default(),
-                        );
+                        let mut settled = file_result_from_findings(review.findings, &file_str);
                         settle_file_findings(
                             &mut settled,
                             file_path,

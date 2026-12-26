@@ -19,11 +19,12 @@ const CANDIDATES_MARKER: &str = "list every suspected defect";
 /// From the system-prompt line candidates mode adds (`NOTES_INSTRUCTION`).
 const NOTES_MARKER: &str = "also write a short note in the same message";
 
+/// No rule matches it, so every finding is the agent's (#974).
 fn subject(dir: &std::path::Path) -> std::path::PathBuf {
     let p = dir.join("a.rs");
     std::fs::write(
         &p,
-        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().unwrap()\n}\n",
+        "fn changed(text: &str) -> i32 {\n    text.parse::<i32>().expect(\"a numeric argument\")\n}\n",
     )
     .unwrap();
     p
