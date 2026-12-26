@@ -1,4 +1,3 @@
-/// Stats dashboard -- reads local data files and computes metrics.
 use crate::analytics;
 use crate::dimensions::{self, ContextDimensionSlice, DimensionSlice, FileHotspotRow};
 use crate::feedback::FeedbackStore;
@@ -7,6 +6,8 @@ use crate::glyphs;
 use crate::output::Style;
 use crate::review_log::ReviewLog;
 use crate::telemetry::TelemetryStore;
+/// Stats dashboard -- reads local data files and computes metrics.
+use anyhow::Context;
 
 /// Highlights cap: we show the most active slices, trimmed hard to keep the
 /// default dashboard compact. Callers wanting everything use --by-repo etc.
@@ -350,7 +351,9 @@ pub fn compute_report(
 
     // Telemetry: last 7 days
     let since_7d = chrono::Utc::now() - chrono::Duration::days(7);
-    let recent = telemetry_store.load_since(since_7d)?;
+    let recent = telemetry_store
+        .load_since(since_7d)
+        .context("cannot read the last week's telemetry from quorum.db")?;
     let reviews_7d = recent.len();
     let tokens_in_7d: u64 = recent.iter().map(|e| e.tokens_in).sum();
     let tokens_out_7d: u64 = recent.iter().map(|e| e.tokens_out).sum();
