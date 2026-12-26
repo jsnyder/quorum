@@ -2303,20 +2303,21 @@ fn beside_binary_dir(
 }
 
 /// What `--deep` sends for a file: its diff view and the view's metadata
-/// under `--diff-file` (#767), else the plain source.
+/// under `--diff-file` (#767), else the whole source, numbered as the view
+/// and `read_file` are (#975).
 fn deep_input<'a>(
     view: Option<&'a quorum::focus::FocusedView>,
-    source: &'a str,
-) -> (&'a str, Option<agent::AgentView<'a>>) {
+    source: &str,
+) -> (std::borrow::Cow<'a, str>, Option<agent::AgentView<'a>>) {
     match view {
         Some(v) => (
-            v.code_part(),
+            v.code_part().into(),
             Some(agent::AgentView {
                 meta: v.into(),
                 change: v.change_part(),
             }),
         ),
-        None => (source, None),
+        None => (quorum::focus::number_lines(source).into(), None),
     }
 }
 
@@ -2361,7 +2362,7 @@ fn deep_review(
     let (code, view) = deep_input(view.as_ref(), source);
     let file_display = file_path.to_string_lossy();
     let mut outcome = agent::agent_loop(
-        code,
+        &code,
         &file_display,
         view.as_ref(),
         client,

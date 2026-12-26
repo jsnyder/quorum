@@ -19,6 +19,9 @@ pub const SANDBOX_TAGS: &[&str] = &[
     "retrieved_reference",
     "untrusted_code",
     "tool_output",
+    // The agent loop's wrappers (#975).
+    "code_under_review",
+    "file_listing",
     "skill_instructions",
     "code_to_review",
     // #546: the judge's findings array. `evidence` is verbatim matched source,
@@ -49,7 +52,8 @@ pub const SANDBOX_TAGS: &[&str] = &[
 /// canonical closing tag, even though strict XML parsers wouldn't:
 /// - ASCII case-insensitive on the tag name
 /// - Optional ASCII whitespace inside the brackets (e.g. `</tag >`,
-///   `</tag\t>`, `</  tag  >`)
+///   `</tag\t>`, `</  tag  >`, `< /tag>`)
+/// - Anything after a closing tag's name (`</tag x>`, `</tag/>`)
 ///
 /// Non-sandbox tags (e.g. `</div>`) pass through unchanged.
 pub fn defang_sandbox_tags(s: &str) -> String {
@@ -71,11 +75,16 @@ fn defang_closing_tags(s: &str, tags: &[&str]) -> String {
     while i < bytes.len() {
         // Look for `<` or `</`.
         if bytes[i] == b'<' {
-            let closing = i + 1 < bytes.len() && bytes[i + 1] == b'/';
-            // Skip optional whitespace after `<` or `</`.
-            let mut j = if closing { i + 2 } else { i + 1 };
-            while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
-                j += 1;
+            let skip_whitespace = |mut at: usize| {
+                while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                at
+            };
+            let mut j = skip_whitespace(i + 1);
+            let closing = bytes.get(j) == Some(&b'/');
+            if closing {
+                j = skip_whitespace(j + 1);
             }
             // Read the tag name (ASCII alnum + underscore).
             let name_start = j;
@@ -87,10 +96,7 @@ fn defang_closing_tags(s: &str, tags: &[&str]) -> String {
             let name = &s[name_start..j];
             if !name.is_empty() {
                 // Skip optional whitespace before `>`.
-                let mut k = j;
-                while k < bytes.len() && (bytes[k] as char).is_ascii_whitespace() {
-                    k += 1;
-                }
+                let k = skip_whitespace(j);
                 if k < bytes.len() && bytes[k] == b'>' {
                     let lower_name = name.to_ascii_lowercase();
                     if tags.contains(&lower_name.as_str()) {
@@ -100,6 +106,15 @@ fn defang_closing_tags(s: &str, tags: &[&str]) -> String {
                         i = k + 1;
                         continue;
                     }
+                } else if closing
+                    && (k > j || bytes.get(k) == Some(&b'/'))
+                    && tags.contains(&name.to_ascii_lowercase().as_str())
+                {
+                    // `</tag x>` and `</tag/>` read as closers too (#975).
+                    out.push_str("</\u{200B}");
+                    out.push_str(name);
+                    i = j;
+                    continue;
                 }
             }
         }

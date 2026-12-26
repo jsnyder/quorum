@@ -23,7 +23,8 @@ const RENDERERS: &[&str] = &["diff_view(", "whole_view(", "hunks_for_file("];
 /// focus.rs is `wrap_code_to_review`, for a file sent with no view (no
 /// diff); anything else numbering lines is building a view of its own.
 const NUMBER_LINES: &str = "number_lines(";
-const NUMBER_LINES_CALLER: &str = "skill_prompt_defense.rs";
+/// The axes' code block, and `deep_input` for `--deep` without a diff (#975).
+const NUMBER_LINES_CALLERS: [&str; 2] = ["skill_prompt_defense.rs", "main.rs"];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -99,7 +100,7 @@ fn diff_views_are_built_only_in_change_view() {
         });
         let src = cut.map_or(src.as_str(), |(i, _)| &src[..i]);
         let numbering = call_sites(src, NUMBER_LINES).len();
-        let allowed = usize::from(file.ends_with(NUMBER_LINES_CALLER));
+        let allowed = usize::from(NUMBER_LINES_CALLERS.iter().any(|c| file.ends_with(c)));
         if numbering != allowed {
             stray.push(format!(
                 "{}: {numbering} {NUMBER_LINES} call(s), {allowed} allowed",
