@@ -527,8 +527,8 @@ fn calibrate_core_decision(
             None => p_real < rs.threshold,
         };
         // #973: every input to the score is a group label (category, file
-        // type, model). A `confirmed` verdict is about this finding's code,
-        // so the group does not outvote it.
+        // type, model and the like). A `confirmed` verdict is about this
+        // finding's code, so the group does not outvote it.
         let confirmed = finding.verify_verdict == Some(crate::finding::VerifyVerdict::Confirmed);
         let disputed = below && !confirmed && finding.category != Category::Security;
         if disputed {
