@@ -82,7 +82,7 @@ If an API key is configured, quorum sends the code to a language model for a col
 
 **Secret redaction** strips API keys, passwords, and tokens from the code before it leaves the machine. Seven regex patterns run against the source, the hydration context, and any auto-calibration output. Redaction is always on.
 
-**Few-shot feedback injection** queries the feedback store for past findings on similar code. It selects up to three precedents — a mix of true positives and false positives — and injects them into the prompt. True positives teach the model what the team cares about. False positives teach it what not to flag. An explicit instruction prevents the model from anchoring on the examples.
+**Few-shot feedback injection** queries the feedback store for past findings on similar code. It selects up to three precedents with a similarity of at least 0.65 — a mix of true positives and false positives — and injects them into the prompt. True positives teach the model what the team cares about. False positives teach it what not to flag. An explicit instruction prevents the model from anchoring on the examples.
 
 The model returns a JSON array of findings, each with title, description, severity, category, and line range. A parser recovers from markdown fences, control characters, and malformed JSON that reasoning models sometimes emit.
 
@@ -124,7 +124,7 @@ For each merged finding, the calibrator retrieves the most similar past verdicts
 
 **Semantic retrieval** (preferred) embeds finding titles with BGE small (bge-small-en-v1.5) and searches by cosine similarity. The threshold is 0.75 — high enough to avoid false associations, since BGE embeddings cluster tightly in positive space.
 
-**Jaccard fallback** computes word overlap between finding titles. The threshold is 0.5. This path activates when the embedding model is unavailable.
+**Jaccard fallback** computes word overlap between finding titles. The threshold is 0.5. With `--fast`, or when the embedding model is unavailable, BM25 ranks the verdicts and the similarity is the share of the past title's words found in the finding, with a threshold of 0.72.
 
 Each retrieved verdict carries a weight:
 

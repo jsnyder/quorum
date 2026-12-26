@@ -1,6 +1,6 @@
 //! Feedback index for semantic precedent retrieval.
 //! When embeddings feature is enabled, uses vector similarity.
-//! Falls back to word Jaccard when embeddings not available.
+//! Without them BM25 ranks and shared title words score; word Jaccard is last.
 
 use crate::feedback::{FeedbackEntry, FeedbackStore};
 #[cfg(feature = "embeddings")]
@@ -8,6 +8,10 @@ use crate::patterns;
 
 pub struct SimilarEntry {
     pub entry: FeedbackEntry,
+    /// How alike the two are on a fixed scale, never relative to the best
+    /// match found (#979): the cosine with embeddings; ranked by BM25 alone, the
+    /// share of the past title's words that are in the query; without either,
+    /// word overlap and category.
     pub similarity: f32,
 }
 
@@ -309,7 +313,8 @@ impl FeedbackIndex {
     /// Reciprocal Rank Fusion over BM25 + embedding result lists.
     /// Standard k=60. Pulls a deeper candidate pool per method (3×top_k) so
     /// the tail of each retriever gets a chance to surface items the other
-    /// missed.
+    /// missed. The fusion decides which entries are returned and in what order;
+    /// `similarity` is each one's cosine.
     #[cfg(feature = "embeddings")]
     fn find_similar_hybrid_rrf(
         &mut self,
@@ -335,31 +340,31 @@ impl FeedbackIndex {
         // Embedding ranked list → (entry_index, rank). Use index-preserving
         // helper so we never misattribute ranks when two entries share the
         // same (title, category, timestamp).
-        let embed_ranked: Vec<(u32, usize)> = self
-            .embed_rank_indices(finding_title, category, pool)
-            .into_iter()
+        let by_cosine = self.embed_rank_indices(finding_title, category, self.entries.len());
+        let embed_ranked = by_cosine
+            .iter()
+            .take(pool)
             .enumerate()
-            .map(|(rank, (idx, _sim))| (idx as u32, rank))
-            .collect();
+            .map(|(rank, (idx, _sim))| (*idx as u32, rank));
 
         // Accumulate RRF scores keyed by entry index.
         let mut scores: std::collections::HashMap<u32, f32> = std::collections::HashMap::new();
-        for (id, rank) in bm25_ranked.iter().chain(embed_ranked.iter()) {
-            *scores.entry(*id).or_insert(0.0) += 1.0 / (K + *rank as f32 + 1.0);
+        for (id, rank) in bm25_ranked.into_iter().chain(embed_ranked) {
+            *scores.entry(id).or_insert(0.0) += 1.0 / (K + rank as f32 + 1.0);
         }
 
         let mut fused: Vec<(u32, f32)> = scores.into_iter().collect();
         fused.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-        // Normalize fused scores to [0, 1] for calibrator threshold compatibility.
-        let max = fused.first().map(|(_, s)| *s).unwrap_or(1e-6).max(1e-6);
+        let cosine: std::collections::HashMap<usize, f32> = by_cosine.into_iter().collect();
         fused
             .into_iter()
             .take(top_k)
-            .filter_map(|(id, s)| {
-                self.entries.get(id as usize).map(|e| SimilarEntry {
-                    entry: e.clone(),
-                    similarity: (s / max).clamp(0.0, 1.0),
+            .filter_map(|(id, _)| {
+                let id = id as usize;
+                Some(SimilarEntry {
+                    entry: self.entries.get(id)?.clone(),
+                    similarity: *cosine.get(&id)?,
                 })
             })
             .collect()
@@ -375,24 +380,16 @@ impl FeedbackIndex {
             Some(e) => e,
             None => return Vec::new(),
         };
-        // Fetch a few more than top_k so normalization is stable.
-        let results = engine.search(finding_title, top_k.max(1));
-        if results.is_empty() {
-            return Vec::new();
-        }
-        let max_score = results
-            .iter()
-            .map(|r| r.score)
-            .fold(f32::MIN, f32::max)
-            .max(1e-6);
-        results
+        // BM25 scores have no fixed scale, so they only rank.
+        engine
+            .search(finding_title, top_k.max(1))
             .into_iter()
             .filter_map(|r| {
                 self.entries
                     .get(r.document.id as usize)
                     .map(|e| SimilarEntry {
                         entry: e.clone(),
-                        similarity: (r.score / max_score).clamp(0.0, 1.0),
+                        similarity: title_coverage(&e.finding_title, finding_title),
                     })
             })
             .collect()
@@ -482,7 +479,11 @@ impl FeedbackIndex {
             .expect("embed_rank_indices requires an initialized embedder");
         let query_vec = match embedder.embed(&query_text) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!("FeedbackIndex: embedding a query failed ({e}), falling back to word overlap");
+                });
                 // Jaccard fallback preserves indices directly — no .position() lookup.
                 return self.jaccard_rank_indices(finding_title, category, top_k);
             }
@@ -498,6 +499,18 @@ impl FeedbackIndex {
         scored.truncate(top_k);
         scored
     }
+}
+
+/// The share of `title`'s words that appear in `query`, 0 to 1.
+fn title_coverage(title: &str, query: &str) -> f32 {
+    fn words(s: &str) -> std::collections::HashSet<String> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+    let (title, query) = (words(title), words(query));
+    title.intersection(&query).count() as f32 / title.len().max(1) as f32
 }
 
 fn word_jaccard(a: &str, b: &str) -> f64 {
@@ -594,7 +607,6 @@ mod tests {
             "RRF top hit should be SQL-related, got: {}",
             similar[0].entry.finding_title
         );
-        // Similarity is normalized 0-1
         assert!(similar[0].similarity > 0.0 && similar[0].similarity <= 1.0);
     }
 
@@ -660,13 +672,6 @@ mod tests {
              if you see the API-body reason here, the corpus is not enriched with reason text. \
              got top reason: {:?}",
             similar[0].entry.reason
-        );
-        // And B's similarity should exceed A's, not tie.
-        assert!(
-            similar[0].similarity > similar[1].similarity,
-            "top sim {} must exceed second {}, else the ranking was an insertion-order tie",
-            similar[0].similarity,
-            similar[1].similarity
         );
     }
 
@@ -739,10 +744,31 @@ mod tests {
         }
     }
 
+    /// #979: similarity is on a fixed scale, so the best of a bad lot is weak.
+    #[cfg(feature = "embeddings")]
     #[test]
-    fn build_bm25_similarity_normalized_to_unit() {
-        // BM25 scores are unbounded; we normalize to [0, 1] against the top
-        // hit so the existing calibrator threshold logic still applies.
+    fn the_best_match_of_an_unrelated_query_scores_low() {
+        let dir = TempDir::new().unwrap();
+        let store = FeedbackStore::new(dir.path().join("fb.jsonl"));
+        for (t, c) in &[
+            ("SQL injection via string concat", "security"),
+            ("Unused imports increase noise", "style"),
+        ] {
+            store.record(&make_entry(t, c, Verdict::Tp)).unwrap();
+        }
+        let mut index = FeedbackIndex::build(&store).unwrap();
+        let mut best = |query: &str, category: &str| {
+            let found = index.find_similar(query, category, 3);
+            found.iter().map(|s| s.similarity).fold(0.0, f32::max)
+        };
+        let unrelated = best("Whisk the eggs with sugar until pale", "");
+        assert!(unrelated < 0.65, "{unrelated}");
+        let close = best("SQL injection through string concatenation", "security");
+        assert!(close >= 0.72, "{close}");
+    }
+
+    #[test]
+    fn bm25_similarity_is_the_share_of_title_words_found() {
         let dir = TempDir::new().unwrap();
         let store = FeedbackStore::new(dir.path().join("fb.jsonl"));
         for (t, c) in &[
@@ -753,12 +779,8 @@ mod tests {
         }
         let mut index = FeedbackIndex::build_bm25(&store).unwrap();
         let similar = index.find_similar("SQL injection risk", "security", 2);
-        assert!(similar[0].similarity > 0.0);
-        assert!(
-            similar[0].similarity <= 1.0,
-            "similarity must be <= 1.0, got {}",
-            similar[0].similarity
-        );
+        // "SQL" and "injection", of four words.
+        assert_eq!(similar[0].similarity, 0.5);
     }
 
     #[test]
